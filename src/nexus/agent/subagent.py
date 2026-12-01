@@ -24,7 +24,7 @@ from langchain_core.tools import tool
 from langgraph.prebuilt import ToolNode
 
 from nexus.agent.runtime import (
-    CORE_TOOLS,
+    SubagentCapabilityProfile,
     _build_system_message,
     _invoke_llm_with_resilience,
     _invoke_tool_node_resilient,
@@ -32,6 +32,7 @@ from nexus.agent.runtime import (
     _next_subagent_tracer,
     get_active_turn_provider,
     is_thread_cancelled,
+    resolve_subagent_tools,
 )
 from nexus.agent.sanitization import extract_message_text, extract_message_thinking
 from nexus.core.config import EngineSettings, settings
@@ -40,8 +41,12 @@ from nexus.core.context_telemetry import (
     build_llm_call_manifest,
     build_subagent_start_manifest,
 )
-# inject_root_instructions: Dynamically loads and hydrates `Vault/Master Instructions.md` (<1ms disk read)
-from nexus.core.engine_constitution import inject_root_instructions
+# inject_master_instructions / load_subagent_instructions: Dynamically load `Vault/Master Instructions.md`
+# and `Vault/Subagent Instructions.md` (<1ms disk reads) so live Obsidian edits take effect immediately.
+from nexus.core.engine_constitution import (
+    inject_master_instructions,
+    load_subagent_instructions,
+)
 from nexus.core.hitl_queue import (
     get_hitl_execution_context,
     reset_hitl_execution_context,
@@ -147,27 +152,31 @@ def _build_tool_free_synthesis_messages(messages: Sequence[BaseMessage]) -> list
 
 
 # `task_prompt: str` is the self-contained objective and output specification for the subagent.
-# `model_tier: ModelTier` selects capability/cost tier (`"low"`, `"medium"`, or `"strong"`).
-# `context_files: Optional[list[str]]` optional Vault paths/titles resolved and pre-hydrated from disk before boot.
+# `model_tier: ModelTier` selects capability/cost tier (`"low"` default, `"medium"`, or clamped `"strong"`).
+# `context_files: Optional[list[str]]` optional Vault paths/protocols/`cache://` keys pre-hydrated from disk before boot.
+# `capability_profile: SubagentCapabilityProfile` selects `"readonly"` (default) vs. `"drafter"` (HITL Vault file mutators).
 # `-> str` returns the subagent's final distilled synthesis or a fail-fast resolution error if any `context_files` path is invalid.
 @tool
 def spawn_subagent(
     task_prompt: str,
     model_tier: ModelTier = "low",
     context_files: Optional[list[str]] = None,
+    capability_profile: SubagentCapabilityProfile = "readonly",
 ) -> str:
     """Spawn an isolated subagent for parallel research, audit, synthesis, or HITL-staged Vault edits.
 
     Emitting multiple `spawn_subagent` calls in one turn runs them concurrently in parallel.
-    Pass verified Vault paths or `cache://...` keys via `context_files` for zero-turn pre-hydration
-    (ancestor `Section Instructions.md` files are auto-discovered and fail-fast checked before boot).
+    Pass verified Vault paths, `Protocol - *.md` playbooks (verbatim rather than paraphrasing protocol buckets
+    in `task_prompt`), or `cache://...` keys via `context_files` for zero-turn pre-hydration.
 
     Args:
         task_prompt: Self-contained objective, target scope, constraints, and expected output format.
-        model_tier: `"low"` (default), `"medium"`, or `"strong"` (clamped unless enabled).
-        context_files: Optional Vault paths/titles or `cache://...` handles to pre-hydrate before Turn 1.
+        model_tier: `"low"` (default) or `"medium"` for complex synthesis (`"strong"` clamps to `"low"` unless enabled).
+        context_files: Optional Vault paths/titles, `Protocol - *.md` files, or `cache://...` handles to pre-hydrate before Turn 1.
+        capability_profile: `"readonly"` (default: readers + `spawn_conversation`) or `"drafter"` (adds HITL `modify_file`, `create_file`, `move_file`, `delete_file`).
     """
     effective_tier: ModelTier = model_tier if model_tier in ("low", "medium", "strong") else "low"
+    effective_profile, sub_tools = resolve_subagent_tools(capability_profile)
     # Subagent Tier Clamp (`C3`): enforce Architect-Drafter cost boundary by clamping `"strong"` worker requests
     # down to `"low"` unless `NEXUS_ALLOW_STRONG_SUBAGENTS=true` is explicitly enabled in `.env` or settings.
     allow_strong_subagents = bool(
@@ -202,7 +211,7 @@ def spawn_subagent(
         conversation_id=parent_convo,
         thread_id=sub_thread_id,
         agent_id=sub_id,
-        agent_role=f"Subagent #{serial} ({effective_tier})",
+        agent_role=f"Subagent #{serial} ({effective_tier} · {effective_profile})",
     )
     subagent_timeout_s = max(30.0, float(getattr(settings, "nexus_subagent_timeout", 900) or 900))
     tool_timeout_s = max(15.0, float(getattr(settings, "nexus_tool_timeout", 120) or 120))
@@ -219,19 +228,20 @@ def spawn_subagent(
         )
         if hydration_error:
             local_tracer.agent_start(
-                f"Subtask #{serial} ({effective_tier} · {sub_model_name}): {task_prompt}",
+                f"Subtask #{serial} ({effective_tier} · {effective_profile} · {sub_model_name}): {task_prompt}",
                 metadata={
                     "serial": serial,
                     "subagent_id": sub_id,
                     "thread_id": parent_convo,
                     "model_tier": effective_tier,
+                    "capability_profile": effective_profile,
                     "model_name": sub_model_name,
                     "task_prompt": task_prompt,
                     "context_files": list(context_files) if context_files else [],
                 },
             )
             err_report = (
-                f"❌ Subagent #{serial} ({effective_tier} · {sub_model_name}) aborted before execution:\n\n"
+                f"❌ Subagent #{serial} ({effective_tier} · {effective_profile} · {sub_model_name}) aborted before execution:\n\n"
                 f"{hydration_error}"
             )
             local_tracer.tool_error("spawn_subagent", err_report)
@@ -244,46 +254,39 @@ def spawn_subagent(
                 f"# Assigned Subagent Task\n\n{task_prompt}"
             )
 
-        # Build an ephemeral, stateless subagent client (no checkpointer needed; lives only for this subtask)
+        # Build an ephemeral, stateless subagent client bound ONLY to the profile's least-privilege tool subset (`sub_tools`)
         sub_base_llm = get_chat_model(tier=sub_tier_arg, temperature=0.0)
-        sub_llm = sub_base_llm.bind_tools(CORE_TOOLS)
+        sub_llm = sub_base_llm.bind_tools(sub_tools)
         # handle_tool_errors=True: Prebuilt LangGraph handler that intercepts unhandled tool exceptions
         # (e.g. HttpError 404/500, network disconnects, file locks) and wraps them into a ToolMessage(status="error")
         # rather than raising through ToolNode.invoke() and terminating the subagent turn mid-flight.
-        sub_tool_node = ToolNode(CORE_TOOLS, handle_tool_errors=True)
+        sub_tool_node = ToolNode(sub_tools, handle_tool_errors=True)
 
-        # Static subagent system prefix (no per-subagent serial numbers) so parallel and sequential subagents
-        # share the exact same byte-identical prefix for Turn-1 KV prompt caching across Gemini and Anthropic.
-        root_instructions = inject_root_instructions()
-        subagent_protocol = (
-            "### SUBAGENT EXECUTION PROTOCOL\n"
-            "You are an ephemeral, isolated Subagent worker spawned by the Supervisor (NexusAgent).\n"
-            "1. Read any relevant `Section Instructions.md` and Vault notes needed to execute your assigned task thoroughly.\n"
-            "2. **Batch Tool Calls:** Emit all independent `search_vault`, `read_file`, `get_directory_structure`, `fetch_emails`, `create_file`, and `modify_file` (on distinct files) calls in parallel in the same turn rather than one tool call per turn. Use `search_vault(keywords=[...])` for multi-term Vault searches, and use `start_line`/`end_line` slices on large notes when full files are unnecessary.\n"
-            "3. **Two-Phase Email Sweeps:** Call `fetch_emails(...)` with default metadata + snippets first (combining related terms with `OR` in one query), then pass ONLY the relevant `message_ids=[...]` to hydrate full bodies—skip newsletters and irrelevant hits.\n"
-            "4. Return a concise, high-signal, grounded synthesis of your findings in your final response "
-            "so the Supervisor can integrate your work directly."
-        )
-        sub_sys_content = f"{root_instructions}\n\n{subagent_protocol}"
+        # Static subagent system prefix (`Master Instructions.md` + `Subagent Instructions.md`, zero per-worker serials)
+        # so parallel and sequential subagents of the same capability profile share a 100% byte-identical Turn-1 KV cache prefix.
+        master_instructions = inject_master_instructions()
+        subagent_instructions = load_subagent_instructions()
+        sub_sys_content = f"{master_instructions}\n\n{subagent_instructions}"
 
         # Build deduplicated SHA-256 context manifest after pre-hydration so `agent_start` captures the exact injected context
         active_run_id = get_trace_run_id()
         sub_manifest, sub_ctx_summary = build_subagent_start_manifest(
-            root_instructions=root_instructions,
-            subagent_protocol=subagent_protocol,
-            tools=CORE_TOOLS,
+            root_instructions=master_instructions,
+            subagent_protocol=subagent_instructions,
+            tools=sub_tools,
             prehydrated_block=prehydrated_block,
             task_prompt=task_prompt,
             context_files=context_files,
             run_id=active_run_id,
         )
         local_tracer.agent_start(
-            f"Subtask #{serial} ({effective_tier} · {sub_model_name}): {task_prompt}",
+            f"Subtask #{serial} ({effective_tier} · {effective_profile} · {sub_model_name}): {task_prompt}",
             metadata={
                 "serial": serial,
                 "subagent_id": sub_id,
                 "thread_id": parent_convo,
                 "model_tier": effective_tier,
+                "capability_profile": effective_profile,
                 "model_name": sub_model_name,
                 "task_prompt": task_prompt,
                 "context_files": list(context_files) if context_files else [],
@@ -327,13 +330,14 @@ def spawn_subagent(
             turn_idx += 1
             call_manifest, call_summary = build_llm_call_manifest(
                 messages=sub_messages,
-                tools=CORE_TOOLS,
+                tools=sub_tools,
                 run_id=active_run_id,
             )
             local_tracer.llm_call(
                 metadata={
                     "turn": turn_idx,
                     "model_tier": effective_tier,
+                    "capability_profile": effective_profile,
                     "model_name": sub_model_name,
                     "context_manifest": call_manifest,
                     "context_summary": call_summary,
@@ -406,13 +410,14 @@ def spawn_subagent(
                 synth_turn = turn_idx + 1
                 synth_manifest, synth_summary = build_llm_call_manifest(
                     messages=sub_messages,
-                    tools=CORE_TOOLS,
+                    tools=sub_tools,
                     run_id=active_run_id,
                 )
                 local_tracer.llm_call(
                     metadata={
                         "turn": synth_turn,
                         "model_tier": effective_tier,
+                        "capability_profile": effective_profile,
                         "model_name": sub_model_name,
                         "budget_synthesis": True,
                         "cache_preserved_synthesis": True,

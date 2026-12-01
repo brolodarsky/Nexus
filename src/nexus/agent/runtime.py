@@ -18,9 +18,10 @@ import time
 import uuid
 # Typing primitives:
 # - Any: Dynamic LangChain runnable / payload container where concrete model wrappers vary by provider
+# - Literal: Constrains `SubagentCapabilityProfile` to explicit `"readonly"` / `"drafter"` capability tiers
 # - Optional: Explicit nullable parameter or return annotation (`T | None`)
 # - Sequence: Immutable ordered sequence of LangChain `BaseMessage` objects or thread IDs
-from typing import Any, Optional, Sequence
+from typing import Any, Literal, Optional, Sequence
 
 # LangChain message primitives:
 # - BaseMessage: Abstract parent class for all chat messages
@@ -233,9 +234,12 @@ def is_thread_cancelled(thread_id: Optional[str]) -> bool:
         return event.is_set() if event else False
 
 
-# ── Core Tool Set (Shared by Parent NexusAgent and Subagents) ────────────────
+# ── Core & Subagent Capability-Attenuated Tool Sets ──────────────────────────
 
-# Complete unified deterministic toolset bound in-process to NexusAgent/subagents and exposed identically via FastMCP.
+# Literal union constraining subagent tool-binding profiles (`"readonly"` default vs. `"drafter"` HITL Vault writers)
+SubagentCapabilityProfile = Literal["readonly", "drafter"]
+
+# Complete unified deterministic toolset bound in-process to the primary NexusAgent Orchestrator and exposed 1:1 via FastMCP.
 CORE_TOOLS = [
     read_file,
     modify_file,
@@ -267,6 +271,50 @@ CORE_TOOLS = [
     export_agent_conversation,
     spawn_conversation,
 ]
+
+# Read-only subagent toolset (`capability_profile="readonly"` — default):
+# Binds Vault/web/tab/email/calendar inspection tools plus passive "seed & wait" `spawn_conversation` handoffs,
+# excluding Vault file mutators, external side-effect mutators, and direct-disk/upload utilities.
+SUBAGENT_TOOLS_READONLY = [
+    read_file,
+    get_directory_structure,
+    search_vault,
+    get_recent_modifications,
+    search_web,
+    read_webpage,
+    get_youtube_transcript,
+    list_browser_tabs,
+    read_browser_tabs,
+    fetch_emails,
+    get_calendar_schedule,
+    spawn_conversation,
+]
+
+# Drafter subagent toolset (`capability_profile="drafter"`):
+# Extends `SUBAGENT_TOOLS_READONLY` with the 4 HITL-staged Vault file mutation tools (`modify_file`, `create_file`,
+# `move_file`, `delete_file`) while keeping all external/direct-disk mutators strictly Orchestrator-only.
+SUBAGENT_TOOLS_DRAFTER = SUBAGENT_TOOLS_READONLY + [
+    modify_file,
+    create_file,
+    move_file,
+    delete_file,
+]
+
+
+# `capability_profile: Optional[str] = "readonly"` requested profile name from `spawn_subagent`.
+# `-> tuple[SubagentCapabilityProfile, list[Any]]` returns normalized `(profile_key, bound_tools_list)`.
+def resolve_subagent_tools(
+    capability_profile: Optional[str] = "readonly",
+) -> tuple[SubagentCapabilityProfile, list[Any]]:
+    """Resolve a subagent capability profile to its normalized key and least-privilege tool list.
+
+    Defaults safely to `"readonly"` whenever `capability_profile` is omitted or unrecognized so an
+    invalid string never accidentally escalates a worker's mutation surface.
+    """
+    normalized = str(capability_profile or "readonly").strip().lower()
+    if normalized == "drafter":
+        return "drafter", list(SUBAGENT_TOOLS_DRAFTER)
+    return "readonly", list(SUBAGENT_TOOLS_READONLY)
 
 
 # ── Helper: Provider-Aware SystemMessage Builder for Prompt Caching ──────────

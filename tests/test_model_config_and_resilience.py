@@ -1134,7 +1134,8 @@ def test_spawn_subagent_clamps_strong_tier_by_default(monkeypatch: pytest.Monkey
     monkeypatch.setattr("nexus.agent.subagent.get_chat_model", fake_get_chat_model)
     monkeypatch.setattr("nexus.agent.subagent.get_active_turn_provider", lambda *a, **k: "gemini")
     monkeypatch.setattr("nexus.agent.subagent.hydrate_subagent_context_files", lambda *a, **k: ("", None))
-    monkeypatch.setattr("nexus.agent.subagent.inject_root_instructions", lambda: "Root instructions")
+    monkeypatch.setattr("nexus.agent.subagent.inject_master_instructions", lambda: "Master instructions")
+    monkeypatch.setattr("nexus.agent.subagent.load_subagent_instructions", lambda: "Subagent instructions")
     monkeypatch.delenv("NEXUS_ALLOW_STRONG_SUBAGENTS", raising=False)
     monkeypatch.setattr(config_mod.settings, "nexus_allow_strong_subagents", False)
 

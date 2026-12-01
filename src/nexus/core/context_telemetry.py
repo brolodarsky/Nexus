@@ -218,7 +218,7 @@ def build_head_agent_start_manifest(
     sys_blob = store_trace_blob(system_prompt, kind="system_prompt", run_id=run_id)
     manifest.append({
         "role": "system",
-        "label": "System Prompt (Master Instructions)",
+        "label": "System Prompt (Master + Orchestrator Instructions)",
         **sys_blob,
     })
 
@@ -272,18 +272,17 @@ def build_subagent_start_manifest(
     """Build and deduplicate the full Subagent boot context manifest for `agent_start`."""
     manifest: list[dict[str, Any]] = []
 
-    # Uses identical `kind="system_prompt"` & text so root instructions deduplicate 1:1 with Head Agent
     sys_blob = store_trace_blob(root_instructions, kind="system_prompt", run_id=run_id)
     manifest.append({
         "role": "system",
-        "label": "Root System Prompt (Master Instructions)",
+        "label": "Shared System Prompt (Master Instructions)",
         **sys_blob,
     })
 
     proto_blob = store_trace_blob(subagent_protocol, kind="subagent_protocol", run_id=run_id)
     manifest.append({
         "role": "protocol",
-        "label": "Subagent Execution Protocol",
+        "label": "Role Prompt (Subagent Instructions)",
         **proto_blob,
     })
 

@@ -2,15 +2,15 @@
 graph.py — Universal NexusAgent LangGraph Implementation.
 
 Nexus runs ONE universal agent that:
-  1. Injects `Vault/Master Instructions.md` (`inject_root_instructions()`) dynamically before every LLM call
-     (pre-hydrated with `{vault_structure}` and `{user_name}`).
+  1. Injects `Vault/Master Instructions.md` + `Vault/Orchestrator Instructions.md` (`inject_root_instructions()`)
+     dynamically before every LLM call (pre-hydrated with `{vault_structure}`).
   2. Navigates any Vault section directly (`get_directory_structure`, `read_file`, `search_vault`,
      `get_recent_modifications`) and reads `<Section>/Section Instructions.md` on demand.
   3. Surgically modifies existing Vault notes via `modify_file(file_path, target, replacement, reasoning)`,
      creates new notes via `create_file`, moves notes via `move_file`, and deletes notes via `delete_file`,
      staging all changes to the SQLite HITL queue (`hitl.db`).
-  4. Spawns isolated subagents via `spawn_subagent(task_prompt: str)` (in `nexus.agent.subagent`) for
-     parallel or deep subtasks, where each subagent inherits `inject_root_instructions()` and `CORE_TOOLS`.
+  4. Spawns isolated subagents via `spawn_subagent(...)` (in `nexus.agent.subagent`) for parallel or deep
+     subtasks, where each subagent boots with `Master + Subagent` instructions and capability-attenuated tools.
   5. Preserves 100% lossless event-bounded conversation history without message-pruning summarization,
      sustaining high provider KV prompt-cache hit rates (83.5% across 748 measured runs; 90–95% on static prefixes).
 """

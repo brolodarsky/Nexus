@@ -12,8 +12,6 @@ os.environ.setdefault("LANGCHAIN_TRACING_V2", "false")
 
 
 class EngineSettings(BaseSettings):
-    nexus_user_name: str = "User"
-    
     # AI & Search
     openai_api_key: Optional[str] = None
     openai_model: str = "gpt-6-luna"

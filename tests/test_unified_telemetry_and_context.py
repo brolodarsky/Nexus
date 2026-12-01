@@ -102,7 +102,8 @@ def test_subagent_agent_start_captures_prehydrated_context_and_llm_call_manifest
     (sec_dir / "Section Instructions.md").write_text("Follow Engineering ADR rules.", encoding="utf-8")
     (sec_dir / "Spec.md").write_text("# Spec\nContent here.", encoding="utf-8")
 
-    monkeypatch.setattr(subagent_mod, "inject_root_instructions", lambda: "ROOT_MASTER_INSTRUCTIONS")
+    monkeypatch.setattr(subagent_mod, "inject_master_instructions", lambda: "ROOT_MASTER_INSTRUCTIONS")
+    monkeypatch.setattr(subagent_mod, "load_subagent_instructions", lambda: "SUBAGENT_ROLE_INSTRUCTIONS")
     monkeypatch.setattr(
         subagent_mod,
         "hydrate_subagent_context_files",
@@ -291,3 +292,91 @@ def test_trace_blob_api_and_reference_counted_gc(tmp_path: Path, monkeypatch: py
     delete_conversation(conv_b)
     assert get_trace_blob(shared_blob["hash"]) is None
     assert gc_unreferenced_telemetry(dry_run=True)["deleted_blobs"] == 0
+
+
+def test_modular_instructions_and_subagent_capability_profiles(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Master/Orchestrator/Subagent composition, user_name removal, and readonly/drafter subagent tool profiles."""
+    from nexus.agent import runtime as runtime_mod
+    from nexus.agent import subagent as subagent_mod
+    from nexus.core import engine_constitution as const_mod
+    from nexus.core.config import EngineSettings
+
+    # 1. `nexus_user_name` and `{user_name}` placeholder are purged cleanly
+    assert not hasattr(EngineSettings(), "nexus_user_name")
+    master_text = const_mod.inject_master_instructions()
+    orch_full = const_mod.inject_root_instructions()
+    sub_full = const_mod.inject_subagent_instructions()
+
+    assert "{user_name}" not in master_text
+    assert "{vault_structure}" not in master_text
+    assert "Vault/" in master_text
+    assert master_text in orch_full
+    assert master_text in sub_full
+    assert "Executive Architect" in orch_full
+    assert "Executive Architect" not in sub_full
+    assert "Return Contract (To Orchestrator)" in sub_full
+    assert "Return Contract (To Orchestrator)" not in orch_full
+
+    # 2. Verify capability-attenuated toolsets (`readonly` default vs `drafter`)
+    prof_default, readonly_tools = runtime_mod.resolve_subagent_tools()
+    prof_drafter, drafter_tools = runtime_mod.resolve_subagent_tools("drafter")
+    prof_fallback, fallback_tools = runtime_mod.resolve_subagent_tools("invalid-profile")
+
+    assert prof_default == "readonly"
+    assert prof_drafter == "drafter"
+    assert prof_fallback == "readonly"
+    assert [t.name for t in fallback_tools] == [t.name for t in readonly_tools]
+
+    readonly_names = {t.name for t in readonly_tools}
+    drafter_names = {t.name for t in drafter_tools}
+    vault_mutators = {"modify_file", "create_file", "move_file", "delete_file"}
+    stripped_mutators = {
+        "create_calendar_event",
+        "update_calendar_event",
+        "delete_calendar_event",
+        "modify_emails",
+        "trash_emails",
+        "create_email_draft",
+        "send_telegram_notification",
+        "open_browser_tabs",
+        "fill_browser_form",
+        "transcribe_media",
+        "render_resume_documents",
+        "ingest_phone_chat",
+        "export_agent_conversation",
+        "spawn_subagent",
+    }
+
+    assert "spawn_conversation" in readonly_names
+    assert vault_mutators.isdisjoint(readonly_names)
+    assert stripped_mutators.isdisjoint(readonly_names)
+    assert vault_mutators.issubset(drafter_names)
+    assert stripped_mutators.isdisjoint(drafter_names)
+    assert drafter_names - readonly_names == vault_mutators
+
+    # 3. Verify `spawn_subagent` binds `readonly` by default and `drafter` when requested
+    bound_tool_counts: list[set[str]] = []
+
+    def _fake_get_chat_model(**_kw):
+        m = MagicMock()
+
+        def _capture_bind(tools):
+            bound_tool_counts.append({t.name for t in tools})
+            return MagicMock()
+
+        m.bind_tools.side_effect = _capture_bind
+        return m
+
+    monkeypatch.setattr(subagent_mod, "get_chat_model", _fake_get_chat_model)
+    monkeypatch.setattr(
+        subagent_mod,
+        "_invoke_llm_with_resilience",
+        lambda **_kw: AIMessage(content="Done."),
+    )
+
+    subagent_mod.spawn_subagent.invoke({"task_prompt": "Read-only sweep."})
+    subagent_mod.spawn_subagent.invoke({"task_prompt": "Stage edits.", "capability_profile": "drafter"})
+
+    assert bound_tool_counts[0] == readonly_names
+    assert bound_tool_counts[1] == drafter_names
+
