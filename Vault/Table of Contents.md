@@ -3,7 +3,7 @@ aliases: [TOC, Index, Map of Content]
 tags: [index, master]
 type: overview
 ---
-**Master Instructions:** **[[Master Instructions|Master Instructions (Engine Constitution)]]**
+**Engine Constitution:** **[[Master Instructions]]** · **[[Orchestrator Instructions]]** · **[[Subagent Instructions]]**
 
 # 0. Inbox
 - **Inbox:** Temp storage for incoming items bound for integration.
@@ -374,7 +374,8 @@ _The Content Log & Reference_
 #### Agent Tool Use & Integration (The "Hands")
 - **[[Function Calling & Structured Outputs]]:** The foundational bridge between LLMs and code execution (JSON schema enforcement).
 - **[[Concept - Decision Models]]:** Non-autoregressive closed-set evaluation, low-latency intent routing, and agent control planes.
-- **[[Concept - Tool Context & Instruction Architecture in Nexus]]:** Four-layer separation between bound `@tool` mechanics, `[CLI]` catalog discovery, on-demand autopoietic `Protocol - *.md` playbooks, and `Master`/`Section Instructions`.
+- **[[Concept - Tool Context & Instruction Architecture in Nexus]]:** Four-layer separation between bound `@tool` mechanics, modular `Master`/`Orchestrator`/`Subagent` boot prompts, on-demand autopoietic `Protocol - *.md` playbooks, and `Section Instructions`.
+	- **[[Concept - Nexus Protocols]]:** Vault-wide agentic skills vs. pure `@tool` mechanics and human domain routines.
 - **Tool Protocols:** **[[Concept - Model Context Protocol (MCP)]]:** Universal open standard for providing models with secure data context and tool access.
 	- **[[Concept - CLI vs MCP for AI Agents]]**
 - **Environment Control:** Sandboxed CLI execution and dynamic workspace management.
