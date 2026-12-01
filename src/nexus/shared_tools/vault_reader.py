@@ -308,6 +308,76 @@ def extract_frontmatter_instructions(content: str) -> Tuple[List[str], int]:
     return [], fm_end_line
 
 
+# `content: str` is raw Markdown note text.
+# `-> Optional[str]` returns the trimmed single-line `description:` value from YAML frontmatter, or None if absent.
+def extract_frontmatter_description(content: str) -> Optional[str]:
+    """Extract the YAML frontmatter `description:` field (with regex fallback) for unbounded `read_file` headers."""
+    fm, fm_end_line = parse_frontmatter(content)
+    raw_desc = fm.get("description") if isinstance(fm, dict) else None
+    if raw_desc is not None:
+        cleaned = " ".join(str(raw_desc).split()).strip()
+        if cleaned:
+            return cleaned
+    if fm_end_line > 0 and not fm:
+        normalized = content.lstrip("\ufeff")
+        match = _FRONTMATTER_RE.match(normalized)
+        if match:
+            desc_m = re.search(r"^description:\s*(.+)$", match.group(1), re.MULTILINE)
+            if desc_m:
+                val = desc_m.group(1).strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                    val = val[1:-1].strip()
+                if val:
+                    return val
+    return None
+
+
+# `content: str` is full Markdown text; `max_headings: int` caps outline length on massive logs.
+# `-> str` returns a compact line-numbered section outline (`- \`## Heading\` (L12–84)`) for truncated reads.
+def format_heading_outline(content: str, max_headings: int = 35) -> str:
+    """Build a compact line-numbered Markdown heading TOC appended when an unbounded `read_file` is truncated."""
+    headings = extract_all_headings_with_rules(content)
+    if not headings:
+        return ""
+    total_lines = len(content.splitlines())
+    entries: List[str] = []
+    for idx, h in enumerate(headings[:max_headings]):
+        end_line = total_lines
+        for nxt in headings[idx + 1 :]:
+            if nxt["level"] <= h["level"]:
+                end_line = nxt["line"] - 1
+                break
+        span = f"L{h['line']}" if end_line <= h["line"] else f"L{h['line']}–{end_line}"
+        entries.append(f"- `{h['raw_heading']}` ({span})")
+    if len(headings) > max_headings:
+        entries.append(f"- ... (+{len(headings) - max_headings} more headings)")
+    return "[Section Outline]:\n" + "\n".join(entries)
+
+
+# `all_lines: List[str]` is the note split by line; `s_idx: int` is 0-indexed start line.
+# `max_lines: int` / `max_chars: int` enforce both vertical line and character ceilings on unbounded reads.
+# `-> Tuple[int, bool]` returns `(effective_end_idx_exclusive, was_truncated)`.
+def compute_unbounded_read_end_idx(
+    all_lines: List[str],
+    s_idx: int,
+    max_lines: int,
+    max_chars: int,
+) -> Tuple[int, bool]:
+    """Compute the exclusive end-line index bounded by both `max_lines` and `max_chars` without splitting mid-line."""
+    total_lines = len(all_lines)
+    hard_line_end = min(total_lines, s_idx + max(1, max_lines))
+    acc_chars = 0
+    e_idx = s_idx
+    for idx in range(s_idx, hard_line_end):
+        line_len = len(all_lines[idx]) + 1
+        # Always include at least the first line even if it is an unusually long single-line paragraph
+        if e_idx > s_idx and (acc_chars + line_len) > max_chars:
+            break
+        acc_chars += line_len
+        e_idx = idx + 1
+    return e_idx, e_idx < total_lines
+
+
 def _is_plain_lead_in_boundary(line: str) -> bool:
     """Returns True when a line following a 1-line heading rule is EOF, blank, heading, table, HR, or list item."""
     if not line:
@@ -512,6 +582,176 @@ def format_partial_read_context(
     return "\n".join(parts)
 
 
+# `raw_seg: str` is one segment of a `>`-delimited heading selector (e.g. `"## Tasks"` or `"Tasks"`).
+# `-> Tuple[Optional[int], str]` returns `(optional_heading_level, normalized_lowercase_title)`.
+def _parse_heading_selector_segment(raw_seg: str) -> Tuple[Optional[int], str]:
+    """Parse a single heading path segment into an optional `#`-count level and normalized title text."""
+    cleaned = raw_seg.strip().strip("`")
+    m = _ATX_HEADING_RE.match(cleaned)
+    if m:
+        return len(m.group(1)), m.group(2).strip().lower()
+    return None, cleaned.lower()
+
+
+# `content: str` is full Markdown note text.
+# `section_heading: str` is a heading or `>`-delimited ancestor chain (e.g. `"# Today > ## Tasks"` or `"## Event Log"`).
+# `section_mode: str` selects `"append"` (append at end of section) vs `"replace"` (replace section body/block).
+# `new_body: str` is the Markdown text to append or replace into the resolved section.
+# `-> Tuple[Optional[str], Optional[str], Optional[str]]` returns `(patched_content, gate_target_text, error_msg)`.
+def apply_markdown_section_edit(
+    content: str,
+    section_heading: str,
+    section_mode: str,
+    new_body: str,
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Apply a disambiguated `append` or `replace` edit to a Markdown section identified by `section_heading`.
+
+    Rejects duplicate/ambiguous bare section names instead of duplicating text across multiple sections,
+    returning exact `'# Parent > ## Child' (L<n>)` paths so the caller can disambiguate cleanly.
+    """
+    mode = (section_mode or "append").strip().lower()
+    if mode not in ("append", "replace"):
+        return None, None, f"Error: Invalid `section_mode='{section_mode}'`. Expected `'append'` or `'replace'`."
+
+    raw_segments = [seg.strip() for seg in (section_heading or "").split(">") if seg.strip()]
+    if not raw_segments:
+        return None, None, "Error: `section_heading` cannot be empty when performing a section edit."
+
+    parsed_segments = [_parse_heading_selector_segment(seg) for seg in raw_segments]
+    if any(not title for _, title in parsed_segments):
+        return None, None, f"Error: Malformed `section_heading='{section_heading}'`."
+
+    all_headings = extract_all_headings_with_rules(content)
+    if not all_headings:
+        return None, None, "Error: Target note has no Markdown headings; use `target` + `replacement` instead."
+
+    uses_crlf = "\r\n" in content
+    nl = "\r\n" if uses_crlf else "\n"
+    norm_content = content.replace("\r\n", "\n")
+    lines = norm_content.split("\n")
+    # Drop trailing empty element caused by a final newline so line indices stay 0..N-1
+    had_trailing_nl = norm_content.endswith("\n")
+    if had_trailing_nl:
+        lines = lines[:-1]
+    total_lines = len(lines)
+
+    # Build section descriptors with full ancestor chains and `[start_line_1idx, end_line_1idx]` spans
+    sections: List[Dict[str, Any]] = []
+    for idx, h in enumerate(all_headings):
+        end_line_1idx = total_lines
+        for nxt in all_headings[idx + 1 :]:
+            if nxt["level"] <= h["level"]:
+                end_line_1idx = nxt["line"] - 1
+                break
+        ancestors = extract_heading_context_for_line(norm_content, h["line"], inclusive=True)
+        path_display = " > ".join(a["raw_heading"] for a in ancestors)
+        sections.append(
+            {
+                "heading": h,
+                "ancestors": ancestors,
+                "path_display": path_display,
+                "start_line": h["line"],
+                "end_line": end_line_1idx,
+            }
+        )
+
+    def _matches_chain(ancestors: List[Dict[str, Any]]) -> bool:
+        """Check whether `parsed_segments` matches the target heading (last ancestor) and ordered ancestors."""
+        if len(parsed_segments) > len(ancestors):
+            return False
+        target_lvl, target_title = parsed_segments[-1]
+        leaf = ancestors[-1]
+        if leaf["text"].lower() != target_title:
+            return False
+        if target_lvl is not None and leaf["level"] != target_lvl:
+            return False
+        if len(parsed_segments) == 1:
+            return True
+        # Match preceding path segments in order across earlier ancestors (`# Today > ### Morning` or `# Today > ## Tasks`)
+        anc_idx = 0
+        for req_lvl, req_title in parsed_segments[:-1]:
+            found = False
+            while anc_idx < len(ancestors) - 1:
+                cand = ancestors[anc_idx]
+                anc_idx += 1
+                if cand["text"].lower() == req_title and (req_lvl is None or cand["level"] == req_lvl):
+                    found = True
+                    break
+            if not found:
+                return False
+        return True
+
+    matched = [sec for sec in sections if _matches_chain(sec["ancestors"])]
+    if not matched:
+        available = ", ".join(f"`{s['path_display']}` (L{s['start_line']})" for s in sections[:12])
+        more = f" (+{len(sections) - 12} more)" if len(sections) > 12 else ""
+        return (
+            None,
+            None,
+            f"Error: Section `{section_heading}` not found. Available sections: {available}{more}.",
+        )
+
+    if len(matched) > 1:
+        candidates = "; ".join(f"`{s['path_display']}` (L{s['start_line']})" for s in matched)
+        return (
+            None,
+            None,
+            (
+                f"Error: Ambiguous `section_heading='{section_heading}'` matched {len(matched)} sections: {candidates}. "
+                f"Pass the full `'Parent > Child'` heading path in `section_heading` so entries are never duplicated."
+            ),
+        )
+
+    target_sec = matched[0]
+    h_info = target_sec["heading"]
+    h_idx = target_sec["start_line"] - 1
+    end_idx = target_sec["end_line"]
+    # Return the exact 1-indexed start line (`L:<n>`) so `check_write_instruction_gate` inspects the disambiguated section
+    gate_anchor = f"__LINE__:{target_sec['start_line']}"
+    clean_body = new_body.replace("\r\n", "\n").strip("\n")
+
+    if mode == "append":
+        if not clean_body.strip():
+            return None, None, "Error: `replacement` cannot be empty when `section_mode='append'`."
+        # Locate last non-blank line inside this section so appended entries sit cleanly above trailing blank separators
+        last_content_idx = h_idx
+        for i in range(end_idx - 1, h_idx, -1):
+            if lines[i].strip():
+                last_content_idx = i
+                break
+        body_lines = clean_body.split("\n")
+        # Insert a blank separator line when appending directly under a bare heading or appending a new Markdown subheading
+        needs_leading_blank = clean_body.lstrip().startswith("#") or (
+            last_content_idx == h_idx and not clean_body.lstrip().startswith(("- ", "* ", "+ ", "|"))
+        )
+        inserted: List[str] = ([""] if needs_leading_blank else []) + body_lines
+        # Ensure one blank line separates the appended block from any following sibling/parent heading
+        trailing_sep: List[str] = [""] if end_idx < total_lines else []
+        new_lines = lines[: last_content_idx + 1] + inserted + trailing_sep + lines[end_idx:]
+    else:
+        # `mode == "replace"`: if `clean_body` opens with an ATX heading of the same level (e.g. rolling `# Today (Mon)`
+        # forward to `# Today (Tue)`), replace the heading line itself; otherwise preserve the heading + any inline rule.
+        first_line = clean_body.split("\n", 1)[0].strip() if clean_body else ""
+        first_h = _ATX_HEADING_RE.match(first_line)
+        replace_heading_line = bool(first_h and len(first_h.group(1)) == h_info["level"])
+        if replace_heading_line:
+            body_start_idx = h_idx
+            replacement_lines = clean_body.split("\n") if clean_body else []
+        else:
+            rule_end_1idx = h_info.get("rule_end_line")
+            # Preserve inline heading directive (`*rule*` / callout) unless the caller explicitly repeated it
+            inline_rule_txt = (h_info.get("inline_rule") or "").strip()
+            repeats_rule = bool(inline_rule_txt and clean_body.lstrip().startswith(inline_rule_txt))
+            body_start_idx = (rule_end_1idx if (rule_end_1idx and not repeats_rule) else target_sec["start_line"])
+            replacement_lines = ([""] + clean_body.split("\n")) if clean_body else []
+
+        trailing_sep = [""] if (end_idx < total_lines and replacement_lines) else []
+        new_lines = lines[:body_start_idx] + replacement_lines + trailing_sep + lines[end_idx:]
+
+    assembled = nl.join(new_lines) + (nl if (had_trailing_nl or content == "") else "")
+    return assembled, gate_anchor, None
+
+
 # Optional[int] (int | None) allows callers to optionally slice a specific 1-indexed line range (start_line..end_line) for large files.
 # Optional[int] for start_page/end_page allows document callers to inspect specific page slices of multi-page PDF documents.
 def _read_pdf_content(
@@ -667,9 +907,15 @@ def read_note_content(
     end_line: Optional[int] = None,
     start_page: Optional[int] = None,
     end_page: Optional[int] = None,
+    apply_default_cap: bool = True,
 ) -> str:
     """Reads the contents of a specific note or file in the Vault (supports Markdown, text, and PDF documents).
-    
+
+    When `end_line` is omitted (an unbounded read) and `apply_default_cap=True`, enforces `EngineSettings`
+    line/character ceilings (`nexus_read_file_default_max_lines`, `nexus_read_file_default_max_chars`),
+    surfaces any YAML frontmatter `description:` banner, and appends a line-numbered `[Section Outline]`
+    whenever the note is truncated.
+
     Args:
         note_path: The file name or relative path.
         domain_path: Optional path relative to Vault to restrict search and resolution.
@@ -677,6 +923,7 @@ def read_note_content(
         end_line: Optional 1-indexed ending line number (inclusive).
         start_page: Optional 1-indexed starting page for PDF documents (inclusive).
         end_page: Optional 1-indexed ending page for PDF documents (inclusive).
+        apply_default_cap: If True (default), cap unbounded reads (`end_line is None`) and surface frontmatter `description:`.
     """
     resolved_path, err = resolve_vault_note_path(note_path, domain_path=domain_path)
     if err:
@@ -700,20 +947,77 @@ def read_note_content(
             )
 
         content = resolved_path.read_text(encoding="utf-8")
+        is_unbounded = end_line is None
+        desc_text = extract_frontmatter_description(content) if is_unbounded else None
+        desc_banner = f"[Description: {desc_text}]\n" if desc_text else ""
 
-        # If line bounds are specified, slice the lines array (converting 1-indexed to 0-indexed Python slices)
+        # Compute effective line window: explicit slice OR default-capped unbounded read
+        all_lines = content.splitlines()
+        total_lines = len(all_lines)
+        s_idx = max(0, (start_line - 1) if start_line and start_line > 0 else 0)
+
         if start_line is not None or end_line is not None:
-            all_lines = content.splitlines()
-            total_lines = len(all_lines)
-            s_idx = max(0, (start_line - 1) if start_line and start_line > 0 else 0)
-            e_idx = min(total_lines, end_line if end_line is not None else total_lines)
+            was_truncated = False
+            if end_line is not None:
+                e_idx = min(total_lines, end_line)
+            elif apply_default_cap and total_lines > 0:
+                from nexus.core.config import EngineSettings
+                cfg = EngineSettings()
+                e_idx, was_truncated = compute_unbounded_read_end_idx(
+                    all_lines,
+                    s_idx,
+                    max_lines=max(1, int(cfg.nexus_read_file_default_max_lines or 250)),
+                    max_chars=max(500, int(cfg.nexus_read_file_default_max_chars or 14_000)),
+                )
+            else:
+                e_idx = total_lines
+
             selected = "\n".join(all_lines[s_idx:e_idx])
             ctx_banner = format_partial_read_context(content, s_idx + 1, e_idx)
-            if ctx_banner:
-                return f"--- File: {rel_path} (lines {s_idx + 1}-{e_idx} of {total_lines}) ---\n{ctx_banner}\n\n{selected}"
-            return f"--- File: {rel_path} (lines {s_idx + 1}-{e_idx} of {total_lines}) ---\n\n{selected}"
+            header = f"--- File: {rel_path} (lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
+            prefix = f"{header}\n{desc_banner}{ctx_banner}\n\n" if ctx_banner else f"{header}\n{desc_banner}\n"
+            if was_truncated:
+                outline = format_heading_outline(content)
+                outline_block = f"\n{outline}" if outline else ""
+                rel_norm = str(rel_path).replace("\\", "/")
+                footer = (
+                    f"\n\n[Truncated: showing lines {s_idx + 1}–{e_idx} of {total_lines} "
+                    f"({len(selected):,} of {len(content):,} chars). "
+                    f"Use `read_file(\"{rel_norm}\", start_line={e_idx + 1}, end_line=...)` or "
+                    f"`search_vault(keyword=..., path=\"{rel_norm}\")` to inspect specific sections.]"
+                    f"{outline_block}"
+                )
+                return f"{prefix}{selected}{footer}"
+            return f"{prefix}{selected}"
 
-        return f"--- File: {rel_path} ---\n\n" + content
+        # Unbounded full read (`start_line is None and end_line is None`)
+        if apply_default_cap and total_lines > 0:
+            from nexus.core.config import EngineSettings
+            cfg = EngineSettings()
+            e_idx, was_truncated = compute_unbounded_read_end_idx(
+                all_lines,
+                0,
+                max_lines=max(1, int(cfg.nexus_read_file_default_max_lines or 250)),
+                max_chars=max(500, int(cfg.nexus_read_file_default_max_chars or 14_000)),
+            )
+            if was_truncated:
+                selected = "\n".join(all_lines[0:e_idx])
+                ctx_banner = format_partial_read_context(content, 1, e_idx)
+                header = f"--- File: {rel_path} (lines 1-{e_idx} of {total_lines}) ---"
+                prefix = f"{header}\n{desc_banner}{ctx_banner}\n\n" if ctx_banner else f"{header}\n{desc_banner}\n"
+                outline = format_heading_outline(content)
+                outline_block = f"\n{outline}" if outline else ""
+                rel_norm = str(rel_path).replace("\\", "/")
+                footer = (
+                    f"\n\n[Truncated: showing lines 1–{e_idx} of {total_lines} "
+                    f"({len(selected):,} of {len(content):,} chars). "
+                    f"Use `read_file(\"{rel_norm}\", start_line={e_idx + 1}, end_line=...)` or "
+                    f"`search_vault(keyword=..., path=\"{rel_norm}\")` to inspect specific sections.]"
+                    f"{outline_block}"
+                )
+                return f"{prefix}{selected}{footer}"
+
+        return f"--- File: {rel_path} ---\n{desc_banner}\n" + content
     except Exception as e:
         return f"Error reading file {note_path}: {str(e)}"
 
@@ -1147,22 +1451,117 @@ def verify_context_brief_paths(context_brief: str) -> List[str]:
     return missing
 
 
+# `markdown_text: str` is newly added Markdown text (`replacement` / `content`) being staged to HITL.
+# `extra_valid_paths: Optional[Set[str]]` carries pending HITL `create_file` paths staged in the current session.
+# `-> List[str]` returns deduplicated `[[Wiki-Link]]` targets that do not match any Vault file, stem, or YAML alias.
+def find_unresolved_wikilinks(
+    markdown_text: str,
+    extra_valid_paths: Optional[Set[str]] = None,
+) -> List[str]:
+    """Fast deterministic check scanning only non-code `[[Wiki-Links]]` against the live Vault + pending HITL index."""
+    if not markdown_text or "[[" not in markdown_text:
+        return []
+
+    # Strip fenced code blocks and inline code spans so syntax examples like `` `[[Fake Note]]` `` never trigger warnings
+    stripped_lines: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for raw_line in markdown_text.splitlines():
+        fence_m = _CODE_FENCE_RE.match(raw_line)
+        if fence_m:
+            marker = fence_m.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = marker[0]
+                fence_len = len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_len and raw_line.strip() == marker:
+                in_fence = False
+            continue
+        if not in_fence:
+            stripped_lines.append(re.sub(r"`[^`\n]*`", " ", raw_line))
+
+    clean_text = "\n".join(stripped_lines)
+    raw_links = re.findall(r"\[\[([^\[\]\n]+?)\]\]", clean_text)
+    if not raw_links:
+        return []
+
+    index = _build_vault_file_index()
+    extra_rel_lower: Set[str] = set()
+    extra_stems_lower: Set[str] = set()
+    for p in (extra_valid_paths or set()):
+        norm_p = p.strip().replace("\\", "/").lstrip("/")
+        if norm_p.startswith("Vault/"):
+            norm_p = norm_p[6:]
+        low_p = norm_p.lower()
+        extra_rel_lower.add(low_p)
+        base_p = os.path.basename(low_p)
+        extra_rel_lower.add(base_p)
+        if base_p.endswith(".md"):
+            extra_stems_lower.add(base_p[:-3])
+            extra_stems_lower.add(low_p[:-3])
+
+    unresolved: List[str] = []
+    seen_low: Set[str] = set()
+    for inner in raw_links:
+        target = inner.split("|", 1)[0].split("#", 1)[0].strip()
+        if not target or target.startswith(("#", "http://", "https://", "cache://")):
+            continue
+        if any(ch in _TEMPLATE_HINT_CHARS for ch in target) or "YYYY" in target:
+            continue
+        norm = target.replace("\\", "/").lstrip("./")
+        if norm.startswith("Vault/"):
+            norm = norm[6:]
+        low = norm.lower()
+        if "/" in low:
+            exists = (
+                low in index["rel_paths_lower"]
+                or low in index["rel_stems_lower"]
+                or low in extra_rel_lower
+                or low in extra_stems_lower
+            )
+        else:
+            exists = (
+                low in index["basenames_lower"]
+                or low in index["stems_lower"]
+                or low in index["aliases_lower"]
+                or low in extra_rel_lower
+                or low in extra_stems_lower
+            )
+        if not exists and low not in seen_low:
+            seen_low.add(low)
+            unresolved.append(target)
+    return unresolved
+
+
 # Signature breakdown for search_within:
 # - keyword: Optional[str] single search term (retained for backward compatibility with single-keyword callers).
-# - root_path: Optional[str] relative Vault folder path to scope the directory walk.
+# - root_path: Optional[str] relative Vault folder path OR single Vault note path to scope the search.
 # - tags: Optional[List[str]] YAML frontmatter tags; a note must share at least one tag to match.
 # - keywords: Optional[List[str]] list of search terms evaluated in a single Vault walk (OR semantics).
-# - Returns: formatted Markdown digest of matching files, matched terms (when >1), and surrounding snippets.
+# - Returns: formatted Markdown digest of matching files (or `L<n>` lines when scoped to a single file).
 def search_within(
     keyword: Optional[str] = None,
     root_path: Optional[str] = None,
     tags: Optional[List[str]] = None,
     keywords: Optional[List[str]] = None,
 ) -> str:
-    """Searches notes in the vault for one or more keyword strings in a single pass."""
+    """Searches notes in a Vault folder (or lines inside a single Vault note) for one or more keyword strings."""
+    single_file_target: Optional[Path] = None
     search_root, err = _resolve_vault_dir(root_path)
     if err:
-        return err
+        # Preserve strict Vault-containment rejection, but allow `root_path` to target a single existing Vault file!
+        if "outside the Vault" in err:
+            return err
+        if root_path:
+            resolved_note, note_err = resolve_vault_note_path(root_path)
+            if resolved_note is not None and resolved_note.suffix.lower() != ".pdf":
+                single_file_target = resolved_note
+                err = None
+            elif note_err and "Multiple files found" in note_err:
+                return note_err
+        if err:
+            return err
 
     # Merge `keyword` and `keywords` into a case-insensitively deduplicated list preserving caller order
     raw_terms: List[str] = []
@@ -1189,6 +1588,49 @@ def search_within(
     is_multi = len(terms) > 1
     terms_lower = [t.lower() for t in terms]
     tags_lower = {t.lower() for t in tags} if tags else None
+
+    # Fast single-file line-grep mode: when `root_path` resolved to an individual Vault note, return exact `L<n>` hits!
+    if single_file_target is not None:
+        rel_file_str = str(single_file_target.relative_to(resolved_vault)).replace("\\", "/")
+        try:
+            file_content = single_file_target.read_text(encoding="utf-8")
+        except Exception as exc:
+            return f"Error reading file '{rel_file_str}': {exc}"
+
+        if tags_lower:
+            note_tags_lower = {t.lower() for t in _parse_frontmatter_tags(file_content)}
+            if not tags_lower.intersection(note_tags_lower):
+                quoted = ", ".join(f"'{t}'" for t in terms)
+                return f"No results found for [{quoted}] in '{rel_file_str}' (filtered by tags: {', '.join(tags)})."
+
+        line_hits: List[Tuple[int, List[str], str]] = []
+        for line_idx, raw_line in enumerate(file_content.splitlines(), start=1):
+            low_line = raw_line.lower()
+            hit_terms = [t for t, t_low in zip(terms, terms_lower) if t_low in low_line]
+            if hit_terms:
+                trimmed = raw_line.strip()
+                if len(trimmed) > 180:
+                    trimmed = trimmed[:177] + "..."
+                line_hits.append((line_idx, hit_terms, trimmed))
+
+        if not line_hits:
+            if is_multi:
+                quoted = ", ".join(f"'{t}'" for t in terms)
+                return f"No results found for keywords [{quoted}] in '{rel_file_str}'."
+            return f"No results found for keyword: '{terms[0]}' in '{rel_file_str}'."
+
+        max_lines = 30
+        label = (
+            f"Found {len(line_hits)} matching line(s) for [{', '.join(repr(t) for t in terms)}] in '{rel_file_str}':\n"
+            if is_multi
+            else f"Found '{terms[0]}' on {len(line_hits)} line(s) in '{rel_file_str}':\n"
+        )
+        for line_no, hit_terms, preview in line_hits[:max_lines]:
+            term_badge = f" [matched: {', '.join(hit_terms)}]" if is_multi else ""
+            label += f"- L{line_no}{term_badge}: {preview}\n"
+        if len(line_hits) > max_lines:
+            label += f"...and {len(line_hits) - max_lines} more matching lines."
+        return label
 
     # Each match stores (hit_count, rel_path_str, matched_terms_list, snippet_text)
     matches: List[Tuple[int, str, List[str], str]] = []

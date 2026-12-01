@@ -236,8 +236,12 @@ def is_thread_cancelled(thread_id: Optional[str]) -> bool:
 
 # ── Core & Subagent Capability-Attenuated Tool Sets ──────────────────────────
 
-# Literal union constraining subagent tool-binding profiles (`"readonly"` default vs. `"drafter"` HITL Vault writers)
-SubagentCapabilityProfile = Literal["readonly", "drafter"]
+# Literal union constraining subagent tool-binding profiles:
+# - `"readonly"` (default): 12 Vault + external/browser/email/calendar readers + `spawn_conversation`
+# - `"drafter"`: 16 tools (`"readonly"` + 4 HITL Vault mutators)
+# - `"vault_readonly"`: lean 4-tool Vault-only reader profile (eliminates ~3k external tool-schema tokens)
+# - `"vault_drafter"`: lean 8-tool Vault-only reader + HITL writer profile
+SubagentCapabilityProfile = Literal["readonly", "drafter", "vault_readonly", "vault_drafter"]
 
 # Complete unified deterministic toolset bound in-process to the primary NexusAgent Orchestrator and exposed 1:1 via FastMCP.
 CORE_TOOLS = [
@@ -270,6 +274,24 @@ CORE_TOOLS = [
     ingest_phone_chat,
     export_agent_conversation,
     spawn_conversation,
+]
+
+# Lean Vault-only read profile (`capability_profile="vault_readonly"` — 4 tools):
+# Strips external web/YouTube/browser/email/calendar/branch schemas when a subagent operates purely inside `Vault/`.
+SUBAGENT_TOOLS_VAULT_READONLY = [
+    read_file,
+    get_directory_structure,
+    search_vault,
+    get_recent_modifications,
+]
+
+# Lean Vault-only drafter profile (`capability_profile="vault_drafter"` — 8 tools):
+# Binds only the 4 Vault readers + 4 HITL-staged Vault file mutators for pure Vault drafting/audit sweeps.
+SUBAGENT_TOOLS_VAULT_DRAFTER = SUBAGENT_TOOLS_VAULT_READONLY + [
+    modify_file,
+    create_file,
+    move_file,
+    delete_file,
 ]
 
 # Read-only subagent toolset (`capability_profile="readonly"` — default):
@@ -314,6 +336,10 @@ def resolve_subagent_tools(
     normalized = str(capability_profile or "readonly").strip().lower()
     if normalized == "drafter":
         return "drafter", list(SUBAGENT_TOOLS_DRAFTER)
+    if normalized == "vault_drafter":
+        return "vault_drafter", list(SUBAGENT_TOOLS_VAULT_DRAFTER)
+    if normalized == "vault_readonly":
+        return "vault_readonly", list(SUBAGENT_TOOLS_VAULT_READONLY)
     return "readonly", list(SUBAGENT_TOOLS_READONLY)
 
 

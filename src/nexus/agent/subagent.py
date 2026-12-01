@@ -58,7 +58,11 @@ from nexus.core.trace import (
     reset_trace_thread_id,
     set_trace_thread_id,
 )
-from nexus.shared_tools.shared import hydrate_subagent_context_files
+from nexus.shared_tools.shared import (
+    hydrate_subagent_context_files,
+    reset_prehydrated_subagent_digests,
+    set_prehydrated_subagent_digests,
+)
 
 
 # ── Dynamic Subagent Spawner (`spawn_subagent`) ──────────────────────────────
@@ -152,9 +156,9 @@ def _build_tool_free_synthesis_messages(messages: Sequence[BaseMessage]) -> list
 
 
 # `task_prompt: str` is the self-contained objective and output specification for the subagent.
-# `model_tier: ModelTier` selects capability/cost tier (`"low"` default, `"medium"`, or clamped `"strong"`).
-# `context_files: Optional[list[str]]` optional Vault paths/protocols/`cache://` keys pre-hydrated from disk before boot.
-# `capability_profile: SubagentCapabilityProfile` selects `"readonly"` (default) vs. `"drafter"` (HITL Vault file mutators).
+# `model_tier: ModelTier` selects `"low"` (default), `"ultralow"` (provider-independent cheap summarizer), `"medium"`, or clamped `"strong"`.
+# `context_files: Optional[list[str]]` optional Vault paths (supports `:1-60` / `:tail:40` slices), protocols, or `cache://` keys.
+# `capability_profile: SubagentCapabilityProfile` selects `"readonly"`, `"drafter"`, `"vault_readonly"`, or `"vault_drafter"`.
 # `-> str` returns the subagent's final distilled synthesis or a fail-fast resolution error if any `context_files` path is invalid.
 @tool
 def spawn_subagent(
@@ -163,19 +167,19 @@ def spawn_subagent(
     context_files: Optional[list[str]] = None,
     capability_profile: SubagentCapabilityProfile = "readonly",
 ) -> str:
-    """Spawn an isolated subagent for parallel research, audit, synthesis, or HITL-staged Vault edits.
+    """Spawn an isolated subagent for external sweeps, large PDFs, or broad cross-section Vault workflows.
 
-    Emitting multiple `spawn_subagent` calls in one turn runs them concurrently in parallel.
-    Pass verified Vault paths, `Protocol - *.md` playbooks (verbatim rather than paraphrasing protocol buckets
-    in `task_prompt`), or `cache://...` keys via `context_files` for zero-turn pre-hydration.
+    Multiple calls in one turn run concurrently in parallel. Pass `context_files` (supports `:1-60` / `:tail:40` line slices).
 
     Args:
-        task_prompt: Self-contained objective, target scope, constraints, and expected output format.
-        model_tier: `"low"` (default) or `"medium"` for complex synthesis (`"strong"` clamps to `"low"` unless enabled).
-        context_files: Optional Vault paths/titles, `Protocol - *.md` files, or `cache://...` handles to pre-hydrate before Turn 1.
-        capability_profile: `"readonly"` (default: readers + `spawn_conversation`) or `"drafter"` (adds HITL `modify_file`, `create_file`, `move_file`, `delete_file`).
+        task_prompt: Self-contained objective, scope, and expected output format.
+        model_tier: `"low"` (default), `"ultralow"` (provider-independent ultra-cheap tier for summarizing emails/webpages/tabs), or `"medium"`.
+        context_files: Optional Vault paths (or `path.md:1-60,tail:40` slices), `Protocol - *.md` files, or `cache://...` keys.
+        capability_profile: `"readonly"` (default), `"drafter"` (adds HITL writers), `"vault_readonly"` (4 Vault readers), or `"vault_drafter"` (8 Vault tools).
     """
-    effective_tier: ModelTier = model_tier if model_tier in ("low", "medium", "strong") else "low"
+    effective_tier: ModelTier = (
+        model_tier if model_tier in ("ultralow", "low", "medium", "strong") else "low"
+    )
     effective_profile, sub_tools = resolve_subagent_tools(capability_profile)
     # Subagent Tier Clamp (`C3`): enforce Architect-Drafter cost boundary by clamping `"strong"` worker requests
     # down to `"low"` unless `NEXUS_ALLOW_STRONG_SUBAGENTS=true` is explicitly enabled in `.env` or settings.
@@ -193,10 +197,14 @@ def spawn_subagent(
     parent_convo = parent_ctx.get("conversation_id") or "nexus_primary"
     parent_thread = parent_ctx.get("thread_id") or parent_convo
 
-    # Match the parent turn's provider when chatting on Anthropic (e.g. `"anthropic:low"` -> `claude-haiku-5-5`)
-    # Scoped strictly to parent_convo so parallel swarms on different provider families never cross-contaminate
+    # `"ultralow"` resolves independently of the parent turn's provider (`NEXUS_MODEL_ULTRALOW`, e.g. `claude-haiku-5-5`
+    # spawned from a `gemini-4-hydrogen` Head Agent for high-volume email/web/tab summarization), whereas `"low"` / `"medium"`
+    # match the parent turn's provider when chatting on Anthropic (`"anthropic:low"` -> `claude-haiku-5-5`).
     parent_provider = get_active_turn_provider(parent_convo)
-    sub_tier_arg = f"anthropic:{effective_tier}" if parent_provider == "anthropic" else effective_tier
+    if effective_tier == "ultralow":
+        sub_tier_arg = "ultralow"
+    else:
+        sub_tier_arg = f"anthropic:{effective_tier}" if parent_provider == "anthropic" else effective_tier
     sub_resolved = resolve_model_config(sub_tier_arg)
     sub_model_name = sub_resolved["model_name"]
 
@@ -217,15 +225,22 @@ def spawn_subagent(
     tool_timeout_s = max(15.0, float(getattr(settings, "nexus_tool_timeout", 120) or 120))
     deadline = t0 + subagent_timeout_s
 
+    prehydrated_digests_token = None
     try:
-        # Resolve explicit `context_files` AND auto-discovered ancestor `Section Instructions.md` files before Turn 1.
-        # If any explicit path is hallucinated/missing on disk, fail fast and surface real sibling files to the Commander.
+        # Resolve explicit `context_files` (full or `:1-60` / `:tail:40` sliced) before Turn 1, and auto-discover
+        # ancestor `Section Instructions.md` strictly for write-capable (`drafter` / `vault_drafter`) profiles so
+        # read-only / ultralow extraction workers never absorb 15k+ chars of unneeded section governance boilerplate.
         effective_task_prompt = task_prompt
+        prehydrated_digests: dict[str, tuple[str, int]] = {}
+        should_auto_discover_sections = effective_profile in ("drafter", "vault_drafter")
         prehydrated_block, hydration_error = hydrate_subagent_context_files(
             context_files or [],
             task_prompt=task_prompt,
-            auto_discover_section_instructions=True,
+            auto_discover_section_instructions=should_auto_discover_sections,
+            out_full_digests=prehydrated_digests,
         )
+        if prehydrated_digests:
+            prehydrated_digests_token = set_prehydrated_subagent_digests(prehydrated_digests)
         if hydration_error:
             local_tracer.agent_start(
                 f"Subtask #{serial} ({effective_tier} · {effective_profile} · {sub_model_name}): {task_prompt}",
@@ -582,7 +597,9 @@ def spawn_subagent(
         local_tracer.agent_end(f"Failed after {elapsed_sub:.1f}s: {exc}")
         return err_report
     finally:
-        # Prune ephemeral subagent instruction-ledger entries before restoring parent execution scope.
+        # Prune ephemeral subagent instruction-ledger & pre-hydrated digest entries before restoring parent scope.
+        if prehydrated_digests_token is not None:
+            reset_prehydrated_subagent_digests(prehydrated_digests_token)
         clear_seen_instructions(sub_thread_id)
         reset_hitl_execution_context(sub_ctx_token)
         reset_trace_thread_id(trace_token)

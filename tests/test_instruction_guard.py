@@ -674,11 +674,12 @@ def test_spawn_subagent_autohydrates_section_instructions_from_context_files_and
     ctx_tok = set_hitl_execution_context(conversation_id=conv_id, thread_id=conv_id)
     trace_tok = set_trace_thread_id(conv_id)
     try:
-        # Case A: Explicit `context_files` omits `Section Instructions.md` -> auto-hydrated & Turn-1 write passes!
+        # Case A: Drafter `context_files` omits `Section Instructions.md` -> auto-hydrated & Turn-1 write passes!
         out_a = subagent_mod.spawn_subagent.invoke(
             {
                 "task_prompt": "Update Campaign status to Active.",
                 "model_tier": "low",
+                "capability_profile": "drafter",
                 "context_files": ["3. Operations/3.1. Career/Campaign.md"],
             }
         )
@@ -687,11 +688,23 @@ def test_spawn_subagent_autohydrates_section_instructions_from_context_files_and
         assert "Strict 0-2 YOE filter." in captured_prompts[-1]
         assert "✅ Surgical modification staged to HITL queue" in write_results[-1]
 
-        # When `Section Instructions.md` IS already explicitly in `context_files`, it is NOT duplicated.
+        # Readonly subagent omits auto-discovered `Section Instructions.md` unless explicitly requested in `context_files`!
+        subagent_mod.spawn_subagent.invoke(
+            {
+                "task_prompt": "Quick readonly lookup on Campaign.",
+                "model_tier": "low",
+                "capability_profile": "readonly",
+                "context_files": ["3. Operations/3.1. Career/Campaign.md"],
+            }
+        )
+        assert "Auto-Hydrated Section Instructions" not in captured_prompts[-1]
+
+        # When `Section Instructions.md` IS already explicitly in `context_files`, it is hydrated once and NOT duplicated.
         subagent_mod.spawn_subagent.invoke(
             {
                 "task_prompt": "Inspect Campaign.",
                 "model_tier": "low",
+                "capability_profile": "drafter",
                 "context_files": [
                     "3. Operations/3.1. Career/Campaign.md",
                     "3. Operations/3.1. Career/Section Instructions.md",
@@ -700,11 +713,12 @@ def test_spawn_subagent_autohydrates_section_instructions_from_context_files_and
         )
         assert captured_prompts[-1].count("Strict 0-2 YOE filter.") == 1
 
-        # Case B: `context_files=None`, `task_prompt` references `3.1. Career` and `[[Roadmap]]` -> auto-discovers BOTH!
+        # Case B: `context_files=None`, `drafter` `task_prompt` references `3.1. Career` and `[[Roadmap]]` -> auto-discovers BOTH!
         out_b = subagent_mod.spawn_subagent.invoke(
             {
                 "task_prompt": "Create new career listing in `3. Operations/3.1. Career/Saved/` and check [[Roadmap]].",
                 "model_tier": "low",
+                "capability_profile": "drafter",
             }
         )
         assert "Done." in out_b

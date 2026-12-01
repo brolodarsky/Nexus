@@ -31,7 +31,7 @@ export interface ModelPricingInfo {
 // Interface describing a single selectable model/tier option in the Chat UI
 export interface ModelOption {
   id: string;                 // Selection key passed as `model_tier` (e.g. "strong", "low", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
-  tier: "low" | "medium" | "strong" | string; // Capability/cost tier
+  tier: "ultralow" | "low" | "medium" | "strong" | string; // Capability/cost tier
   provider?: string;          // LLM provider family ("gemini", "anthropic", "openai")
   model_name: string;         // Concrete LLM identifier (e.g. "gemini-4-neon", "claude-opus-5-5")
   label: string;              // Standardized dropdown label (e.g. "Gemini 4 Neon", "Claude Opus 5.5")

@@ -34,10 +34,13 @@ class EngineSettings(BaseSettings):
     anthropic_model_low: str = "claude-haiku-5-5"
     anthropic_model_medium: str = "claude-sonnet-5-5"
     anthropic_model_strong: str = "claude-opus-5-5"
-    # Default tier selection (`"low"`, `"medium"`, or `"strong"`) for the parent NexusAgent vs. spawned subagents:
+    # Default tier selection (`"ultralow"`, `"low"`, `"medium"`, or `"strong"`) for the parent NexusAgent vs. spawned subagents:
     # Primary Commander defaults to `"medium"` (`gemini-4-hydrogen` / `claude-sonnet-5-5`), while subagents default to `"low"`.
+    # `"ultralow"` (`nexus_model_ultralow`, default `claude-haiku-5-5`) resolves independently of the active parent provider
+    # whenever its provider API key is configured, giving the Orchestrator an opt-in ~$0.10/$0.50 tier for high-volume email/web/tab summarization.
     nexus_primary_tier: str = "medium"
     nexus_subagent_tier: str = "low"
+    nexus_model_ultralow: str = "claude-haiku-5-5"
     # Subagent Tier Clamp (`C3`): prevents Head Agent turns from fanning out expensive `"strong"` workers by default.
     # Override via `NEXUS_ALLOW_STRONG_SUBAGENTS=true` in `.env` when deep multi-worker Opus/Neon synthesis is needed.
     nexus_allow_strong_subagents: bool = False
@@ -67,6 +70,10 @@ class EngineSettings(BaseSettings):
     #   spirals remain bounded (soft notice at 80%).
     subagent_max_turns: int = 25
     subagent_max_uncached_input_tokens: int = 450_000
+    # Default read_file unbounded-read ceilings (`C5` — prevents single un-sliced reads of 50k–65k-char logs/transcripts
+    # from flooding the active context window; overridden in `.env` via `NEXUS_READ_FILE_DEFAULT_MAX_LINES` / `..._MAX_CHARS`).
+    nexus_read_file_default_max_lines: int = 250
+    nexus_read_file_default_max_chars: int = 14_000
     tavily_api_key: Optional[str] = None
     
     # Gmail: auth lives in .secrets/token_gmail*.json (see shared_tools/gmail_engine.py); supports multiple accounts.

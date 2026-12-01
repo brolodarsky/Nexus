@@ -191,6 +191,7 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
 
 # Fallback baseline pricing by standardized tier when model name is unmapped
 TIER_FALLBACK_PRICING: Dict[str, Dict[str, float]] = {
+    "ultralow": MODEL_PRICING["claude-haiku-5-5"],
     "low": MODEL_PRICING["gemini-3.8-flash"],
     "medium": MODEL_PRICING["gemini-4-hydrogen"],
     "strong": MODEL_PRICING["gemini-4-neon"],

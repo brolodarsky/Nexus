@@ -332,12 +332,14 @@ def _find_target_start_line(source_text: str, target_text: str) -> Optional[int]
 
 # `working_base: Optional[str]` is the unbannered baseline note text (`None` for brand-new `create_file`).
 # `target_text: Optional[str]` is the contiguous `target` snippet passed to `modify_file` (`None` for `create_file`).
+# `target_line_1idx: Optional[int]` supplies an already-disambiguated 1-indexed line (e.g. from `section_heading`).
 # -> Optional[str] returns None when all governing rules were already seen in prior turns, or a blocking report otherwise.
 def check_write_instruction_gate(
     rel_vault_path: str,
     *,
     working_base: Optional[str] = None,
     target_text: Optional[str] = None,
+    target_line_1idx: Optional[int] = None,
     is_create: bool = False,
     vault_path: Optional[Path] = None,
     scope_id: Optional[str] = None,
@@ -370,17 +372,18 @@ def check_write_instruction_gate(
             fm_key = (rel_low, "frontmatter_instructions", _digest("\n".join(fm_rules)))
             fm_candidate = (fm_key, fm_rules)
 
-        if target_text:
-            target_line = _find_target_start_line(working_base, target_text)
-            if target_line is not None:
-                enclosing = vault_reader.extract_heading_context_for_line(
-                    working_base, target_line, inclusive=True
-                )
-                for heading in enclosing:
-                    rule = heading.get("inline_rule")
-                    if rule:
-                        h_key = (rel_low, f"heading_rule:{heading['text'].lower()}", _digest(rule))
-                        heading_candidates.append((h_key, heading))
+        resolved_line = target_line_1idx if target_line_1idx is not None else (
+            _find_target_start_line(working_base, target_text) if target_text else None
+        )
+        if resolved_line is not None:
+            enclosing = vault_reader.extract_heading_context_for_line(
+                working_base, resolved_line, inclusive=True
+            )
+            for heading in enclosing:
+                rule = heading.get("inline_rule")
+                if rule:
+                    h_key = (rel_low, f"heading_rule:{heading['text'].lower()}", _digest(rule))
+                    heading_candidates.append((h_key, heading))
 
     if not candidate_sections and fm_candidate is None and not heading_candidates:
         return None

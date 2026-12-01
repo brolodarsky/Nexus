@@ -6,16 +6,41 @@ Bridge, Tavily search, Telegram notifications, media transcription, resume compi
 Android ADB ingestion, conversation export, and branch spawning).
 """
 import contextlib
+import contextvars
+import hashlib
 import json
 import os
 import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from langchain_core.tools import tool
 
 from nexus.core.constants import PROJECT_ROOT, VAULT_PATH
+
+
+# ContextVar mapping `rel_vault_path_lower -> (sha256_hex, line_count)` for full files pre-hydrated into an active subagent.
+# Prevents ReAct loops from re-reading multi-thousand-token notes that are already verbatim in `# Pre-Hydrated Disk Context`,
+# while letting reads pass through immediately if the file was modified in HITL (changing its SHA-256) or sliced.
+_prehydrated_subagent_digests: contextvars.ContextVar[Optional[Dict[str, tuple[str, int]]]] = contextvars.ContextVar(
+    "_prehydrated_subagent_digests",
+    default=None,
+)
+
+
+def set_prehydrated_subagent_digests(
+    digests: Dict[str, tuple[str, int]],
+) -> contextvars.Token[Optional[Dict[str, tuple[str, int]]]]:
+    """Bind full pre-hydrated file SHA-256 digests to the active subagent execution context."""
+    return _prehydrated_subagent_digests.set(dict(digests))
+
+
+def reset_prehydrated_subagent_digests(
+    token: contextvars.Token[Optional[Dict[str, tuple[str, int]]]],
+) -> None:
+    """Restore the previous pre-hydrated digest map when a subagent exits."""
+    _prehydrated_subagent_digests.reset(token)
 
 
 # ── 1. Vault Directory & Navigation Tools ────────────────────────────────────
@@ -95,8 +120,10 @@ def read_vault_file_with_hitl_overlay(
     start_page: Optional[int] = None,
     end_page: Optional[int] = None,
     record_seen: bool = True,
+    apply_default_cap: bool = True,
 ) -> str:
     """Resolve and read a Vault note (with HITL overlays) or per-conversation `cache://` capture."""
+    from nexus.core.config import EngineSettings
     from nexus.core.conversation_cache import (
         format_captures_manifest,
         format_chat_blocks_manifest,
@@ -106,7 +133,14 @@ def read_vault_file_with_hitl_overlay(
     )
     from nexus.core.hitl_queue import get_pending_for_file
     from nexus.core.instruction_guard import record_read_instructions
-    from nexus.shared_tools.vault_reader import format_partial_read_context, read_note_content, resolve_vault_note_path
+    from nexus.shared_tools.vault_reader import (
+        compute_unbounded_read_end_idx,
+        extract_frontmatter_description,
+        format_heading_outline,
+        format_partial_read_context,
+        read_note_content,
+        resolve_vault_note_path,
+    )
 
     cleaned_ref = (file_path or "").strip()
     # 0. Support per-conversation external capture & chat-draft lookups (`cache://`, `cache://chat`, `cache://<key>`, or cached URLs)
@@ -156,12 +190,48 @@ def read_vault_file_with_hitl_overlay(
             )
             return f"{banner}--- {target_name} (Content prior to proposed deletion) ---\n{orig_text}"
 
+        is_unbounded = end_line is None
+        desc_text = extract_frontmatter_description(staged_text) if is_unbounded else None
+        desc_banner = f"[Description: {desc_text}]\n" if desc_text else ""
+
+        lines = staged_text.splitlines()
+        total_lines = len(lines)
+        s_idx = max(0, (start_line or 1) - 1) if start_line is not None else 0
+        was_truncated = False
+        if end_line is not None:
+            e_idx = min(total_lines, end_line)
+        elif apply_default_cap and total_lines > 0:
+            cfg = EngineSettings()
+            e_idx, was_truncated = compute_unbounded_read_end_idx(
+                lines,
+                s_idx,
+                max_lines=max(1, int(cfg.nexus_read_file_default_max_lines or 250)),
+                max_chars=max(500, int(cfg.nexus_read_file_default_max_chars or 14_000)),
+            )
+        else:
+            e_idx = total_lines
+
+        eff_seen_start = (s_idx + 1) if (start_line is not None or was_truncated) else None
+        eff_seen_end = e_idx if (end_line is not None or was_truncated) else None
         if record_seen:
             record_read_instructions(
                 norm_target_rel,
                 staged_text,
-                start_line=start_line,
-                end_line=end_line,
+                start_line=eff_seen_start,
+                end_line=eff_seen_end,
+            )
+
+        def _format_staged_truncation_footer(shown_chars: int) -> str:
+            if not was_truncated:
+                return ""
+            outline = format_heading_outline(staged_text)
+            outline_block = f"\n{outline}" if outline else ""
+            return (
+                f"\n\n[Truncated: showing lines {s_idx + 1}–{e_idx} of {total_lines} "
+                f"({shown_chars:,} of {len(staged_text):,} chars). "
+                f"Use `read_file(\"{norm_target_rel}\", start_line={e_idx + 1}, end_line=...)` or "
+                f"`search_vault(keyword=..., path=\"{norm_target_rel}\")` to inspect specific sections.]"
+                f"{outline_block}"
             )
 
         if action_type in ("move", "move_file"):
@@ -170,33 +240,29 @@ def read_vault_file_with_hitl_overlay(
                 f"[STAGED TO MOVE IN HITL QUEUE (Tx #{tx_id}: `{target_name}` → `{dest_name}`) — "
                 f"Showing proposed content awaiting human approval]\n\n"
             )
-            if start_line is not None or end_line is not None:
-                lines = staged_text.splitlines()
-                s_idx = max(0, (start_line or 1) - 1)
-                e_idx = min(len(lines), end_line or len(lines))
+            if start_line is not None or end_line is not None or was_truncated:
                 sliced = "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
                 ctx_banner = format_partial_read_context(staged_text, s_idx + 1, e_idx)
-                header_line = f"--- {target_name} → {dest_name} (Lines {s_idx + 1}-{e_idx} of {len(lines)}) ---"
+                header_line = f"--- {target_name} → {dest_name} (Lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
+                footer = _format_staged_truncation_footer(len(sliced))
                 if ctx_banner:
-                    return f"{banner}{header_line}\n{ctx_banner}\n\n{sliced}"
-                return f"{banner}{header_line}\n{sliced}"
-            return f"{banner}--- {target_name} → {dest_name} ---\n{staged_text}"
+                    return f"{banner}{header_line}\n{desc_banner}{ctx_banner}\n\n{sliced}{footer}"
+                return f"{banner}{header_line}\n{desc_banner}{sliced}{footer}"
+            return f"{banner}--- {target_name} → {dest_name} ---\n{desc_banner}{staged_text}"
 
         banner = (
             f"[STAGED IN HITL QUEUE (Tx #{tx_id} on `{target_name}`) — "
             f"Showing cumulative pending content awaiting human approval]\n\n"
         )
-        if start_line is not None or end_line is not None:
-            lines = staged_text.splitlines()
-            s_idx = max(0, (start_line or 1) - 1)
-            e_idx = min(len(lines), end_line or len(lines))
+        if start_line is not None or end_line is not None or was_truncated:
             sliced = "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
             ctx_banner = format_partial_read_context(staged_text, s_idx + 1, e_idx)
-            header_line = f"--- {target_name} (Lines {s_idx + 1}-{e_idx} of {len(lines)}) ---"
+            header_line = f"--- {target_name} (Lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
+            footer = _format_staged_truncation_footer(len(sliced))
             if ctx_banner:
-                return f"{banner}{header_line}\n{ctx_banner}\n\n{sliced}"
-            return f"{banner}{header_line}\n{sliced}"
-        return f"{banner}--- {target_name} ---\n{staged_text}"
+                return f"{banner}{header_line}\n{desc_banner}{ctx_banner}\n\n{sliced}{footer}"
+            return f"{banner}{header_line}\n{desc_banner}{sliced}{footer}"
+        return f"{banner}--- {target_name} ---\n{desc_banner}{staged_text}"
 
     # 2. Otherwise read directly from disk
     disk_result = read_note_content(
@@ -206,6 +272,7 @@ def read_vault_file_with_hitl_overlay(
         end_line=end_line,
         start_page=start_page,
         end_page=end_page,
+        apply_default_cap=apply_default_cap,
     )
     if (
         record_seen
@@ -216,27 +283,105 @@ def read_vault_file_with_hitl_overlay(
         try:
             rel_vault_path = str(resolved_path.relative_to(VAULT_PATH.resolve())).replace("\\", "/")
             raw_disk_text = resolved_path.read_text(encoding="utf-8")
+            eff_start = start_line
+            eff_end = end_line
+            if end_line is None and apply_default_cap:
+                raw_lines = raw_disk_text.splitlines()
+                s_0 = max(0, (start_line - 1) if start_line and start_line > 0 else 0)
+                if raw_lines:
+                    cfg = EngineSettings()
+                    e_0, truncated = compute_unbounded_read_end_idx(
+                        raw_lines,
+                        s_0,
+                        max_lines=max(1, int(cfg.nexus_read_file_default_max_lines or 250)),
+                        max_chars=max(500, int(cfg.nexus_read_file_default_max_chars or 14_000)),
+                    )
+                    if truncated:
+                        eff_start = s_0 + 1
+                        eff_end = e_0
             record_read_instructions(
                 rel_vault_path,
                 raw_disk_text,
-                start_line=start_line,
-                end_line=end_line,
+                start_line=eff_start,
+                end_line=eff_end,
             )
         except (OSError, UnicodeDecodeError):
             pass
     return disk_result
 
 
-# `context_files: Optional[List[str]]` lists Vault paths, unique note titles, or `cache://...` captures to pre-hydrate.
+# Matches optional line-slice suffixes on `context_files` entries, e.g.:
+# - `"2. Health/2.3. Psych/Log.md:1-60"`
+# - `"2. Health/2.3. Psych/Log.md:tail:40"` / `"Log.md:head:30"`
+# - `"2. Health/2.3. Psych/Log.md:1-60,tail:40"`
+_CONTEXT_FILE_SLICE_RE = re.compile(
+    r"^(.+?):((?:\d+-\d+|head:\d+|tail:\d+)(?:,(?:\d+-\d+|head:\d+|tail:\d+))*)$",
+    re.IGNORECASE,
+)
+
+
+# `raw_ref: str` is a single entry from `spawn_subagent(context_files=[...])`.
+# `-> tuple[str, Optional[str]]` returns `(base_vault_ref, slice_spec_or_none)`.
+def _split_context_file_slice_spec(raw_ref: str) -> tuple[str, Optional[str]]:
+    """Separate an optional `:1-60` / `:tail:40` slice suffix from a Vault note path without touching `cache://` or URLs."""
+    low = raw_ref.lower()
+    if low.startswith(("cache:", "http://", "https://")):
+        return raw_ref, None
+    m = _CONTEXT_FILE_SLICE_RE.match(raw_ref.strip())
+    if not m:
+        return raw_ref, None
+    return m.group(1).strip(), m.group(2).strip()
+
+
+# `slice_spec: str` is a comma-separated list of `A-B`, `head:N`, or `tail:N` selectors; `total_lines: int` is note length.
+# `-> List[tuple[int, int]]` returns sorted, coalesced 1-indexed inclusive `(start_line, end_line)` spans.
+def _resolve_slice_spec_spans(slice_spec: str, total_lines: int) -> List[tuple[int, int]]:
+    """Convert a `1-60,tail:40` slice expression into merged 1-indexed `(start_line, end_line)` spans."""
+    if total_lines <= 0:
+        return [(1, 1)]
+    raw_spans: List[tuple[int, int]] = []
+    for token in slice_spec.split(","):
+        part = token.strip().lower()
+        if not part:
+            continue
+        if part.startswith("head:"):
+            n = max(1, int(part.split(":", 1)[1]))
+            raw_spans.append((1, min(total_lines, n)))
+        elif part.startswith("tail:"):
+            n = max(1, int(part.split(":", 1)[1]))
+            raw_spans.append((max(1, total_lines - n + 1), total_lines))
+        elif "-" in part:
+            s_str, e_str = part.split("-", 1)
+            s_val = max(1, int(s_str))
+            e_val = min(total_lines, max(s_val, int(e_str)))
+            if s_val <= total_lines:
+                raw_spans.append((s_val, e_val))
+    if not raw_spans:
+        return [(1, total_lines)]
+    raw_spans.sort(key=lambda sp: (sp[0], sp[1]))
+    merged: List[tuple[int, int]] = [raw_spans[0]]
+    for s_val, e_val in raw_spans[1:]:
+        prev_s, prev_e = merged[-1]
+        # Coalesce overlapping or directly adjacent line windows so overlapping `1-60,tail:40` never prints lines twice
+        if s_val <= prev_e + 1:
+            merged[-1] = (prev_s, max(prev_e, e_val))
+        else:
+            merged.append((s_val, e_val))
+    return merged
+
+
+# `context_files: Optional[List[str]]` lists Vault paths (with optional `:1-60` / `:tail:40` slices), titles, or `cache://...` captures.
 # `task_prompt: Optional[str]` enables deterministic auto-discovery of touched `Section Instructions.md` files.
+# `out_full_digests: Optional[Dict[str, tuple[str, int]]]` optionally collects `(sha256, line_count)` for full pre-hydrated Vault notes.
 # -> tuple[Optional[str], Optional[str]] returns (prehydrated_markdown, None) on success or (None, fail_fast_error) if any path fails.
 def hydrate_subagent_context_files(
     context_files: Optional[List[str]],
     *,
     task_prompt: Optional[str] = None,
     auto_discover_section_instructions: bool = True,
+    out_full_digests: Optional[Dict[str, tuple[str, int]]] = None,
 ) -> tuple[Optional[str], Optional[str]]:
-    """Pre-hydrates Vault files, auto-discovered `Section Instructions.md`, and `cache://` captures for `spawn_subagent`."""
+    """Pre-hydrates Vault files (full or line-sliced), auto-discovered `Section Instructions.md`, and `cache://` captures."""
     from nexus.core.conversation_cache import (
         format_captures_manifest,
         format_chat_blocks_manifest,
@@ -274,7 +419,8 @@ def hydrate_subagent_context_files(
     seen_resolved_labels: set[str] = set()
     failure_blocks: List[str] = []
     resolved_vault_rel_paths: List[str] = []
-    prehydrated_records: List[tuple[str, str]] = []
+    # Tuple holds `(rel_label, raw_text, optional_slice_spans)` where `None` spans indicate full-file hydration
+    prehydrated_records: List[tuple[str, str, Optional[List[tuple[int, int]]]]] = []
 
     # Step 1: Resolve explicit `context_files` (with fail-fast diagnostics before any LLM call).
     for ref in ordered_refs:
@@ -321,48 +467,86 @@ def hydrate_subagent_context_files(
             failure_blocks.append(f"- `{ref}`: Cached capture not found in conversation `{active_convo}`.\n  {hint}")
             continue
 
-        resolved_path, err = resolve_vault_note_path(ref)
+        base_ref, slice_spec = _split_context_file_slice_spec(ref)
+        resolved_path, err = resolve_vault_note_path(base_ref)
         if err and ("outside the Vault" in err or "cannot be empty" in err):
             failure_blocks.append(f"- `{ref}`: {err}")
             continue
 
         if resolved_path is not None:
             rel_label = str(resolved_path.relative_to(VAULT_PATH.resolve())).replace("\\", "/")
-            if rel_label.lower() in seen_resolved_labels:
+            dedup_key = f"{rel_label.lower()}:{slice_spec.lower()}" if slice_spec else rel_label.lower()
+            if dedup_key in seen_resolved_labels or rel_label.lower() in seen_resolved_labels:
                 continue
-            content = read_vault_file_with_hitl_overlay(file_path=ref, record_seen=False)
+            raw_text = read_raw_vault_text_with_hitl(rel_label, vault_path=VAULT_PATH)
+            if slice_spec and raw_text is not None and resolved_path.suffix.lower() != ".pdf":
+                spans = _resolve_slice_spec_spans(slice_spec, len(raw_text.splitlines()))
+                slice_chunks = [
+                    read_vault_file_with_hitl_overlay(
+                        file_path=base_ref,
+                        start_line=sp_s,
+                        end_line=sp_e,
+                        record_seen=False,
+                    )
+                    for sp_s, sp_e in spans
+                ]
+                seen_resolved_labels.add(dedup_key)
+                resolved_sections.append(f"## `{rel_label}` *(slice `{slice_spec}`)*\n\n" + "\n\n".join(slice_chunks))
+                resolved_vault_rel_paths.append(rel_label)
+                prehydrated_records.append((rel_label, raw_text, spans))
+                continue
+
+            content = read_vault_file_with_hitl_overlay(file_path=base_ref, record_seen=False, apply_default_cap=False)
             if content.startswith(("Error reading file", "Error reading PDF")):
                 failure_blocks.append(f"- `{ref}`: {content}")
                 continue
             seen_resolved_labels.add(rel_label.lower())
             resolved_sections.append(f"## `{rel_label}`\n\n{content}")
             resolved_vault_rel_paths.append(rel_label)
-            raw_text = read_raw_vault_text_with_hitl(rel_label, vault_path=VAULT_PATH)
             if raw_text is not None:
-                prehydrated_records.append((rel_label, raw_text))
+                prehydrated_records.append((rel_label, raw_text, None))
             continue
 
         # Allow newly staged HITL `create_file` notes that are not yet committed to disk.
-        pending_tx = get_pending_for_file(ref)
+        pending_tx = get_pending_for_file(base_ref)
         if pending_tx and pending_tx.get("proposed_content") is not None:
-            rel_label = pending_tx.get("target_file", ref)
+            rel_label = pending_tx.get("target_file", base_ref)
             norm_rel = rel_label.replace("\\", "/")
             if norm_rel.startswith("Vault/"):
                 norm_rel = norm_rel[len("Vault/") :]
-            if norm_rel.lower() in seen_resolved_labels or rel_label.lower() in seen_resolved_labels:
+            staged_str = str(pending_tx["proposed_content"])
+            dedup_key = f"{norm_rel.lower()}:{slice_spec.lower()}" if slice_spec else norm_rel.lower()
+            if dedup_key in seen_resolved_labels or norm_rel.lower() in seen_resolved_labels:
                 continue
-            content = read_vault_file_with_hitl_overlay(file_path=ref, record_seen=False)
+            if slice_spec:
+                spans = _resolve_slice_spec_spans(slice_spec, len(staged_str.splitlines()))
+                slice_chunks = [
+                    read_vault_file_with_hitl_overlay(
+                        file_path=base_ref,
+                        start_line=sp_s,
+                        end_line=sp_e,
+                        record_seen=False,
+                    )
+                    for sp_s, sp_e in spans
+                ]
+                seen_resolved_labels.add(dedup_key)
+                resolved_sections.append(f"## `{rel_label}` *(slice `{slice_spec}`)*\n\n" + "\n\n".join(slice_chunks))
+                resolved_vault_rel_paths.append(norm_rel)
+                prehydrated_records.append((norm_rel, staged_str, spans))
+                continue
+
+            content = read_vault_file_with_hitl_overlay(file_path=base_ref, record_seen=False, apply_default_cap=False)
             seen_resolved_labels.add(rel_label.lower())
             seen_resolved_labels.add(norm_rel.lower())
             resolved_sections.append(f"## `{rel_label}`\n\n{content}")
             resolved_vault_rel_paths.append(norm_rel)
-            prehydrated_records.append((norm_rel, str(pending_tx["proposed_content"])))
+            prehydrated_records.append((norm_rel, staged_str, None))
             continue
 
         # Fail-fast hallucination catch: surface nearest directory contents and similar filenames on disk.
         msg_lines = [f"- `{ref}`: {err or 'File not found on disk.'}"]
         if not err or "Multiple files found" not in err:
-            diag = find_nearest_directory_and_matches(ref)
+            diag = find_nearest_directory_and_matches(base_ref)
             if diag.get("nearest_dir") and diag.get("directory_listing"):
                 msg_lines.append(
                     f"  Actual files in nearest matching directory (`{diag['nearest_dir']}`):\n"
@@ -393,7 +577,7 @@ def hydrate_subagent_context_files(
         for sec_rel in discovered_sections:
             if sec_rel.lower() in seen_resolved_labels:
                 continue
-            sec_content = read_vault_file_with_hitl_overlay(file_path=sec_rel, record_seen=False)
+            sec_content = read_vault_file_with_hitl_overlay(file_path=sec_rel, record_seen=False, apply_default_cap=False)
             if sec_content.startswith(("Error", "File not found", "Multiple files found")):
                 continue
             seen_resolved_labels.add(sec_rel.lower())
@@ -402,15 +586,29 @@ def hydrate_subagent_context_files(
             )
             raw_sec = read_raw_vault_text_with_hitl(sec_rel, vault_path=VAULT_PATH)
             if raw_sec is not None:
-                prehydrated_records.append((sec_rel, raw_sec))
+                prehydrated_records.append((sec_rel, raw_sec, None))
 
     # Step 4: Return None when neither explicit `context_files` nor governed section instructions applied.
     if not resolved_sections:
         return None, None
 
-    # Step 5: Mark all pre-hydrated files & section instructions as seen before Turn 1 so Turn-1 writes pass cleanly.
-    for rel_label, raw_text in prehydrated_records:
-        record_read_instructions(rel_label, raw_text, prehydrated=True)
+    # Step 5: Mark pre-hydrated files & section instructions as seen before Turn 1 so Turn-1 writes pass cleanly,
+    # and record SHA-256 digests for full (unsliced) files so duplicate subagent `read_file` calls short-circuit.
+    for rel_label, raw_text, slice_spans in prehydrated_records:
+        if slice_spans is None:
+            record_read_instructions(rel_label, raw_text, prehydrated=True)
+            if out_full_digests is not None:
+                digest = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
+                out_full_digests[rel_label.lower()] = (digest, len(raw_text.splitlines()))
+        else:
+            for sp_s, sp_e in slice_spans:
+                record_read_instructions(
+                    rel_label,
+                    raw_text,
+                    start_line=sp_s,
+                    end_line=sp_e,
+                    prehydrated=True,
+                )
 
     # Step 6: Assemble the `# Pre-Hydrated Disk Context` block prepended to the subagent's `HumanMessage`.
     prehydrated_block = (
@@ -434,7 +632,6 @@ def read_file(
     """Read a Vault note (including pending HITL edits), PDF, or `cache://` external capture.
 
     Sliced reads automatically prepend frontmatter `instructions:` and enclosing heading rules.
-    Offload >2-file reads to parallel `spawn_subagent(context_files=...)`.
 
     Args:
         file_path: Vault-relative path, unique filename, `"cache://"`, `"cache://chat"`, `"cache://<key>"`, or cached URL.
@@ -443,6 +640,34 @@ def read_file(
         start_page: Optional 1-indexed PDF start page (inclusive).
         end_page: Optional 1-indexed PDF end page (inclusive).
     """
+    # Short-circuit redundant full-file re-reads inside a subagent when the exact unmodified text is already
+    # verbatim in `# Pre-Hydrated Disk Context` (prevents multi-turn context duplication spirals).
+    active_digests = _prehydrated_subagent_digests.get()
+    if (
+        active_digests
+        and start_line is None
+        and end_line is None
+        and start_page is None
+        and end_page is None
+        and not file_path.strip().lower().startswith(("cache:", "http://", "https://"))
+    ):
+        from nexus.core.instruction_guard import read_raw_vault_text_with_hitl
+        from nexus.shared_tools.vault_reader import resolve_vault_note_path
+
+        resolved_p, _ = resolve_vault_note_path(file_path)
+        if resolved_p is not None and resolved_p.suffix.lower() != ".pdf":
+            rel_v = str(resolved_p.relative_to(VAULT_PATH.resolve())).replace("\\", "/")
+            cached_meta = active_digests.get(rel_v.lower())
+            if cached_meta is not None:
+                live_raw = read_raw_vault_text_with_hitl(rel_v, vault_path=VAULT_PATH)
+                if live_raw is not None:
+                    live_sha = hashlib.sha256(live_raw.encode("utf-8")).hexdigest()
+                    if live_sha == cached_meta[0]:
+                        return (
+                            f"[Already pre-hydrated verbatim in `# Pre-Hydrated Disk Context` above "
+                            f"(`{rel_v}`, {cached_meta[1]} lines) — use that content directly without re-reading.]"
+                        )
+
     return read_vault_file_with_hitl_overlay(
         file_path=file_path,
         start_line=start_line,
@@ -459,11 +684,11 @@ def search_vault(
     tags: Optional[List[str]] = None,
     keywords: Optional[List[str]] = None,
 ) -> str:
-    """Search Vault notes by keyword, multi-term `keywords=[...]` (OR-ranked), or YAML `tags`.
+    """Search Vault notes (or line-grep a single note) by keyword, `keywords=[...]` (OR-ranked), or YAML `tags`.
 
     Args:
         keyword: Optional single case-insensitive search term.
-        path: Optional Vault-relative folder path to scope the search.
+        path: Optional Vault-relative folder path or single note path.
         tags: Optional YAML frontmatter tags filter.
         keywords: Optional list of search terms evaluated together in one pass.
     """
@@ -504,18 +729,101 @@ def _normalize_line_endings(text: str) -> str:
     return text.replace("\r\n", "\n")
 
 
-def _apply_surgical_replacement(source_text: str, target: str, replacement: str) -> Optional[str]:
-    """Applies exact `target -> replacement` matching (with CRLF/LF normalization fallback). Returns None if not found."""
-    if target in source_text:
-        return source_text.replace(target, replacement)
+# `source_text: str` is full note text; `needle: str` is the normalized target string matched multiple times.
+# `file_label: str` is the display path used in the error message.
+# `-> str` formats exact 1-indexed line numbers and enclosing Markdown heading paths for every match.
+def _format_ambiguous_target_error(source_text: str, needle: str, file_label: str) -> str:
+    """Build an actionable fail-fast diagnostic when `target` appears `>1` times in a Vault note."""
+    from nexus.shared_tools.vault_reader import extract_heading_context_for_line
+
+    norm_source = _normalize_line_endings(source_text)
+    norm_needle = _normalize_line_endings(needle)
+    locations: List[str] = []
+    search_pos = 0
+    while True:
+        idx = norm_source.find(norm_needle, search_pos)
+        if idx == -1:
+            break
+        line_1idx = norm_source.count("\n", 0, idx) + 1
+        ancestors = extract_heading_context_for_line(norm_source, line_1idx, inclusive=True)
+        heading_path = " > ".join(h["raw_heading"] for h in ancestors) if ancestors else "top-of-file"
+        locations.append(f"L{line_1idx} (`{heading_path}`)")
+        search_pos = idx + max(1, len(norm_needle))
+
+    joined = ", ".join(locations[:8])
+    more = f" (+{len(locations) - 8} more)" if len(locations) > 8 else ""
+    return (
+        f"Error: Ambiguous `target` matched {len(locations)} locations in `{file_label}`: {joined}{more}. "
+        f"Include 2–3 surrounding lines in `target` or use `section_heading='Parent > Child'` so text is never duplicated."
+    )
+
+
+# `source_text: str`, `target: str`, `replacement: str`, `file_label: str` -> `(patched_or_none, ambiguity_error_or_none)`.
+def _apply_surgical_replacement_checked(
+    source_text: str,
+    target: str,
+    replacement: str,
+    file_label: str = "note",
+) -> tuple[Optional[str], Optional[str]]:
+    """Apply a strictly unique (`count == 1`) replacement, returning `(None, ambiguity_err)` if `target` matches `>1` times."""
+    exact_hits = source_text.count(target)
+    if exact_hits > 1:
+        return None, _format_ambiguous_target_error(source_text, target, file_label)
+    if exact_hits == 1:
+        return source_text.replace(target, replacement, 1), None
+
     norm_source = _normalize_line_endings(source_text)
     norm_target = _normalize_line_endings(target)
-    norm_replacement = _normalize_line_endings(replacement)
-    if norm_target in norm_source:
+    norm_hits = norm_source.count(norm_target)
+    if norm_hits > 1:
+        return None, _format_ambiguous_target_error(source_text, target, file_label)
+    if norm_hits == 1:
         uses_crlf = "\r\n" in source_text
-        patched_lf = norm_source.replace(norm_target, norm_replacement)
-        return patched_lf.replace("\n", "\r\n") if uses_crlf else patched_lf
-    return None
+        norm_replacement = _normalize_line_endings(replacement)
+        patched_lf = norm_source.replace(norm_target, norm_replacement, 1)
+        return (patched_lf.replace("\n", "\r\n") if uses_crlf else patched_lf), None
+    return None, None
+
+
+def _apply_surgical_replacement(source_text: str, target: str, replacement: str) -> Optional[str]:
+    """Applies exact unique `target -> replacement` matching (with CRLF/LF fallback). Returns None if missing or ambiguous."""
+    patched, _ = _apply_surgical_replacement_checked(source_text, target, replacement)
+    return patched
+
+
+# `added_texts: List[str]` contains newly written Markdown blocks; `current_target_file: Optional[str]` includes self-links.
+# `-> str` returns a trailing warning suffix ONLY when non-code `[[Wiki-Links]]` fail to resolve on disk or pending HITL.
+def _format_unresolved_wikilink_warning(
+    added_texts: List[str],
+    current_target_file: Optional[str] = None,
+) -> str:
+    """Deterministically verify newly staged `[[Wiki-Links]]` in <1ms/cached walk so agents skip manual link-search turns."""
+    combined = "\n".join(t for t in added_texts if t and "[[" in t)
+    if not combined:
+        return ""
+    from nexus.core.hitl_queue import get_pending_transactions
+    from nexus.shared_tools.vault_reader import find_unresolved_wikilinks
+
+    extra_paths: set[str] = set()
+    if current_target_file:
+        extra_paths.add(current_target_file)
+    try:
+        for tx in get_pending_transactions():
+            tf = tx.get("target_file")
+            df = tx.get("destination_file")
+            if tf:
+                extra_paths.add(str(tf))
+            if df:
+                extra_paths.add(str(df))
+    except Exception:
+        pass
+
+    unresolved = find_unresolved_wikilinks(combined, extra_valid_paths=extra_paths)
+    if not unresolved:
+        return ""
+    formatted = ", ".join(f"`[[{u}]]`" for u in unresolved[:6])
+    more = f" (+{len(unresolved) - 6} more)" if len(unresolved) > 6 else ""
+    return f"\n⚠️ Unresolved Wiki-Link(s) not found in Vault: {formatted}{more}."
 
 
 # Matches universal `{{cache:<key>}}` or `{{cache:cache://<key>}}` placeholders in `create_file` / `modify_file`
@@ -600,32 +908,69 @@ def _resolve_cache_placeholders(
 @tool
 def modify_file(
     file_path: str,
-    target: str,
-    replacement: str,
-    reasoning: str,
+    target: str = "",
+    replacement: str = "",
+    reasoning: str = "",
+    edits: Optional[List[Dict[str, str]]] = None,
+    section_heading: Optional[str] = None,
+    section_mode: Optional[Literal["append", "replace"]] = None,
 ) -> str:
-    """Surgically patch an exact `target` block in an existing (or pending HITL) Vault note with `replacement`.
+    """Surgically patch a Vault note via single `target`/`replacement`, multi-hunk `edits`, or `section_heading`.
 
-    Stacks onto pending HITL edits in place; enforces section/frontmatter instruction hydration.
-    Supports `{{cache:<key>}}` placeholders in `replacement` for deterministic verbatim capture splicing.
+    Rejects ambiguous duplicate matches; stacks onto pending HITL edits; verifies `[[Wiki-Links]]` and `{{cache:<key>}}`.
 
     Args:
         file_path: Vault-relative path or unique filename.
-        target: Exact contiguous text block to replace (read via `read_file` first).
-        replacement: Drop-in replacement text (or `""` to delete `target`; supports `{{cache:<key>}}`).
-        reasoning: Concise justification shown in the HITL review queue.
+        target: Unique contiguous text block to replace (omit when using `edits` or `section_heading`).
+        replacement: Replacement text (or appended/section body when `section_heading` is set; supports `{{cache:<key>}}`).
+        reasoning: Concise justification for HITL review.
+        edits: Optional list of `{"target": "...", "replacement": "..."}` dicts applied atomically in one turn.
+        section_heading: Optional heading or `'# Parent > ## Child'` path for zero-echo section edits.
+        section_mode: `'append'` (default when `section_heading` is set) or `'replace'`.
     """
     from nexus.core.hitl_queue import add_transaction, get_file_mutation_lock, get_pending_for_file
-    from nexus.shared_tools.vault_reader import resolve_vault_note_path
+    from nexus.shared_tools.vault_reader import apply_markdown_section_edit, resolve_vault_note_path
 
-    if not target:
-        return "Error: `target` cannot be empty in `modify_file`. Read the file first and pass the exact text block to replace, or use `create_file` for new files."
+    has_section = bool(section_heading and section_heading.strip())
+    has_batch = bool(edits)
 
-    spliced_replacement, splice_err, spliced_count = _resolve_cache_placeholders(replacement)
-    if splice_err:
-        return splice_err
-    assert spliced_replacement is not None
-    replacement = spliced_replacement
+    if not has_section and not has_batch and not target:
+        return (
+            "Error: `target` cannot be empty in `modify_file` (unless `edits` or `section_heading` is provided). "
+            "Read the file first and pass a unique text block to replace, or use `create_file` for new files."
+        )
+
+    # Expand `{{cache:<key>}}` placeholders across whichever edit mode was invoked
+    total_spliced = 0
+    added_texts: List[str] = []
+    normalized_hunks: List[tuple[str, str]] = []
+
+    if has_batch:
+        assert edits is not None
+        for idx, item in enumerate(edits, start=1):
+            if not isinstance(item, dict):
+                return f"Error: `edits[{idx}]` must be a dict with `'target'` and `'replacement'` keys."
+            h_target = str(item.get("target") or "")
+            h_repl = str(item.get("replacement") or "")
+            if not h_target:
+                return f"Error: `edits[{idx}]['target']` cannot be empty."
+            sp_repl, sp_err, sp_cnt = _resolve_cache_placeholders(h_repl)
+            if sp_err:
+                return sp_err
+            assert sp_repl is not None
+            total_spliced += sp_cnt
+            normalized_hunks.append((h_target, sp_repl))
+            added_texts.append(sp_repl)
+    else:
+        spliced_replacement, splice_err, spliced_count = _resolve_cache_placeholders(replacement)
+        if splice_err:
+            return splice_err
+        assert spliced_replacement is not None
+        replacement = spliced_replacement
+        total_spliced += spliced_count
+        added_texts.append(replacement)
+        if not has_section:
+            normalized_hunks.append((target, replacement))
 
     resolved_path, err = resolve_vault_note_path(file_path)
     if err and ("outside the Vault" in err or "cannot be empty" in err):
@@ -675,34 +1020,68 @@ def modify_file(
             else "modify"
         )
 
-        # Apply replacement onto the active working base (staged content first; fallback to disk if agent matched pre-stage text)
-        proposed_content = _apply_surgical_replacement(working_base, target, replacement)
-        if proposed_content is None and disk_content is not None and working_base != disk_content:
-            # Agent matched against raw disk text; apply to disk_content only if `target` is also patched into `working_base`
-            return (
-                f"Error: `target` text was not found in the active staged version of `{hitl_target_file}` "
-                f"(Pending HITL Tx #{pending_tx['id']}). Call `read_file(\"{file_path}\")` to see the current staged text "
-                f"and apply your surgical edit on top of it."
+        gate_targets: List[str] = []
+        if has_section:
+            assert section_heading is not None
+            eff_mode = section_mode or "append"
+            proposed_content, gate_anchor, sec_err = apply_markdown_section_edit(
+                working_base,
+                section_heading=section_heading,
+                section_mode=eff_mode,
+                new_body=replacement,
             )
-        if proposed_content is None:
-            return (
-                f"Error: `target` text was not found in `{hitl_target_file}`. "
-                f"Call `read_file` to inspect the exact current lines and whitespace before calling `modify_file`."
-            )
+            if sec_err is not None:
+                return sec_err
+            assert proposed_content is not None
+            if gate_anchor:
+                gate_targets.append(gate_anchor)
+        else:
+            current_buf = working_base
+            for idx, (h_target, h_repl) in enumerate(normalized_hunks, start=1):
+                patched_buf, ambig_err = _apply_surgical_replacement_checked(
+                    current_buf,
+                    h_target,
+                    h_repl,
+                    file_label=hitl_target_file,
+                )
+                if ambig_err is not None:
+                    return ambig_err
+                if patched_buf is None:
+                    hunk_prefix = f"Hunk #{idx} " if len(normalized_hunks) > 1 else ""
+                    if disk_content is not None and working_base != disk_content:
+                        return (
+                            f"Error: {hunk_prefix}`target` text was not found in the active staged version of `{hitl_target_file}` "
+                            f"(Pending HITL Tx #{pending_tx['id']}). Call `read_file(\"{file_path}\")` to see the current staged text "
+                            f"and apply your surgical edit on top of it."
+                        )
+                    return (
+                        f"Error: {hunk_prefix}`target` text was not found in `{hitl_target_file}`. "
+                        f"Call `read_file` to inspect the exact current lines and whitespace before calling `modify_file`."
+                    )
+                gate_targets.append(h_target)
+                current_buf = patched_buf
+            proposed_content = current_buf
 
         # Write-time instruction hydration gate: block until ancestor Section Instructions, frontmatter, & inline rules are seen.
-        from nexus.core.instruction_guard import check_write_instruction_gate
+        from nexus.core.instruction_guard import check_write_instruction_gate, record_read_instructions
 
         rel_for_gate = hitl_target_file[len("Vault/") :] if hitl_target_file.startswith("Vault/") else hitl_target_file
-        gate_msg = check_write_instruction_gate(
-            rel_for_gate,
-            working_base=working_base,
-            target_text=target,
-            is_create=False,
-            vault_path=VAULT_PATH,
-        )
-        if gate_msg is not None:
-            return gate_msg
+        for gt in (gate_targets or [None]):
+            explicit_line: Optional[int] = None
+            eff_target_txt: Optional[str] = gt
+            if isinstance(gt, str) and gt.startswith("__LINE__:"):
+                explicit_line = int(gt.split(":", 1)[1])
+                eff_target_txt = None
+            gate_msg = check_write_instruction_gate(
+                rel_for_gate,
+                working_base=working_base,
+                target_text=eff_target_txt,
+                target_line_1idx=explicit_line,
+                is_create=False,
+                vault_path=VAULT_PATH,
+            )
+            if gate_msg is not None:
+                return gate_msg
 
         tx_id = add_transaction(
             agent_name="nexus_agent",
@@ -710,17 +1089,21 @@ def modify_file(
             target_file=hitl_target_file,
             proposed_content=proposed_content,
             original_content=baseline_original,
-            reasoning=reasoning,
+            reasoning=reasoning or "Surgical Vault note update",
         )
-        splice_note = f" (spliced {spliced_count} cached capture(s) verbatim)" if spliced_count > 0 else ""
+        # Register any headings/rules modified by this agent's own approved staging so subsequent stacked edits don't self-block
+        record_read_instructions(rel_for_gate, proposed_content, prehydrated=True)
+        splice_note = f" (spliced {total_spliced} cached capture(s) verbatim)" if total_spliced > 0 else ""
+        hunk_note = f" ({len(normalized_hunks)} hunks)" if len(normalized_hunks) > 1 else ""
+        link_warn = _format_unresolved_wikilink_warning(added_texts, current_target_file=hitl_target_file)
         if pending_tx:
             return (
-                f"✅ Surgical modification stacked onto existing pending HITL Transaction #{tx_id} on `{hitl_target_file}`"
-                f"{splice_note} (cumulative diff updated in place). Awaiting human approval."
+                f"✅ Surgical modification{hunk_note} stacked onto existing pending HITL Transaction #{tx_id} on `{hitl_target_file}`"
+                f"{splice_note} (cumulative diff updated in place). Awaiting human approval.{link_warn}"
             )
         return (
-            f"✅ Surgical modification staged to HITL queue (Transaction #{tx_id} on `{hitl_target_file}`)"
-            f"{splice_note}. Awaiting human approval."
+            f"✅ Surgical modification{hunk_note} staged to HITL queue (Transaction #{tx_id} on `{hitl_target_file}`)"
+            f"{splice_note}. Awaiting human approval.{link_warn}"
         )
 
 
@@ -800,9 +1183,10 @@ def create_file(
             reasoning=reasoning,
         )
         splice_note = f" (spliced {spliced_count} cached capture(s) verbatim)" if spliced_count > 0 else ""
+        link_warn = _format_unresolved_wikilink_warning([content], current_target_file=hitl_target_file)
         return (
             f"✅ File {'overwrite' if original_content is not None else 'creation'} staged to HITL queue "
-            f"(Transaction #{tx_id} on `{hitl_target_file}`){splice_note}. Awaiting human approval."
+            f"(Transaction #{tx_id} on `{hitl_target_file}`){splice_note}. Awaiting human approval.{link_warn}"
         )
 
 

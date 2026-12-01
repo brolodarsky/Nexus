@@ -38,8 +38,52 @@ ANTHROPIC_MODEL_LOW = settings.anthropic_model_low
 ANTHROPIC_MODEL_MEDIUM = settings.anthropic_model_medium
 ANTHROPIC_MODEL_STRONG = settings.anthropic_model_strong
 
-# Type alias defining the three standardized reasoning/cost tiers across providers
-ModelTier = Literal["low", "medium", "strong"]
+# Type alias defining the four standardized reasoning/cost tiers across providers (`"ultralow"` is provider-independent opt-in)
+ModelTier = Literal["ultralow", "low", "medium", "strong"]
+
+
+# `live_settings: EngineSettings` carries active `.env` API keys and `nexus_model_ultralow` override.
+# `explicit_provider: str | None` forces a specific provider only when the caller passed `"<provider>:ultralow"` or `provider=...`.
+# `-> tuple[str, str]` returns `(resolved_provider, resolved_model_name)` for the `"ultralow"` capability tier.
+def _resolve_ultralow_target(
+    live_settings: EngineSettings,
+    explicit_provider: str | None = None,
+) -> tuple[str, str]:
+    """Resolve `"ultralow"` independently of the parent turn's provider (falling back cleanly to available API keys)."""
+    gemini_key = live_settings.gemini_api_key or live_settings.google_api_key or GEMINI_API_KEY
+    anthropic_key = live_settings.anthropic_api_key or ANTHROPIC_API_KEY
+    openai_key = live_settings.openai_api_key or OPENAI_API_KEY
+
+    if explicit_provider == "anthropic":
+        return "anthropic", _normalize_anthropic_model_name(live_settings.anthropic_model_low)
+    if explicit_provider == "openai":
+        return "openai", AI_MODEL_LOW
+    if explicit_provider == "gemini":
+        return "gemini", live_settings.gemini_model_low
+
+    configured = _normalize_anthropic_model_name((live_settings.nexus_model_ultralow or "claude-haiku-5-5").strip())
+    lower_cfg = configured.lower()
+    if any(tok in lower_cfg for tok in ("claude", "haiku", "sonnet", "opus")):
+        cfg_provider = "anthropic"
+    elif any(tok in lower_cfg for tok in ("gpt", "mini", "terra", "sol", "o1", "o3")):
+        cfg_provider = "openai"
+    else:
+        cfg_provider = "gemini"
+
+    key_present = {
+        "anthropic": bool(anthropic_key),
+        "openai": bool(openai_key),
+        "gemini": bool(gemini_key),
+    }
+    # Use the configured ultralow model whenever its provider key is present (or when no keys are set in dry unit tests)
+    if key_present.get(cfg_provider) or not any(key_present.values()):
+        return cfg_provider, configured
+    # Otherwise fall back deterministically to the cheapest available configured provider
+    if anthropic_key:
+        return "anthropic", _normalize_anthropic_model_name(live_settings.anthropic_model_low)
+    if openai_key:
+        return "openai", AI_MODEL_LOW
+    return "gemini", live_settings.gemini_model_low
 
 
 # `model_id: str` is an incoming Anthropic model string (e.g. `"claude-opus-5.5"`, `"claude-sonnet-5.5"`, `"claude-haiku-5.5"`, or `"claude-opus-4-5"`).
@@ -115,13 +159,19 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
     # Normalize requested tier/model; fall back to `nexus_primary_tier` from `.env` (default `"medium"`) when omitted
     raw_choice = (tier or "").strip()
     lower_choice = raw_choice.lower()
-    default_tier = live_settings.nexus_primary_tier if live_settings.nexus_primary_tier in ("low", "medium", "strong") else "medium"
+    explicit_provider_override: str | None = provider.strip().lower() if provider else None
+    default_tier = (
+        live_settings.nexus_primary_tier
+        if live_settings.nexus_primary_tier in ("ultralow", "low", "medium", "strong")
+        else "medium"
+    )
 
-    # Support `"provider:tier"` composite selectors (e.g. `"anthropic:strong"`, `"anthropic:low"`, `"gemini:strong"`)
+    # Support `"provider:tier"` composite selectors (e.g. `"anthropic:strong"`, `"anthropic:low"`, `"openai:ultralow"`)
     if ":" in lower_choice:
         prefix_prov, suffix_tier = lower_choice.split(":", 1)
         if prefix_prov in provider_maps:
             active_provider = prefix_prov
+            explicit_provider_override = prefix_prov
             raw_choice = suffix_tier.strip()
             lower_choice = raw_choice.lower()
 
@@ -129,7 +179,18 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
 
     if not raw_choice or lower_choice in ("default", "auto"):
         effective_tier = default_tier
-        model_name = active_map[effective_tier]
+        if effective_tier == "ultralow":
+            active_provider, model_name = _resolve_ultralow_target(
+                live_settings, explicit_provider=explicit_provider_override
+            )
+        else:
+            model_name = active_map[effective_tier]
+    elif lower_choice in ("ultralow", "ultra-low", "ultra_low"):
+        # Provider-independent opt-in tier for ultra-cheap summarization/extraction (`NEXUS_MODEL_ULTRALOW`)
+        active_provider, model_name = _resolve_ultralow_target(
+            live_settings, explicit_provider=explicit_provider_override
+        )
+        effective_tier = "ultralow"
     elif lower_choice in ("gemini-4-neon", "neon"):
         # Explicit selection of Neon maps symmetrically to Gemini `"strong"` tier
         active_provider = "gemini"
@@ -167,6 +228,7 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
         "strong": f"Strong · {model_name}",
         "medium": f"Medium · {model_name}",
         "low": f"Fast · {model_name}",
+        "ultralow": f"Ultra-Low · {model_name}",
     }
     return {
         "tier": effective_tier,
