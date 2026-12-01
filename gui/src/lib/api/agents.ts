@@ -79,6 +79,7 @@ export interface Conversation {
   title_source?: "placeholder" | "auto" | "manual" | "legacy" | string | null; // Provenance tracking whether AI auto-title ran or user renamed manually
   last_model_tier?: string | null;       // Remembered capability tier ("strong", "medium", "low") from the latest turn
   last_model_name?: string | null;       // Remembered concrete model identifier (e.g. "claude-opus-5-5", "gemini-4-neon") from the latest turn
+  archived_at?: string | null;           // ISO-8601 UTC timestamp when soft-archived (`null`/undefined = active thread)
 }
 
 // Interface representing an isolated subagent lifecycle within a structured run snapshot
@@ -188,9 +189,45 @@ export async function getMessageTrace(messageId: number): Promise<TraceEvent[]> 
   return res.trace || [];
 }
 
-// Lists all active conversation threads for the UI sidebar
-export async function getConversations(): Promise<Conversation[]> {
-  return apiFetch<Conversation[]>("/api/agents/ask/conversations");
+// Lists conversation threads for the UI sidebar (defaults to active non-archived threads)
+// - options.includeArchived: when true, includes both active and archived conversations
+// - options.archivedOnly: when true, returns only archived conversations
+export async function getConversations(options?: {
+  includeArchived?: boolean;
+  archivedOnly?: boolean;
+}): Promise<Conversation[]> {
+  const params = new URLSearchParams();
+  if (options?.archivedOnly) {
+    params.set("archived_only", "true");
+  } else if (options?.includeArchived) {
+    params.set("include_archived", "true");
+  }
+  const qs = params.toString();
+  return apiFetch<Conversation[]>(`/api/agents/ask/conversations${qs ? `?${qs}` : ""}`);
+}
+
+// Soft-archives a conversation thread so it moves to the Archived sidebar tab without deleting history
+export async function archiveConversation(
+  conversationId: string
+): Promise<{ status: string; conversation_id: string; archived_at: string }> {
+  return apiFetch<{ status: string; conversation_id: string; archived_at: string }>(
+    `/api/agents/ask/conversations/${encodeURIComponent(conversationId)}/archive`,
+    {
+      method: "POST",
+    }
+  );
+}
+
+// Restores a soft-archived conversation thread back to the Active sidebar list
+export async function unarchiveConversation(
+  conversationId: string
+): Promise<{ status: string; conversation_id: string }> {
+  return apiFetch<{ status: string; conversation_id: string }>(
+    `/api/agents/ask/conversations/${encodeURIComponent(conversationId)}/unarchive`,
+    {
+      method: "POST",
+    }
+  );
 }
 
 // Creates a new conversation thread entry in chats.db (optionally seeding its remembered model metadata)

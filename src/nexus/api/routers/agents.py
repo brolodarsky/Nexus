@@ -40,6 +40,7 @@ from nexus.core.run_logger import log_run, list_runs, get_run
 from nexus.core.chats_db import (
     log_message, get_chat_history, get_message_trace,
     create_conversation, get_conversations, get_conversation,
+    archive_conversation, unarchive_conversation,
     delete_conversation, update_conversation_title,
     revert_last_turn, delete_run_record,
     get_trace_blob, get_trace_blobs_batch,
@@ -418,11 +419,11 @@ async def get_models_catalog():
     from nexus.core.constants import get_available_models
     return get_available_models()
 
-# Returns all conversation threads for sidebar rendering
+# Returns conversation threads for sidebar rendering (default: active non-archived threads only)
 @router.get("/ask/conversations")
-async def list_conversations():
-    """Fetches all conversation metadata from SQLite chats.db."""
-    return get_conversations()
+async def list_conversations(include_archived: bool = False, archived_only: bool = False):
+    """Fetches conversation metadata from SQLite chats.db, segregating archived threads by default."""
+    return get_conversations(include_archived=include_archived, archived_only=archived_only)
 
 # Pydantic schema for creating a new conversation
 class CreateConversationRequest(BaseModel):
@@ -451,6 +452,41 @@ async def remove_conversation(conversation_id: str):
             _cancel_active_run_record(active_run)
     delete_conversation(conversation_id)
     return {"status": "deleted"}
+
+# Soft-archives a conversation (sets `archived_at` while keeping 100% of messages, runs, and traces intact)
+@router.post("/ask/conversations/{conversation_id}/archive")
+async def archive_conversation_endpoint(conversation_id: str):
+    """Moves a conversation thread into the Archived sidebar view without deleting history or telemetry."""
+    # Prevent archiving mid-turn while an SSE run is actively streaming for this conversation
+    with _active_runs_lock:
+        active_run = _active_runs.get(conversation_id)
+        if active_run and not active_run.is_stopped and active_run.terminal_event is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot archive a conversation while an agent turn is running.",
+            )
+
+    conv = await asyncio.to_thread(get_conversation, conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail=f"Conversation '{conversation_id}' not found.")
+
+    archived_at = await asyncio.to_thread(archive_conversation, conversation_id)
+    return {
+        "status": "archived",
+        "conversation_id": conversation_id,
+        "archived_at": archived_at,
+    }
+
+# Restores an archived conversation back to the active sidebar list
+@router.post("/ask/conversations/{conversation_id}/unarchive")
+async def unarchive_conversation_endpoint(conversation_id: str):
+    """Clears `archived_at` so a conversation returns to the active sidebar list."""
+    conv = await asyncio.to_thread(get_conversation, conversation_id)
+    if not conv:
+        raise HTTPException(status_code=404, detail=f"Conversation '{conversation_id}' not found.")
+
+    await asyncio.to_thread(unarchive_conversation, conversation_id)
+    return {"status": "unarchived", "conversation_id": conversation_id}
 
 # Pydantic schema for renaming a conversation
 class UpdateTitleRequest(BaseModel):

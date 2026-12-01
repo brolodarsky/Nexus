@@ -17,6 +17,8 @@ import {
   getAvailableModels,
   getChatHistory,
   getConversations,
+  archiveConversation,
+  unarchiveConversation,
   getConversationCaptures,
   createConversation,
   deleteConversation,
@@ -96,6 +98,10 @@ function resolveBoostRevertOption(
 
 export default function ChatPage() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
+  // archivedConversations: soft-archived threads fetched separately so the main Active sidebar stays decluttered
+  const [archivedConversations, setArchivedConversations] = useState<Conversation[]>([]);
+  // sidebarView: toggles the conversation sidebar between Active and Archived threads
+  const [sidebarView, setSidebarView] = useState<"active" | "archived">("active");
   const [activeConvId, setActiveConvId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   // input: externally-driven composer seed value (updated on hydration, thread switch, prompt suggestion, or submit clear)
@@ -141,8 +147,10 @@ export default function ChatPage() {
   const selectedModelTierRef = useRef<string>("medium");
   const singleTurnBoostRef = useRef<boolean>(false);
   const baselineModelIdRef = useRef<string>("medium");
-  // conversationsRef: mirror of `conversations` so mount/switch callbacks read latest list synchronously
+  // conversationsRef / archivedConversationsRef / sidebarViewRef: mirror lists & active tab for async callbacks
   const conversationsRef = useRef<Conversation[]>([]);
+  const archivedConversationsRef = useRef<Conversation[]>([]);
+  const sidebarViewRef = useRef<"active" | "archived">("active");
   // userOverrodeModelRef: tracks whether user manually picked a model in the active thread so async loads don't clobber it
   const userOverrodeModelRef = useRef<boolean>(false);
   // lastSseActivityAtRef: tracks timestamp of last received SSE chunk/heartbeat to detect half-open or tab-frozen sockets
@@ -207,6 +215,33 @@ export default function ChatPage() {
   useEffect(() => {
     conversationsRef.current = conversations;
   }, [conversations]);
+
+  useEffect(() => {
+    archivedConversationsRef.current = archivedConversations;
+  }, [archivedConversations]);
+
+  useEffect(() => {
+    sidebarViewRef.current = sidebarView;
+  }, [sidebarView]);
+
+  // Unified deduplicated list across Active + Archived so branch lineage and activeConv lookup always resolve
+  const allConversations = useMemo(() => {
+    const seen = new Set<string>();
+    const merged: Conversation[] = [];
+    for (const c of conversations) {
+      if (!seen.has(c.id)) {
+        seen.add(c.id);
+        merged.push(c);
+      }
+    }
+    for (const c of archivedConversations) {
+      if (!seen.has(c.id)) {
+        seen.add(c.id);
+        merged.push(c);
+      }
+    }
+    return merged;
+  }, [conversations, archivedConversations]);
 
   // Programmatically sets the composer input value and increments `inputSyncId` so `ChatInputBar` snaps to `nextText`
   const setProgrammaticInput = useCallback((nextText: string) => {
@@ -327,7 +362,8 @@ export default function ChatPage() {
         if (!userOverrodeModelRef.current) {
           const currentConvId = activeConvIdRef.current;
           const activeConvRecord = currentConvId
-            ? conversationsRef.current.find((c) => c.id === currentConvId)
+            ? conversationsRef.current.find((c) => c.id === currentConvId) ??
+              archivedConversationsRef.current.find((c) => c.id === currentConvId)
             : undefined;
           if (activeConvRecord) {
             appliedConversationModel = applyConversationModel(
@@ -379,33 +415,44 @@ export default function ChatPage() {
       .then((res) => setActiveRunIds(res.active_runs.map((r) => r.conversation_id)))
       .catch(() => {});
 
-    getConversations()
-      .then((convos) => {
+    Promise.all([getConversations(), getConversations({ archivedOnly: true })])
+      .then(([convos, archivedConvos]) => {
         conversationsRef.current = convos;
         setConversations(convos);
-        if (convos.length > 0) {
-          // By default, select the most recent conversation (convos[0] sorted by last_updated DESC in SQLite)
-          let targetId = convos[0].id;
-          try {
-            const savedActiveConv = localStorage.getItem(ACTIVE_CONV_STORAGE_KEY);
-            // If a specific conversation ID was saved and exists in the database, restore it
-            if (savedActiveConv && savedActiveConv !== "__new__" && convos.some((c) => c.id === savedActiveConv)) {
-              targetId = savedActiveConv;
-            }
-          } catch {
-            // Gracefully fallback to the most recent conversation
+        archivedConversationsRef.current = archivedConvos;
+        setArchivedConversations(archivedConvos);
+
+        let savedActiveConv: string | null = null;
+        try {
+          savedActiveConv = localStorage.getItem(ACTIVE_CONV_STORAGE_KEY);
+        } catch {
+          // Ignore storage access errors
+        }
+
+        const matchedActive =
+          savedActiveConv && savedActiveConv !== "__new__"
+            ? convos.find((c) => c.id === savedActiveConv)
+            : undefined;
+        const matchedArchived =
+          savedActiveConv && savedActiveConv !== "__new__" && !matchedActive
+            ? archivedConvos.find((c) => c.id === savedActiveConv)
+            : undefined;
+
+        const targetConv = matchedActive ?? matchedArchived ?? (convos.length > 0 ? convos[0] : undefined);
+        if (targetConv) {
+          if (matchedArchived) {
+            sidebarViewRef.current = "archived";
+            setSidebarView("archived");
           }
+          const targetId = targetConv.id;
           activeConvIdRef.current = targetId;
           setActiveConvId(targetId);
           setProgrammaticInput(draftsRef.current[targetId] ?? "");
           if (!userOverrodeModelRef.current) {
-            const targetConv = convos.find((c) => c.id === targetId);
-            if (targetConv) {
-              applyConversationModel(
-                { name: targetConv.last_model_name, tier: targetConv.last_model_tier },
-                modelOptionsRef.current
-              );
-            }
+            applyConversationModel(
+              { name: targetConv.last_model_name, tier: targetConv.last_model_tier },
+              modelOptionsRef.current
+            );
           }
           try {
             localStorage.setItem(ACTIVE_CONV_STORAGE_KEY, targetId);
@@ -497,14 +544,19 @@ export default function ChatPage() {
     inputRef.current?.focus();
   }, []);
 
-  // Fetches conversations from SQLite and filters out UUIDs already deleted locally during this session
+  // Fetches active and archived conversations from SQLite and filters out UUIDs already deleted locally during this session
   const reloadVisibleConversations = useCallback(() => {
-    return getConversations().then((list) => {
-      const visible = list.filter((c) => !deletedConvIdsRef.current.has(c.id));
-      conversationsRef.current = visible;
-      setConversations(visible);
-      return visible;
-    });
+    return Promise.all([getConversations(), getConversations({ archivedOnly: true })]).then(
+      ([activeList, archivedList]) => {
+        const visibleActive = activeList.filter((c) => !deletedConvIdsRef.current.has(c.id));
+        const visibleArchived = archivedList.filter((c) => !deletedConvIdsRef.current.has(c.id));
+        conversationsRef.current = visibleActive;
+        setConversations(visibleActive);
+        archivedConversationsRef.current = visibleArchived;
+        setArchivedConversations(visibleArchived);
+        return [...visibleActive, ...visibleArchived];
+      }
+    );
   }, []);
 
   // Handles expected 404 deletion races silently and reconciles sidebar state on title mutation failures
@@ -541,16 +593,26 @@ export default function ChatPage() {
               // Drop stale title responses if the user deleted this thread before auto-title returned
               if (deletedConvIdsRef.current.has(conv.id)) return;
               if (titleRes.title && (titleRes.status === "updated" || titleRes.status === "unchanged")) {
+                const nextTitleSource =
+                  titleRes.status === "updated" && !titleRes.fallback ? "auto" : undefined;
                 setConversations((prev) =>
                   prev.map((c) =>
                     c.id === conv.id
                       ? {
                           ...c,
                           title: titleRes.title!,
-                          title_source:
-                            titleRes.status === "updated" && !titleRes.fallback
-                              ? "auto"
-                              : c.title_source,
+                          title_source: nextTitleSource ?? c.title_source,
+                        }
+                      : c
+                  )
+                );
+                setArchivedConversations((prev) =>
+                  prev.map((c) =>
+                    c.id === conv.id
+                      ? {
+                          ...c,
+                          title: titleRes.title!,
+                          title_source: nextTitleSource ?? c.title_source,
                         }
                       : c
                   )
@@ -922,7 +984,9 @@ export default function ChatPage() {
         // Sync remembered model from conversation baseline or active run on thread switches/initial load
         // (never on background polls or window focus, and never overriding a manual dropdown pick or 1× Boost revert)
         if (options?.syncModelFromRemote && !userOverrodeModelRef.current) {
-          const convRecord = conversationsRef.current.find((c) => c.id === convId);
+          const convRecord =
+            conversationsRef.current.find((c) => c.id === convId) ??
+            archivedConversationsRef.current.find((c) => c.id === convId);
           if (
             activeStatus.active &&
             !alreadyCommittedAssistant &&
@@ -1302,10 +1366,21 @@ export default function ChatPage() {
       setProgrammaticInput(nextDraft);
       setPendingImages([]);
 
-      // 3. Switch active thread, restore its remembered model selector, and persist selection
+      // 3. Switch active thread, restore its remembered model selector, and sync sidebar tab if switching across Active/Archived
       userOverrodeModelRef.current = false;
-      const targetConv = conversationsRef.current.find((c) => c.id === newConvId);
+      const activeTarget = conversationsRef.current.find((c) => c.id === newConvId);
+      const archivedTarget = activeTarget
+        ? undefined
+        : archivedConversationsRef.current.find((c) => c.id === newConvId);
+      const targetConv = activeTarget ?? archivedTarget;
       if (targetConv) {
+        if (archivedTarget) {
+          sidebarViewRef.current = "archived";
+          setSidebarView("archived");
+        } else {
+          sidebarViewRef.current = "active";
+          setSidebarView("active");
+        }
         applyConversationModel(
           { name: targetConv.last_model_name, tier: targetConv.last_model_tier },
           modelOptionsRef.current
@@ -1408,14 +1483,16 @@ export default function ChatPage() {
       setActiveRunIds((prev) => prev.filter((cid) => cid !== id));
 
       await deleteConversation(id);
-      const remainingConvs = conversations.filter(
+      const remainingActive = conversationsRef.current.filter(
         (c) => c.id !== id && !deletedConvIdsRef.current.has(c.id)
       );
-      setConversations((prev) => {
-        const next = prev.filter((c) => c.id !== id);
-        conversationsRef.current = next;
-        return next;
-      });
+      const remainingArchived = archivedConversationsRef.current.filter(
+        (c) => c.id !== id && !deletedConvIdsRef.current.has(c.id)
+      );
+      conversationsRef.current = remainingActive;
+      setConversations(remainingActive);
+      archivedConversationsRef.current = remainingArchived;
+      setArchivedConversations(remainingArchived);
 
       if (draftPersistTimerRef.current) {
         clearTimeout(draftPersistTimerRef.current);
@@ -1430,7 +1507,13 @@ export default function ChatPage() {
       persistDrafts(updatedDrafts);
 
       if (activeConvId === id) {
-        const nextConv = remainingConvs.length > 0 ? remainingConvs[0] : null;
+        const pool =
+          sidebarViewRef.current === "archived"
+            ? remainingArchived.length > 0
+              ? remainingArchived
+              : remainingActive
+            : remainingActive;
+        const nextConv = pool.length > 0 ? pool[0] : null;
         const nextId = nextConv ? nextConv.id : null;
         userOverrodeModelRef.current = false;
         if (nextConv) {
@@ -1454,8 +1537,94 @@ export default function ChatPage() {
         }
       }
     },
-    [conversations, activeConvId, setProgrammaticInput, applyConversationModel]
+    [activeConvId, setProgrammaticInput, applyConversationModel]
   );
+
+  // Soft-archives a conversation thread, preserving all messages/telemetry/drafts while segregating it from Active
+  const handleArchiveChat = useCallback(
+    async (id: string) => {
+      if (activeRunIdsRef.current.includes(id)) return;
+      try {
+        const res = await archiveConversation(id);
+        const target =
+          conversationsRef.current.find((c) => c.id === id) ??
+          archivedConversationsRef.current.find((c) => c.id === id);
+        const archivedRecord: Conversation | null = target
+          ? { ...target, archived_at: res.archived_at }
+          : null;
+
+        const nextActive = conversationsRef.current.filter((c) => c.id !== id);
+        conversationsRef.current = nextActive;
+        setConversations(nextActive);
+
+        if (archivedRecord) {
+          const nextArchived = [
+            archivedRecord,
+            ...archivedConversationsRef.current.filter((c) => c.id !== id),
+          ];
+          archivedConversationsRef.current = nextArchived;
+          setArchivedConversations(nextArchived);
+        }
+
+        if (activeConvIdRef.current === id && sidebarViewRef.current === "active") {
+          const nextConv = nextActive.length > 0 ? nextActive[0] : null;
+          const nextId = nextConv ? nextConv.id : null;
+          userOverrodeModelRef.current = false;
+          if (nextConv) {
+            applyConversationModel(
+              { name: nextConv.last_model_name, tier: nextConv.last_model_tier },
+              modelOptionsRef.current
+            );
+          }
+          activeConvIdRef.current = nextId;
+          setActiveConvId(nextId);
+          const nextDraft =
+            (nextId ? draftsRef.current[nextId] : draftsRef.current[DRAFT_NEW_KEY]) ?? "";
+          setProgrammaticInput(nextDraft);
+          try {
+            localStorage.setItem(ACTIVE_CONV_STORAGE_KEY, nextId ?? "__new__");
+          } catch {
+            // Ignore storage errors
+          }
+        }
+      } catch (err) {
+        console.error("Failed to archive conversation:", err);
+      }
+    },
+    [setProgrammaticInput, applyConversationModel]
+  );
+
+  // Restores a soft-archived conversation thread back to the Active sidebar list
+  const handleUnarchiveChat = useCallback(async (id: string) => {
+    try {
+      await unarchiveConversation(id);
+      const target =
+        archivedConversationsRef.current.find((c) => c.id === id) ??
+        conversationsRef.current.find((c) => c.id === id);
+      const nextArchived = archivedConversationsRef.current.filter((c) => c.id !== id);
+      archivedConversationsRef.current = nextArchived;
+      setArchivedConversations(nextArchived);
+
+      if (target) {
+        const restored: Conversation = { ...target, archived_at: null };
+        const nextActive = [restored, ...conversationsRef.current.filter((c) => c.id !== id)];
+        conversationsRef.current = nextActive;
+        setConversations(nextActive);
+      }
+
+      sidebarViewRef.current = "active";
+      setSidebarView("active");
+      activeConvIdRef.current = id;
+      setActiveConvId(id);
+      try {
+        localStorage.setItem(ACTIVE_CONV_STORAGE_KEY, id);
+      } catch {
+        // Ignore storage errors
+      }
+    } catch (err) {
+      console.error("Failed to unarchive conversation:", err);
+    }
+  }, []);
 
   // Updates the display title for a conversation in SQLite chats.db and synchronizes local UI state
   // - convId: UUID string identifying the target conversation row
@@ -1465,6 +1634,9 @@ export default function ChatPage() {
     if (!trimmed) return;
     // Optimistically update conversation title and mark as manual so background auto-titling cannot clobber it
     setConversations((prev) =>
+      prev.map((c) => (c.id === convId ? { ...c, title: trimmed, title_source: "manual" } : c))
+    );
+    setArchivedConversations((prev) =>
       prev.map((c) => (c.id === convId ? { ...c, title: trimmed, title_source: "manual" } : c))
     );
     try {
@@ -1480,6 +1652,9 @@ export default function ChatPage() {
       const res = await autoGenerateConversationTitle(convId, true);
       if (res.title && !deletedConvIdsRef.current.has(convId)) {
         setConversations((prev) =>
+          prev.map((c) => (c.id === convId ? { ...c, title: res.title!, title_source: "auto" } : c))
+        );
+        setArchivedConversations((prev) =>
           prev.map((c) => (c.id === convId ? { ...c, title: res.title!, title_source: "auto" } : c))
         );
       }
@@ -1545,24 +1720,49 @@ export default function ChatPage() {
         });
       } else {
         activeStreamConvIdRef.current = targetConvId;
-        // Optimistically bump `last_updated`, record remembered model (unless 1× Boost), and move the active thread to index 0
+        // Optimistically bump `last_updated`, record remembered model (unless 1× Boost),
+        // auto-unarchive if the user replied inside an archived thread, and move it to index 0
         const bumpedIso = new Date().toISOString();
-        setConversations((prev) => {
-          const target = prev.find((c) => c.id === targetConvId);
-          if (!target) return prev;
-          const next = [
-            {
-              ...target,
-              last_updated: bumpedIso,
-              ...(isBoostedTurn
-                ? {}
-                : { last_model_tier: turnTier, last_model_name: turnModelName }),
-            },
-            ...prev.filter((c) => c.id !== targetConvId),
+        const archivedSource = archivedConversationsRef.current.find((c) => c.id === targetConvId);
+        if (archivedSource) {
+          const nextArchived = archivedConversationsRef.current.filter((c) => c.id !== targetConvId);
+          archivedConversationsRef.current = nextArchived;
+          setArchivedConversations(nextArchived);
+
+          const restoredConv: Conversation = {
+            ...archivedSource,
+            archived_at: null,
+            last_updated: bumpedIso,
+            ...(isBoostedTurn
+              ? {}
+              : { last_model_tier: turnTier, last_model_name: turnModelName }),
+          };
+          const nextActive = [
+            restoredConv,
+            ...conversationsRef.current.filter((c) => c.id !== targetConvId),
           ];
-          conversationsRef.current = next;
-          return next;
-        });
+          conversationsRef.current = nextActive;
+          setConversations(nextActive);
+          sidebarViewRef.current = "active";
+          setSidebarView("active");
+        } else {
+          setConversations((prev) => {
+            const target = prev.find((c) => c.id === targetConvId);
+            if (!target) return prev;
+            const next = [
+              {
+                ...target,
+                last_updated: bumpedIso,
+                ...(isBoostedTurn
+                  ? {}
+                  : { last_model_tier: turnTier, last_model_name: turnModelName }),
+              },
+              ...prev.filter((c) => c.id !== targetConvId),
+            ];
+            conversationsRef.current = next;
+            return next;
+          });
+        }
       }
 
       const expectedReplyMinLength = messagesRef.current.length + 2;
@@ -1665,17 +1865,14 @@ export default function ChatPage() {
       setMessages(mapHistoryEntriesToMessages(history));
 
       // 5. Refresh conversations list and external capture cache count
-      getConversations().then((list) => {
-        conversationsRef.current = list;
-        setConversations(list);
-      });
+      void reloadVisibleConversations();
       void refreshConversationCaptures(activeConvId);
     } catch (err) {
       console.error("Failed to stop and revert turn:", err);
     } finally {
       inputRef.current?.focus();
     }
-  }, [activeConvId, setProgrammaticInput, refreshConversationCaptures]);
+  }, [activeConvId, setProgrammaticInput, refreshConversationCaptures, reloadVisibleConversations]);
 
   // handleToggleSidebarCollapse: memoized handler to toggle left conversation history menu and persist choice
   const handleToggleSidebarCollapse = useCallback((collapsed: boolean) => {
@@ -1791,11 +1988,8 @@ export default function ChatPage() {
   }, [activeConvId, refreshConversationCaptures]);
 
   const handleRefreshConversations = useCallback(async () => {
-    const list = await getConversations();
-    conversationsRef.current = list;
-    setConversations(list);
-    return list;
-  }, []);
+    return reloadVisibleConversations();
+  }, [reloadVisibleConversations]);
 
   const {
     activeConversation: activeConv,
@@ -1807,7 +2001,7 @@ export default function ChatPage() {
     handleBranchFromMessage,
     handleMergeBranchToParent,
   } = useChatBranching({
-    conversations,
+    conversations: allConversations,
     activeConvId,
     selectedModelTier,
     onRefreshConversations: handleRefreshConversations,
@@ -1835,6 +2029,7 @@ export default function ChatPage() {
       {/* ── Collapsible Conversation History Sidebar Menu ──── */}
       <ChatSidebar
         conversations={conversations}
+        archivedConversations={archivedConversations}
         activeConvId={activeConvId}
         isCollapsed={isSidebarCollapsed}
         isMobileOpen={isMobileSidebarOpen}
@@ -1842,11 +2037,16 @@ export default function ChatPage() {
         selectedModelTier={selectedModelTier}
         drafts={drafts}
         activeRunConvIds={activeRunIds}
+        sidebarView={sidebarView}
+        onChangeSidebarView={setSidebarView}
         onToggleCollapse={handleToggleSidebarCollapse}
         onCloseMobile={() => setIsMobileSidebarOpen(false)}
         onSelectConversation={handleSelectConversation}
         onSelectModelTier={handleSelectModelTier}
         onNewChat={handleNewChat}
+        onArchiveConversation={handleArchiveChat}
+        onUnarchiveConversation={handleUnarchiveChat}
+        onDeleteConversation={handleDeleteChat}
       />
 
       {/* ── Main Chat Area ──────────────────────────────────── */}
@@ -1854,9 +2054,13 @@ export default function ChatPage() {
         <ChatHeader
           title={activeConv?.title}
           activeConvId={activeConvId}
+          isArchived={Boolean(activeConv?.archived_at)}
+          isRunning={Boolean(activeConvId && activeRunIds.includes(activeConvId))}
           onOpenMobileSidebar={() => setIsMobileSidebarOpen(true)}
           onUpdateTitle={handleUpdateTitle}
           onAutoGenerateTitle={handleAutoGenerateTitle}
+          onArchiveChat={handleArchiveChat}
+          onUnarchiveChat={handleUnarchiveChat}
           onDeleteChat={handleDeleteChat}
           cacheCount={cacheCaptures.length}
           onOpenCache={handleOpenCacheModal}
@@ -1885,6 +2089,32 @@ export default function ChatPage() {
           onBranchMessage={handleBranchFromMessage}
           onSelectConversation={handleSelectConversation}
         />
+
+        {activeConv?.archived_at && (
+          <div className="px-4 md:px-8 py-2 border-t border-amber-500/25 bg-amber-500/10 flex items-center justify-between gap-3 flex-wrap shrink-0">
+            <div className="flex items-center gap-2 text-xs text-amber-200 min-w-0">
+              <span className="px-2 py-0.5 rounded-full text-[0.65rem] font-mono font-semibold bg-amber-500/20 border border-amber-500/35 text-amber-300 shrink-0">
+                Archived
+              </span>
+              <span className="truncate text-amber-100/80">
+                Archived on{" "}
+                {new Date(activeConv.archived_at).toLocaleDateString(undefined, {
+                  month: "short",
+                  day: "numeric",
+                  year: "numeric",
+                })}
+                . Send a message below to automatically unarchive and continue.
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleUnarchiveChat(activeConv.id)}
+              className="px-2.5 py-1 rounded-lg text-xs font-medium bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 transition-colors shrink-0 cursor-pointer"
+            >
+              Unarchive
+            </button>
+          </div>
+        )}
 
         <ChatInputBar
           input={input}

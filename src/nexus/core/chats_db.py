@@ -86,7 +86,8 @@ def init_db():
                 merged_at TEXT,
                 title_source TEXT DEFAULT 'placeholder',
                 last_model_tier TEXT,
-                last_model_name TEXT
+                last_model_name TEXT,
+                archived_at TEXT
             )
         """)
         conn.execute("""
@@ -148,6 +149,9 @@ def init_db():
         if "last_model_name" not in conv_cols:
             conn.execute("ALTER TABLE conversations ADD COLUMN last_model_name TEXT")
             added_last_model_cols = True
+        # Soft-archive timestamp (`NULL` = active sidebar thread, ISO-8601 UTC = segregated in Archived view)
+        if "archived_at" not in conv_cols:
+            conn.execute("ALTER TABLE conversations ADD COLUMN archived_at TEXT")
 
         # Index (conversation_id, id) so chronological history reads and latest-model lookups stay fast
         conn.execute(
@@ -155,6 +159,10 @@ def init_db():
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_run_id ON messages (run_id)"
+        )
+        # Index (archived_at, last_updated DESC) so default Active vs. Archived sidebar queries stay indexed
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_conversations_archived_at ON conversations (archived_at, last_updated DESC)"
         )
 
         # One-time backfill for existing databases upgraded with `last_model_*` columns:
@@ -1306,9 +1314,28 @@ def mark_branch_merged(conversation_id: str) -> str:
     return now
 
 
-def get_conversations() -> list[dict]:
+# `include_archived: bool` includes both active and archived rows; `archived_only: bool` returns strictly archived rows.
+def get_conversations(
+    include_archived: bool = False,
+    archived_only: bool = False,
+) -> list[dict]:
+    """
+    Lists conversation metadata rows from `chats.db` sorted newest-first.
+
+    By default (`include_archived=False`, `archived_only=False`), returns only active threads
+    (`archived_at IS NULL`) so archived threads stay segregated from the main sidebar.
+    """
     with _get_conn() as conn:
-        rows = conn.execute("SELECT * FROM conversations ORDER BY last_updated DESC").fetchall()
+        if archived_only:
+            rows = conn.execute(
+                "SELECT * FROM conversations WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, last_updated DESC"
+            ).fetchall()
+        elif include_archived:
+            rows = conn.execute("SELECT * FROM conversations ORDER BY last_updated DESC").fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM conversations WHERE archived_at IS NULL ORDER BY last_updated DESC"
+            ).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -1316,6 +1343,50 @@ def get_conversation(conversation_id: str) -> dict | None:
     with _get_conn() as conn:
         row = conn.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
         return dict(row) if row else None
+
+
+def archive_conversation(conversation_id: str) -> str | None:
+    """
+    Soft-archives a conversation by setting `archived_at` without modifying messages, runs, or traces.
+
+    If the thread is already archived, preserves its original `archived_at` timestamp; returns None if missing.
+    """
+    if not conversation_id:
+        return None
+    now = datetime.now(timezone.utc).isoformat()
+    with _get_conn() as conn:
+        row = conn.execute(
+            "SELECT archived_at FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if not row:
+            return None
+        # Preserve original archive timestamp if already archived (idempotent archive operation)
+        if row["archived_at"]:
+            return row["archived_at"]
+        conn.execute(
+            "UPDATE conversations SET archived_at = ? WHERE id = ?",
+            (now, conversation_id),
+        )
+        conn.commit()
+    return now
+
+
+def unarchive_conversation(conversation_id: str) -> bool:
+    """
+    Restores an archived conversation to the active sidebar by clearing `archived_at` (`NULL`).
+
+    Returns True if the conversation row exists in `chats.db`, False otherwise.
+    """
+    if not conversation_id:
+        return False
+    with _get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE conversations SET archived_at = NULL WHERE id = ?",
+            (conversation_id,),
+        )
+        conn.commit()
+        return cur.rowcount > 0
 
 
 def delete_conversation(conversation_id: str):
@@ -1540,13 +1611,18 @@ def log_message(
         # Only overwrite remembered model metadata when this message actually carries model attribution
         # and the caller did not flag it as a single-turn `1× Boost` (`persist_conversation_model=False`);
         # synthetic entries (`branch_context`, `branch_merge`) and boosted turns preserve the baseline model.
+        # Sending a new `user` message into an archived thread automatically unarchives it (`archived_at = NULL`).
+        auto_unarchive_clause = ", archived_at = NULL" if role == "user" else ""
         if persist_conversation_model and (model_tier or model_name):
             conn.execute(
-                "UPDATE conversations SET last_updated = ?, last_model_tier = ?, last_model_name = ? WHERE id = ?",
+                f"UPDATE conversations SET last_updated = ?, last_model_tier = ?, last_model_name = ?{auto_unarchive_clause} WHERE id = ?",
                 (now, model_tier, model_name, conversation_id),
             )
         else:
-            conn.execute("UPDATE conversations SET last_updated = ? WHERE id = ?", (now, conversation_id))
+            conn.execute(
+                f"UPDATE conversations SET last_updated = ?{auto_unarchive_clause} WHERE id = ?",
+                (now, conversation_id),
+            )
         conn.commit()
         return msg_id
 

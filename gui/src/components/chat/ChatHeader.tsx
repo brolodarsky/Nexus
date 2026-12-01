@@ -16,15 +16,23 @@ import { copyTextToClipboard, formatShortId } from "./types";
 // - onOpenMobileSidebar: optional callback invoked on mobile (< 768px) to open the slide-over conversation drawer
 // - onUpdateTitle: optional async callback invoked when committing an edited conversation title
 // - onAutoGenerateTitle: optional async callback invoked to generate a smart AI title via fast low-tier model
+// - isArchived: optional boolean indicating whether the active conversation is currently soft-archived
+// - isRunning: optional boolean disabling archival while an agent turn is actively streaming
+// - onArchiveChat: optional async callback invoked to soft-archive the active conversation thread
+// - onUnarchiveChat: optional async callback invoked to restore an archived conversation thread
 // - onDeleteChat: optional async callback invoked to delete the active conversation thread
 // - cacheCount: live number of external captures cached in the active conversation (`0` when empty)
 // - onOpenCache: optional callback invoked when the user clicks the right-side Cache button
 export interface ChatHeaderProps {
   title?: string;
   activeConvId?: string | null;
+  isArchived?: boolean;
+  isRunning?: boolean;
   onOpenMobileSidebar?: () => void;
   onUpdateTitle?: (id: string, newTitle: string) => Promise<void> | void;
   onAutoGenerateTitle?: (id: string) => Promise<void> | void;
+  onArchiveChat?: (id: string) => Promise<void> | void;
+  onUnarchiveChat?: (id: string) => Promise<void> | void;
   onDeleteChat?: (id: string) => Promise<void> | void;
   cacheCount?: number;
   onOpenCache?: () => void;
@@ -33,9 +41,13 @@ export interface ChatHeaderProps {
 const ChatHeader = memo(function ChatHeader({
   title,
   activeConvId,
+  isArchived = false,
+  isRunning = false,
   onOpenMobileSidebar,
   onUpdateTitle,
   onAutoGenerateTitle,
+  onArchiveChat,
+  onUnarchiveChat,
   onDeleteChat,
   cacheCount = 0,
   onOpenCache,
@@ -147,11 +159,29 @@ const ChatHeader = memo(function ChatHeader({
     }, 1500);
   };
 
+  // Archives or unarchives the active conversation thread via parent orchestrator callback
+  const handleToggleArchive = async () => {
+    if (!activeConvId) return;
+    if (isArchived) {
+      if (!onUnarchiveChat) return;
+      setIsMenuOpen(false);
+      await onUnarchiveChat(activeConvId);
+      return;
+    }
+    if (!onArchiveChat || isRunning) return;
+    setIsMenuOpen(false);
+    await onArchiveChat(activeConvId);
+  };
+
   // Deletes active conversation thread via parent orchestrator callback
   const handleDelete = async () => {
     if (!activeConvId || !onDeleteChat) return;
     setIsMenuOpen(false);
-    if (window.confirm("Are you sure you want to delete this conversation?")) {
+    if (
+      window.confirm(
+        "Permanently delete this conversation? Use Archive to hide it without losing history."
+      )
+    ) {
       await onDeleteChat(activeConvId);
     }
   };
@@ -223,6 +253,15 @@ const ChatHeader = memo(function ChatHeader({
             >
               <span className="gradient-text">{title || "Chat"}</span>
             </h1>
+
+            {activeConvId && isArchived && (
+              <span
+                className="shrink-0 inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[0.65rem] font-mono font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                title="This conversation is currently in the Archived view"
+              >
+                <span>Archived</span>
+              </span>
+            )}
 
             {activeConvId && (
               <div className="flex items-center gap-1.5 shrink-0">
@@ -327,6 +366,38 @@ const ChatHeader = memo(function ChatHeader({
                           )}
                         </span>
                       </button>
+
+                      {/* Archive / Unarchive conversation action */}
+                      {(isArchived ? onUnarchiveChat : onArchiveChat) && (
+                        <>
+                          <div className="my-1 border-t border-border-subtle" />
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={!isArchived && isRunning}
+                            onClick={handleToggleArchive}
+                            title={
+                              !isArchived && isRunning
+                                ? "Wait for the active run to finish before archiving"
+                                : isArchived
+                                  ? "Restore conversation to Active sidebar"
+                                  : "Move conversation to Archived sidebar without losing history"
+                            }
+                            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors text-left ${
+                              !isArchived && isRunning
+                                ? "text-text-muted/60 cursor-not-allowed"
+                                : isArchived
+                                  ? "text-emerald-300 hover:bg-emerald-500/10"
+                                  : "text-text-secondary hover:text-amber-300 hover:bg-amber-500/10"
+                            }`}
+                          >
+                            <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                              <path strokeLinecap="round" strokeLinejoin="round" d="M21 8v13H3V8M1 3h22v5H1zM10 12h4" />
+                            </svg>
+                            <span>{isArchived ? "Unarchive conversation" : "Archive conversation"}</span>
+                          </button>
+                        </>
+                      )}
 
                       {/* Visual separator before destructive action */}
                       {onDeleteChat && <div className="my-1 border-t border-border-subtle" />}
