@@ -3,10 +3,11 @@
  * and history extraction helpers in `gui/src/components/chat/types.ts`.
  *
  * Verifies:
- * 1. Exact concrete model resolution across Gemini (Argon, Hydrogen, Flash) and Anthropic (Opus, Sonnet, Haiku 5.5).
+ * 1. Exact concrete model resolution across Gemini (Neon, Hydrogen, Flash) and Anthropic (Opus, Sonnet, Haiku 5.5).
  * 2. Cross-provider tier isolation: `claude-haiku-5-5` (`tier: "low"`) and `gemini-4-hydrogen` (`tier: "low"`)
  *    never collide with Gemini Flash (`id: "low"`), and unlisted models (`gpt-5.6-sol`) return `null`.
- * 3. Retired Anthropic 4.5 IDs migrate cleanly to their 5.5 catalog entries.
+ * 3. Retired Anthropic 4.5 IDs and legacy Gemini 4 Argon migrate cleanly to current catalog entries, while badge
+ *    formatting and cost fallback preserve legacy Gemini 4 Argon attribution.
  * 4. `extractLastUsedModelFromHistory` returns the newest attributed turn while skipping trailing
  *    synthetic `branch_merge` / `branch_context` entries and falling back to trace events.
  */
@@ -37,9 +38,15 @@ const {
   FALLBACK_MODELS,
   resolveConversationModelSelection,
   extractLastUsedModelFromHistory,
+  formatModelBadgeLabel,
+  extractTurnCost,
 } = mod.exports;
 
 // 1. Standard Gemini & Anthropic exact resolutions (including cross-provider "low" tier isolation)
+assert.strictEqual(
+  resolveConversationModelSelection(FALLBACK_MODELS, { name: "gemini-4-neon", tier: "strong" }),
+  "strong"
+);
 assert.strictEqual(
   resolveConversationModelSelection(FALLBACK_MODELS, { name: "gemini-4-argon", tier: "strong" }),
   "strong"
@@ -153,5 +160,21 @@ assert.deepStrictEqual(
 );
 
 assert.deepStrictEqual(extractLastUsedModelFromHistory([]), null);
+
+// 7. Badge formatting and cost fallback for Gemini 4 Neon and legacy Gemini 4 Argon
+assert.strictEqual(formatModelBadgeLabel("gemini-4-neon", "strong"), "GEMINI 4 NEON");
+assert.strictEqual(formatModelBadgeLabel("gemini-4-argon", "strong"), "GEMINI 4 ARGON");
+
+const neonTrace = [
+  {
+    type: "info",
+    data: { input_tokens: 1_000_000, cached_tokens: 800_000, output_tokens: 100_000 },
+  },
+];
+// Neon: 200k uncached * $3/1M ($0.60) + 800k cached * $0.15/1M ($0.12) + 100k out * $15/1M ($1.50) = $2.22
+assert.strictEqual(extractTurnCost(neonTrace, null, "gemini-4-neon", "strong"), 2.22);
+// Legacy Argon: 200k uncached * $2/$4 + 800k cached * $0.10/$0.20 + 100k out * $10/$20 = $1.48 (pre-Dec 1) or $2.96 (Dec 1+)
+const argonCost = extractTurnCost(neonTrace, null, "gemini-4-argon", "strong");
+assert.ok(argonCost === 1.48 || argonCost === 2.96, `Unexpected legacy Argon cost: ${argonCost}`);
 
 console.log("All chat model memory tests passed!");

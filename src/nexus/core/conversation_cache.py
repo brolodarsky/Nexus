@@ -30,6 +30,10 @@ _CHAT_KEY_RE = re.compile(r"^chat/m(\d+)-b(\d+)$", re.IGNORECASE)
 # CommonMark fenced code block opener (`>=3` backticks or tildes with optional leading indent <= 3)
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$")
 
+_CACHE_URI_TEXT_RE = re.compile(r"cache://([A-Za-z0-9_./-]+)", re.IGNORECASE)
+_CACHE_SPLICE_TEXT_RE = re.compile(r"\{\{cache:([A-Za-z0-9_./-]+)\}\}", re.IGNORECASE)
+_MANIFEST_CACHE_ALIASES = frozenset({"cache://", "cache://list", "cache://*", "cache://chat", "cache://chat/list", "cache://chat/*"})
+
 # Universal analytics/tracking query parameter prefixes & names stripped during URL normalization.
 # Zero site-specific or ATS-specific regexes: strictly standard web tracking parameters.
 _TRACKING_QUERY_PREFIXES = ("utm_", "trk")
@@ -604,8 +608,71 @@ def format_captures_manifest(conversation_id: Optional[str]) -> str:
     return "\n".join(lines)
 
 
-def inherit_captures(parent_conversation_id: str, child_conversation_id: str) -> int:
-    """Copies all cached captures from `parent_conversation_id` into `child_conversation_id`.
+# `text: str`: Caller-authored handoff Markdown (e.g. `spawn_conversation` `context_brief`).
+# `-> list[str]`: Case-insensitively deduplicated canonical `cache://...` capture handles in order of appearance.
+def extract_cache_keys_from_text(text: str) -> list[str]:
+    """Extracts concrete `cache://...` and `{{cache:...}}` capture keys referenced in Markdown text."""
+    if not text:
+        return []
+
+    # Collect (match_start, raw_body) pairs from both direct URIs and `{{cache:...}}` splice placeholders
+    # so returned handles preserve the exact order they appear in prose.
+    raw_matches: list[tuple[int, str]] = []
+    for match in _CACHE_URI_TEXT_RE.finditer(text):
+        raw_matches.append((match.start(), match.group(1)))
+    for match in _CACHE_SPLICE_TEXT_RE.finditer(text):
+        raw_matches.append((match.start(), match.group(1)))
+    raw_matches.sort(key=lambda item: item[0])
+
+    seen_lower: set[str] = set()
+    extracted: list[str] = []
+    for _, raw_body in raw_matches:
+        # Trim trailing sentence punctuation (`.,;:)]}'"` + backtick) without stripping valid extensions like `.md`
+        cleaned_body = raw_body.rstrip(".,;:)]}'\"`")
+        if not cleaned_body:
+            continue
+        # Skip documentation metasyntax placeholders (e.g. `<type>/<slug>`, `*`, `{id}`)
+        if any(ch in cleaned_body for ch in "<>*{}"):
+            continue
+        norm_key = normalize_cache_key(cleaned_body)
+        lower_key = norm_key.lower()
+        # Skip root/manifest aliases and chat-block keys (only `conversation_captures` rows are copied)
+        if lower_key in _MANIFEST_CACHE_ALIASES:
+            continue
+        if _CHAT_KEY_RE.match(norm_key[len(CACHE_SCHEME) :]):
+            continue
+        if lower_key not in seen_lower:
+            seen_lower.add(lower_key)
+            extracted.append(norm_key)
+    return extracted
+
+
+# `conversation_id: Optional[str]`: Target conversation UUID (or `"nexus_primary"` CLI default).
+# `-> str`: Compact Markdown list of attached captures without nested headings, UUIDs, or usage tutorials.
+def format_attached_captures_summary(conversation_id: Optional[str]) -> str:
+    """Formats a lean `### 📦 Attached Captures (N)` section for newly spawned conversation briefs."""
+    convo_id = (conversation_id or "").strip() or get_active_conversation_id()
+    entries = list_captures(convo_id)
+    if not entries:
+        return ""
+
+    lines = [f"### 📦 Attached Captures ({len(entries)})"]
+    for item in entries:
+        lines.append(f"- `{item['cache_key']}` — **{item['title']}** ({item['char_count']:,} chars)")
+    return "\n".join(lines)
+
+
+# `parent_conversation_id: str`: Source conversation whose cached captures are copied.
+# `child_conversation_id: str`: Newly created branch/spawned conversation receiving the snapshot.
+# `cache_keys: Optional[list[str]]`: `None` copies all parent captures (used by `fork_conversation`);
+#     a list copies only matching `cache://...` keys or `source_url`s (an empty list copies nothing).
+# `-> int`: Number of capture rows inserted into `child_conversation_id`.
+def inherit_captures(
+    parent_conversation_id: str,
+    child_conversation_id: str,
+    cache_keys: Optional[list[str]] = None,
+) -> int:
+    """Copies all or explicitly scoped cached captures from `parent_conversation_id` into `child_conversation_id`.
 
     Child threads receive an isolated snapshot so later reads in the child do not mutate
     the parent, and deleting the parent never deletes the child's inherited captures.
@@ -614,6 +681,67 @@ def inherit_captures(parent_conversation_id: str, child_conversation_id: str) ->
     child_id = (child_conversation_id or "").strip()
     if not parent_id or not child_id or parent_id == child_id:
         return 0
+
+    if cache_keys is not None:
+        if len(cache_keys) == 0:
+            return 0
+
+        target_keys_lower: list[str] = []
+        target_urls: list[str] = []
+        seen_keys: set[str] = set()
+        seen_urls: set[str] = set()
+
+        for raw_ref in cache_keys:
+            cleaned = (raw_ref or "").strip()
+            if not cleaned:
+                continue
+            if cleaned.lower().startswith(("http://", "https://")):
+                for candidate_url in (cleaned, normalize_capture_url(cleaned)):
+                    if candidate_url and candidate_url not in seen_urls:
+                        seen_urls.add(candidate_url)
+                        target_urls.append(candidate_url)
+                continue
+
+            norm_key = normalize_cache_key(cleaned)
+            lower_key = norm_key.lower()
+            if lower_key in _MANIFEST_CACHE_ALIASES:
+                continue
+            if _CHAT_KEY_RE.match(norm_key[len(CACHE_SCHEME) :]):
+                continue
+            if lower_key not in seen_keys:
+                seen_keys.add(lower_key)
+                target_keys_lower.append(lower_key)
+
+        if not target_keys_lower and not target_urls:
+            return 0
+
+        # Build dynamic SQLite `IN (?, ...)` predicates strictly via parameterized placeholders
+        predicates: list[str] = []
+        params: list[Any] = [child_id, parent_id]
+        if target_keys_lower:
+            key_placeholders = ", ".join("?" for _ in target_keys_lower)
+            predicates.append(f"LOWER(cache_key) IN ({key_placeholders})")
+            params.extend(target_keys_lower)
+        if target_urls:
+            url_placeholders = ", ".join("?" for _ in target_urls)
+            predicates.append(f"source_url IN ({url_placeholders})")
+            params.extend(target_urls)
+
+        where_filter = " OR ".join(predicates)
+        with chats_db._get_conn() as conn:
+            _ensure_table(conn)
+            cursor = conn.execute(
+                f"""
+                INSERT OR IGNORE INTO conversation_captures (
+                    conversation_id, cache_key, source_type, source_url, title, content, char_count, created_at
+                )
+                SELECT ?, cache_key, source_type, source_url, title, content, char_count, created_at
+                FROM conversation_captures
+                WHERE conversation_id = ? AND ({where_filter})
+                """,
+                tuple(params),
+            )
+            return max(0, int(cursor.rowcount or 0))
 
     with chats_db._get_conn() as conn:
         _ensure_table(conn)

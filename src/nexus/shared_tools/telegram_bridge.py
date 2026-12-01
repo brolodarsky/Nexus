@@ -755,7 +755,7 @@ def process_telegram_message(message: dict[str, Any], token: Optional[str] = Non
         if cmd in ("/fast", "/low"):
             requested_tier = "low"
             effective_query = rest
-        elif cmd in ("/strong", "/argon", "/opus"):
+        elif cmd in ("/strong", "/neon", "/argon", "/opus"):
             requested_tier = "strong"
             effective_query = rest
         elif cmd in ("/continue", "/c"):

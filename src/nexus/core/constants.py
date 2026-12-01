@@ -62,7 +62,7 @@ def _normalize_anthropic_model_name(model_id: str) -> str:
 
 
 # `tier: str | None` accepts a standardized tier (`"low"`, `"medium"`, `"strong"`), a provider-qualified tier (`"anthropic:strong"`),
-# or an explicit model ID (e.g. `"gemini-4-argon"`, `"claude-opus-5-5"`, `"claude-sonnet-5-5"`, `"claude-haiku-5-5"`).
+# or an explicit model ID (e.g. `"gemini-4-neon"`, `"claude-opus-5-5"`, `"claude-sonnet-5-5"`, `"claude-haiku-5-5"`).
 # `provider: str | None` optionally overrides the target provider family (`"gemini"`, `"anthropic"`, `"openai"`), e.g. so subagents match the parent turn's provider.
 # `-> dict[str, str]` returns resolved metadata (`tier`, `provider`, `model_name`, `label`) for telemetry and client instantiation.
 def resolve_model_config(tier: str | None = None, provider: str | None = None) -> dict[str, str]:
@@ -130,6 +130,11 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
     if not raw_choice or lower_choice in ("default", "auto"):
         effective_tier = default_tier
         model_name = active_map[effective_tier]
+    elif lower_choice in ("gemini-4-neon", "neon"):
+        # Explicit selection of Neon maps symmetrically to Gemini `"strong"` tier
+        active_provider = "gemini"
+        model_name = "gemini-4-neon"
+        effective_tier = "strong"
     elif lower_choice in ("gemini-4-hydrogen", "hydrogen"):
         # Explicit selection of Hydrogen maps symmetrically to Gemini `"medium"` tier
         active_provider = "gemini"
@@ -139,13 +144,13 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
         effective_tier = lower_choice
         model_name = active_map[effective_tier]
     else:
-        # Caller passed an explicit model name (e.g. `"gemini-4-hydrogen"`, `"claude-opus-5-5"`, `"claude-sonnet-5-5"`, `"claude-haiku-5-5"`):
+        # Caller passed an explicit model name (e.g. `"gemini-4-neon"`, `"gemini-4-hydrogen"`, `"claude-opus-5-5"`, `"claude-sonnet-5-5"`, `"claude-haiku-5-5"`):
         # 1. Detect provider from explicit model identifier if not explicitly overridden
         if any(tok in lower_choice for tok in ("claude", "opus", "sonnet", "haiku")):
             active_provider = "anthropic"
             raw_choice = _normalize_anthropic_model_name(raw_choice)
             lower_choice = raw_choice.lower()
-        elif any(tok in lower_choice for tok in ("gemini", "argon", "hydrogen")):
+        elif any(tok in lower_choice for tok in ("gemini", "neon", "argon", "hydrogen")):
             active_provider = "gemini"
         elif any(tok in lower_choice for tok in ("gpt", "o1", "o3")):
             active_provider = "openai"
@@ -173,6 +178,12 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
 
 # Standardized UI metadata keyed by canonical model ID (single source of truth for labels, concise explainers, and caveat pills)
 _MODEL_CATALOG_META: dict[str, dict[str, str | None]] = {
+    "gemini-4-neon": {
+        "label": "Gemini 4 Neon",
+        "short_label": "Neon",
+        "description": "Fast frontier reasoning, deep tool orchestration, and complex multi-step synthesis.",
+        "pricing_note": None,
+    },
     "gemini-4-argon": {
         "label": "Gemini 4 Argon",
         "short_label": "Argon",

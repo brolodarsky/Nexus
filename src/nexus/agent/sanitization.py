@@ -141,7 +141,7 @@ def _infer_message_provider(msg: BaseMessage) -> Optional[str]:
     # 2. Fallback to model name substrings when older checkpoints omitted `model_provider`
     model_name = str(rm.get("model_name") or rm.get("model") or "").strip().lower()
     if model_name:
-        if any(tok in model_name for tok in ("gemini", "argon", "hydrogen")):
+        if any(tok in model_name for tok in ("gemini", "neon", "argon", "hydrogen")):
             return "gemini"
         if any(tok in model_name for tok in ("claude", "opus", "sonnet", "haiku")):
             return "anthropic"

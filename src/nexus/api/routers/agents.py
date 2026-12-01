@@ -86,7 +86,7 @@ class AskResponse(BaseModel):
     confidence: float | None = None     # Router confidence score (0.0 to 1.0)
     reasoning: str | None = None        # Router explanation for domain selection
     model_tier: str | None = None       # Effective model tier used for this turn ("strong", "medium", "low")
-    model_name: str | None = None       # Concrete provider model identifier (e.g., "gemini-4-argon", "gemini-4-hydrogen")
+    model_name: str | None = None       # Concrete provider model identifier (e.g., "gemini-4-neon", "gemini-4-hydrogen")
     cost_usd: float | None = None       # Estimated USD inference cost for this execution turn
     timestamp: str                      # ISO-8601 UTC timestamp
 

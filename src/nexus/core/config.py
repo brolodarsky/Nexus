@@ -28,10 +28,10 @@ class EngineSettings(BaseSettings):
     # Default Gemini model identifiers mapped symmetrically across all 3 capability tiers:
     # - `"low"` (`gemini-3.8-flash`): Fast, low-cost subagents, mobile queries, and lightweight extraction.
     # - `"medium"` (`gemini-4-hydrogen`): Everyday interactive Commander default (flat 1M rate, 23.6s avg latency).
-    # - `"strong"` (`gemini-4-argon`): Frontier reasoning reserved for explicit escalation or `1× Boost` turns.
+    # - `"strong"` (`gemini-4-neon`): Frontier reasoning reserved for explicit escalation or `1× Boost` turns.
     gemini_model_low: str = "gemini-3.8-flash"
     gemini_model_medium: str = "gemini-4-hydrogen"
-    gemini_model_strong: str = "gemini-4-argon"
+    gemini_model_strong: str = "gemini-4-neon"
     # Default Anthropic Claude model identifiers mapped to capability tiers (`claude-opus-5-5` strong, `claude-sonnet-5-5` medium, `claude-haiku-5-5` low)
     anthropic_model_low: str = "claude-haiku-5-5"
     anthropic_model_medium: str = "claude-sonnet-5-5"
@@ -41,7 +41,7 @@ class EngineSettings(BaseSettings):
     nexus_primary_tier: str = "medium"
     nexus_subagent_tier: str = "low"
     # Subagent Tier Clamp (`C3`): prevents Head Agent turns from fanning out expensive `"strong"` workers by default.
-    # Override via `NEXUS_ALLOW_STRONG_SUBAGENTS=true` in `.env` when deep multi-worker Opus/Argon synthesis is needed.
+    # Override via `NEXUS_ALLOW_STRONG_SUBAGENTS=true` in `.env` when deep multi-worker Opus/Neon synthesis is needed.
     nexus_allow_strong_subagents: bool = False
     # Per-Tier HTTP Request Timeouts & SDK Retries:
     # Splitting timeouts by tier gives `"strong"` reasoning models (`180s`, `1` retry) headroom over deep context

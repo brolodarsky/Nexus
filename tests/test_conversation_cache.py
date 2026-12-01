@@ -173,6 +173,13 @@ def test_fork_and_spawn_inherit_captures_and_delete_purges_cleanly(
         content="Verbatim parent text.",
         source_url="https://example.com/parent-doc",
     )
+    unrelated_key = conversation_cache.put_capture(
+        conversation_id=parent_id,
+        source_type="web",
+        title="Unrelated Capture",
+        content="Unrelated parent text.",
+        source_url="https://example.com/unrelated-doc",
+    )
     sibling_key = conversation_cache.put_capture(
         conversation_id=sibling_id,
         source_type="web",
@@ -181,7 +188,7 @@ def test_fork_and_spawn_inherit_captures_and_delete_purges_cleanly(
         source_url="https://example.com/sibling-doc",
     )
 
-    # 1. Full fork (`branch_mode="fork"`) inherits parent's captures
+    # 1. Full fork (`branch_mode="fork"`) inherits ALL parent captures silently
     fork_res = chat_branching.fork_conversation(
         parent_conversation_id=parent_id,
         parent_message_id=m2,
@@ -191,8 +198,9 @@ def test_fork_and_spawn_inherit_captures_and_delete_purges_cleanly(
     fork_id = fork_res["conversation_id"]
     fork_cap = conversation_cache.get_capture(fork_id, parent_key)
     assert fork_cap is not None and fork_cap["content"] == "Verbatim parent text."
+    assert conversation_cache.get_capture(fork_id, unrelated_key) is not None
 
-    # 2. Tangent branch (`branch_mode="tangent"`) inherits parent's captures
+    # 2. Tangent branch (`branch_mode="tangent"`) inherits ALL parent captures silently
     mock_llm = MagicMock()
     mock_llm.invoke.return_value = AIMessage(content="Parent brief summary.")
     with patch("nexus.core.chat_branching.get_chat_model", return_value=mock_llm):
@@ -204,25 +212,44 @@ def test_fork_and_spawn_inherit_captures_and_delete_purges_cleanly(
     tangent_id = tangent_res["conversation_id"]
     tangent_cap = conversation_cache.get_capture(tangent_id, parent_key)
     assert tangent_cap is not None and tangent_cap["content"] == "Verbatim parent text."
+    assert conversation_cache.get_capture(tangent_id, unrelated_key) is not None
 
-    # 3. `spawn_seeded_conversation` inherits captures (nested AND standalone root spawned from parent)
+    # 3a. `spawn_seeded_conversation` with NO `cache_keys` and NO `cache://` mention inherits 0 captures
+    unscoped_res = chat_branching.spawn_seeded_conversation(
+        title="Unscoped Spawn",
+        context_brief="Fresh topic with no external captures needed.",
+        parent_conversation_id=parent_id,
+        nest_under_parent=True,
+    )
+    unscoped_id = unscoped_res["conversation_id"]
+    assert unscoped_res["inherited_captures"] == 0
+    assert conversation_cache.list_captures(unscoped_id) == []
+    assert "Attached Captures" not in unscoped_res["messages"][0]["content"]
+
+    # 3b. `spawn_seeded_conversation` with explicit `cache_keys` (nested) inherits ONLY requested key
     nested_res = chat_branching.spawn_seeded_conversation(
         title="Nested Spawn",
         context_brief="Inspect the parent capture.",
         parent_conversation_id=parent_id,
         nest_under_parent=True,
+        cache_keys=[parent_key],
     )
     nested_id = nested_res["conversation_id"]
+    assert nested_res["inherited_captures"] == 1
     assert conversation_cache.get_capture(nested_id, parent_key) is not None
+    assert conversation_cache.get_capture(nested_id, unrelated_key) is None
 
+    # 3c. `spawn_seeded_conversation` referencing `parent_key` in `context_brief` (standalone root) inherits ONLY `parent_key`
     root_spawn_res = chat_branching.spawn_seeded_conversation(
         title="Standalone Spawn",
-        context_brief="Standalone follow-up from parent capture.",
+        context_brief=f"Standalone follow-up from `{parent_key}`.",
         parent_conversation_id=parent_id,
         nest_under_parent=False,
     )
     root_spawn_id = root_spawn_res["conversation_id"]
+    assert root_spawn_res["inherited_captures"] == 1
     assert conversation_cache.get_capture(root_spawn_id, parent_key) is not None
+    assert conversation_cache.get_capture(root_spawn_id, unrelated_key) is None
 
     # Child captures added post-fork must NOT leak back into parent
     child_only_key = conversation_cache.put_capture(
@@ -682,7 +709,7 @@ def test_spawn_conversation_inherits_manifest_cli_nexus_primary_and_brief_lint(
     isolated_env: dict[str, Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify `spawn_conversation` appends inherited capture manifest, works from `nexus_primary`, and ignores `cache://` in path lint."""
+    """Verify `spawn_conversation` selectively attaches scoped `cache://` captures, emits lean summaries, works from `nexus_primary`, and ignores `cache://` in path lint."""
     monkeypatch.setattr(chat_branching, "seed_langgraph_thread_from_messages", lambda *_a, **_kw: None)
 
     vault_dir = isolated_env["vault"]
@@ -699,7 +726,8 @@ def test_spawn_conversation_inherits_manifest_cli_nexus_primary_and_brief_lint(
     )
     assert vault_reader.verify_context_brief_paths(brief_with_real_and_missing) == ["Missing File.md"]
 
-    # 2. Normal parent UUID: spawn_conversation inherits captures, appends manifest, and surfaces count in receipt
+    # 2. Normal parent UUID: auto-extracted mention in `context_brief` copies ONLY that capture,
+    #    renders lean `### 📦 Attached Captures (1)` without tutorial boilerplate, and omits unrelated captures.
     parent_id = chats_db.create_conversation(title="Inbox Sweep")
     secret_body = "UNIQUE_RAW_CAPTURE_BODY_SHOULD_NOT_BE_DUMPED_IN_MANIFEST"
     k_parent = conversation_cache.put_capture(
@@ -708,6 +736,13 @@ def test_spawn_conversation_inherits_manifest_cli_nexus_primary_and_brief_lint(
         title="Target Listing",
         content=secret_body,
         source_url="https://example.com/listing",
+    )
+    k_noise = conversation_cache.put_capture(
+        conversation_id=parent_id,
+        source_type="email",
+        title="Unrelated Rejection Email",
+        content="Noise body that must not leak into unrelated spawned threads.",
+        cache_key="cache://email/noise123",
     )
     tok = set_hitl_execution_context(conversation_id=parent_id, thread_id=parent_id)
     try:
@@ -718,30 +753,79 @@ def test_spawn_conversation_inherits_manifest_cli_nexus_primary_and_brief_lint(
                 "nest_under_current": True,
             }
         )
+        # Explicit `cache_keys` without mentioning the key in `context_brief`, plus one missing explicit key
+        explicit_receipt = shared_module.spawn_conversation.invoke(
+            {
+                "title": "Explicit Cache Key Thread",
+                "context_brief": "Inspect attached listing against [[Real Note]].",
+                "nest_under_current": True,
+                "cache_keys": [k_parent, "cache://email/does-not-exist"],
+            }
+        )
+        # Unscoped spawn (no `cache_keys`, no `cache://` in brief) inherits 0 captures
+        unscoped_receipt = shared_module.spawn_conversation.invoke(
+            {
+                "title": "Clean Unscoped Thread",
+                "context_brief": "Work strictly on [[Real Note]].",
+                "nest_under_current": True,
+            }
+        )
     finally:
         reset_hitl_execution_context(tok)
 
-    assert "inherited captures: 1" in receipt
+    assert "attached captures: 1" in receipt
     assert "[SYSTEM WARNING:" not in receipt
-    children = [c for c in chats_db.get_conversations() if c.get("parent_conversation_id") == parent_id]
-    assert len(children) == 1
-    child_id = children[0]["id"]
 
+    children_by_title = {
+        c["title"]: c for c in chats_db.get_conversations() if c.get("parent_conversation_id") == parent_id
+    }
+    assert len(children_by_title) == 3
+
+    child_id = children_by_title["🌿 Follow-up Thread"]["id"]
     history = chats_db.get_chat_history(child_id)
     assert len(history) == 1
     seeded_brief = history[0]["content"]
-    assert "### 📦 Inherited External Captures (1)" in seeded_brief
+    assert "### 📦 Attached Captures (1)" in seeded_brief
     assert k_parent in seeded_brief
+    assert "Inherited External Captures" not in seeded_brief
+    assert "# Cached External Captures" not in seeded_brief
+    assert "Use `read_file" not in seeded_brief
+    assert "· splice:" not in seeded_brief
+    assert k_noise not in seeded_brief
     assert secret_body not in seeded_brief
     assert conversation_cache.get_capture(child_id, k_parent)["content"] == secret_body
+    assert conversation_cache.get_capture(child_id, k_noise) is None
 
-    # 3. CLI/eval `"nexus_primary"` context: creates standalone root thread AND inherits `"nexus_primary"` captures
+    # Explicit `cache_keys` thread: attached `k_parent`, excluded `k_noise`, surfaced missing key warning
+    assert "attached captures: 1" in explicit_receipt
+    assert "[SYSTEM WARNING: Requested cache_keys not found" in explicit_receipt
+    explicit_id = children_by_title["🌿 Explicit Cache Key Thread"]["id"]
+    assert conversation_cache.get_capture(explicit_id, k_parent)["content"] == secret_body
+    assert conversation_cache.get_capture(explicit_id, k_noise) is None
+    explicit_brief = chats_db.get_chat_history(explicit_id)[0]["content"]
+    assert "### 📦 Attached Captures (1)" in explicit_brief
+    assert "[SYSTEM WARNING: Requested cache_keys not found" in explicit_brief
+
+    # Unscoped thread: 0 captures inherited and no `Attached Captures` block injected
+    assert "attached captures:" not in unscoped_receipt
+    unscoped_id = children_by_title["🌿 Clean Unscoped Thread"]["id"]
+    assert conversation_cache.list_captures(unscoped_id) == []
+    assert "Attached Captures" not in chats_db.get_chat_history(unscoped_id)[0]["content"]
+
+    # 3. CLI/eval `"nexus_primary"` context: creates standalone root thread AND inherits referenced `"nexus_primary"` capture only
     k_cli = conversation_cache.put_capture(
         conversation_id="nexus_primary",
         source_type="web",
         title="CLI Spec",
         content="CLI verbatim body.",
         source_url="https://example.com/cli-spec",
+    )
+    k_cli_other = conversation_cache.put_capture(
+        conversation_id="nexus_primary",
+        source_type="web",
+        title="Unrelated CLI Spec",
+        content="Should stay isolated.",
+        source_url="https://example.com/other-cli-spec",
     )
     cli_tok = set_hitl_execution_context(conversation_id="nexus_primary", thread_id="nexus_primary")
     try:
@@ -756,12 +840,65 @@ def test_spawn_conversation_inherits_manifest_cli_nexus_primary_and_brief_lint(
         reset_hitl_execution_context(cli_tok)
 
     assert "standalone root conversation" in cli_receipt
-    assert "inherited captures: 1" in cli_receipt
+    assert "attached captures: 1" in cli_receipt
     cli_convs = [c for c in chats_db.get_conversations() if c.get("title") == "CLI Spawned Thread"]
     assert len(cli_convs) == 1
     cli_child_id = cli_convs[0]["id"]
     assert cli_convs[0]["parent_conversation_id"] is None
     assert conversation_cache.get_capture(cli_child_id, k_cli)["content"] == "CLI verbatim body."
+    assert conversation_cache.get_capture(cli_child_id, k_cli_other) is None
+
+
+def test_extract_cache_keys_from_text_and_scoped_inherit_captures(isolated_env: dict[str, Path]) -> None:
+    """Verify `extract_cache_keys_from_text` and `inherit_captures(..., cache_keys=...)` edge cases."""
+    sample = (
+        "Inspect cache://web/cli-spec., `cache://tab/notes.md`, {{cache:email/msg123}}, "
+        "duplicate CACHE://WEB/CLI-SPEC, root cache://, chat list cache://chat, "
+        "chat block cache://chat/m12-b1, and metasyntax cache://<type>/<slug> and {{cache:<key>}}."
+    )
+    extracted = conversation_cache.extract_cache_keys_from_text(sample)
+    assert extracted == [
+        "cache://web/cli-spec",
+        "cache://tab/notes.md",
+        "cache://email/msg123",
+    ]
+
+    parent_id = chats_db.create_conversation(title="Source")
+    child_empty = chats_db.create_conversation(title="Empty Scope")
+    child_url = chats_db.create_conversation(title="URL Scope")
+    child_case = chats_db.create_conversation(title="Case Scope")
+
+    k1 = conversation_cache.put_capture(
+        conversation_id=parent_id,
+        source_type="web",
+        title="Spec One",
+        content="Body 1",
+        source_url="https://example.com/spec-1?utm_source=x",
+    )
+    k2 = conversation_cache.put_capture(
+        conversation_id=parent_id,
+        source_type="email",
+        title="Mail Two",
+        content="Body 2",
+        cache_key="cache://email/MsgTwo",
+    )
+
+    assert conversation_cache.inherit_captures(parent_id, child_empty, cache_keys=[]) == 0
+    assert conversation_cache.list_captures(child_empty) == []
+
+    # Match by normalized URL (without tracking param)
+    assert conversation_cache.inherit_captures(
+        parent_id, child_url, cache_keys=["https://example.com/spec-1"]
+    ) == 1
+    assert conversation_cache.get_capture(child_url, k1)["content"] == "Body 1"
+    assert conversation_cache.get_capture(child_url, k2) is None
+
+    # Case-insensitive key match
+    assert conversation_cache.inherit_captures(
+        parent_id, child_case, cache_keys=["CACHE://email/msgtwo"]
+    ) == 1
+    assert conversation_cache.get_capture(child_case, k2)["content"] == "Body 2"
+    assert conversation_cache.get_capture(child_case, k1) is None
 
 
 # ── 10. Read-Only Capture Cache HTTP API Routes ──────────────────────────────

@@ -31,8 +31,14 @@ def test_resolve_model_pricing():
     assert flash_rates["cached"] == 0.075
     assert flash_rates["output"] == 3.75
 
-    # Active Gemini 4 Argon promotional rates ($2.00 in / $0.10 cached / $10.00 out)
-    argon_rates = resolve_model_pricing("gemini-4-argon")
+    # Active Gemini 4 Neon rates ($3.00 in / $0.15 cached / $15.00 out)
+    neon_rates = resolve_model_pricing("gemini-4-neon")
+    assert neon_rates["input"] == 3.00
+    assert neon_rates["cached"] == 0.15
+    assert neon_rates["output"] == 15.00
+
+    # Legacy Gemini 4 Argon promotional rates prior to Dec 1, 2026 ($2.00 in / $0.10 cached / $10.00 out)
+    argon_rates = resolve_model_pricing("gemini-4-argon", as_of="2026-11-30")
     assert argon_rates["input"] == 2.00
     assert argon_rates["cached"] == 0.10
     assert argon_rates["output"] == 10.00
@@ -85,13 +91,16 @@ def test_resolve_model_pricing():
     assert resolve_model_pricing("claude-sonnet-4-5", tier="low", input_tokens=160_000) == sonnet_rates
 
     # Fuzzy matches
+    fuzzy_neon = resolve_model_pricing("models/gemini-4-neon-exp")
+    assert fuzzy_neon == neon_rates
+
     fuzzy_hydrogen = resolve_model_pricing("models/gemini-4-hydrogen-exp")
     assert fuzzy_hydrogen == hydrogen_rates
 
     fuzzy_flash = resolve_model_pricing("models/gemini-3.8-flash-exp")
     assert fuzzy_flash == flash_rates
 
-    # Tier fallbacks ("low" defaults to Gemini 3.8 Flash, "medium" to Gemini 4 Hydrogen)
+    # Tier fallbacks ("low" defaults to Gemini 3.8 Flash, "medium" to Gemini 4 Hydrogen, "strong" to Gemini 4 Neon)
     low_rates = resolve_model_pricing(tier="low")
     assert low_rates == TIER_FALLBACK_PRICING["low"]
     assert low_rates == flash_rates
@@ -107,18 +116,27 @@ def test_resolve_model_pricing():
     assert argon_post_dec1 == {"input": 4.00, "cached": 0.20, "output": 20.00}
 
     strong_rates = resolve_model_pricing(tier="strong")
-    assert strong_rates in (argon_pre_dec1, argon_post_dec1)
+    assert strong_rates == TIER_FALLBACK_PRICING["strong"]
+    assert strong_rates == neon_rates
 
 
 def test_context_stepup_pricing_threshold():
-    """Verifies legacy Gemini Pro 2x >128k step-up while Gemini 4 Argon, Hydrogen, and Flash stay flat across 1M context."""
-    # Gemini 4 Argon stays flat at $2.00 in / $0.10 cached / $10.00 out across its 1M unified context window
-    argon_standard = resolve_model_pricing("gemini-4-argon", input_tokens=100_000)
+    """Verifies legacy Gemini Pro 2x >128k step-up while Gemini 4 Neon, Argon, Hydrogen, and Flash stay flat across 1M context."""
+    # Gemini 4 Neon stays flat at $3.00 in / $0.15 cached / $15.00 out across its 1M unified context window
+    neon_standard = resolve_model_pricing("gemini-4-neon", input_tokens=100_000)
+    assert neon_standard == {"input": 3.00, "cached": 0.15, "output": 15.00}
+
+    neon_long = resolve_model_pricing("gemini-4-neon", input_tokens=150_000)
+    assert neon_long == neon_standard
+    assert resolve_model_pricing(tier="strong", input_tokens=200_000) == neon_standard
+
+    # Legacy Gemini 4 Argon stays flat across its 1M unified context window
+    argon_standard = resolve_model_pricing("gemini-4-argon", input_tokens=100_000, as_of="2026-11-30")
     assert argon_standard["input"] == 2.00
     assert argon_standard["cached"] == 0.10
     assert argon_standard["output"] == 10.00
 
-    argon_long = resolve_model_pricing("gemini-4-argon", input_tokens=150_000)
+    argon_long = resolve_model_pricing("gemini-4-argon", input_tokens=150_000, as_of="2026-11-30")
     assert argon_long == argon_standard
 
     # Legacy Gemini 2.5 Pro <= 128k tokens: standard rates apply ($1.25 in / $0.3125 cached / $5.00 out)
@@ -178,6 +196,27 @@ def test_calculate_token_cost_uncached():
 
 def test_calculate_token_cost_with_caching_discount():
     """Verifies that cached tokens receive provider prompt caching discounts."""
+    # 1,000,000 input tokens total, where 800,000 are cached on Gemini 4 Neon (95% discount):
+    # Uncached: 200,000 * $3.00 / 1M = $0.600
+    # Cached:   800,000 * $0.15 / 1M = $0.120
+    # Output:   100,000 * $15.00 / 1M = $1.500
+    # Expected: $2.220
+    neon_cost = calculate_token_cost(
+        input_tokens=1_000_000,
+        output_tokens=100_000,
+        cached_tokens=800_000,
+        model_name="gemini-4-neon",
+    )
+    assert neon_cost == 2.22
+
+    # Savings calculation: 800k * ($3.00 - $0.15) / 1M = 800k * 2.85 / 1M = $2.28
+    neon_savings = calculate_cache_savings(
+        input_tokens=1_000_000,
+        cached_tokens=800_000,
+        model_name="gemini-4-neon",
+    )
+    assert neon_savings == 2.28
+
     # 1,000,000 input tokens total, where 800,000 are cached on Gemini 4 Hydrogen (95% discount):
     # Uncached: 200,000 * $1.50 / 1M = $0.300
     # Cached:   800,000 * $0.075 / 1M = $0.060

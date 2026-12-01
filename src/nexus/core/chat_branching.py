@@ -30,7 +30,12 @@ from nexus.core.chats_db import (
     replace_thread_lc_messages,
 )
 from nexus.core.constants import get_chat_model, resolve_model_config
-from nexus.core.conversation_cache import format_captures_manifest, inherit_captures
+from nexus.core.conversation_cache import (
+    extract_cache_keys_from_text,
+    format_attached_captures_summary,
+    get_capture,
+    inherit_captures,
+)
 
 
 def _format_transcript_for_synthesis(messages: list[dict]) -> str:
@@ -452,6 +457,7 @@ def fork_conversation(
 # `parent_message_id: Optional[int]` optionally pins the branch to a specific parent message row ID; falls back to the latest parent message.
 # `target_section: Optional[str]` optionally appends a live `get_directory_tree(..., show_files=True)` snapshot to the seeded brief.
 # `source_cache_conversation_id: Optional[str]` optional cache source ID (e.g. `"nexus_primary"` in CLI/eval mode when `parent_conversation_id` is None).
+# `cache_keys: Optional[list[str]]` optional explicit `cache://...` handles or URLs to attach alongside any `cache://` references in `context_brief`.
 # `-> dict[str, Any]` returns the created conversation UUID, metadata row, seeded messages list, and path/cache verification metadata.
 def spawn_seeded_conversation(
     title: str,
@@ -461,6 +467,7 @@ def spawn_seeded_conversation(
     parent_message_id: Optional[int] = None,
     target_section: Optional[str] = None,
     source_cache_conversation_id: Optional[str] = None,
+    cache_keys: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     Creates and seeds a brand-new conversation thread ready for an independent discussion ("seed & wait").
@@ -569,16 +576,51 @@ def spawn_seeded_conversation(
     if section_block:
         formatted_brief = f"{formatted_brief}\n\n{section_block}"
 
-    # Inherit external captures from the spawning conversation (including CLI/eval `"nexus_primary"` runs)
-    # BEFORE logging the seeded brief so Turn 1 receives a lightweight manifest of inherited `cache://` handles.
+    # Collect explicitly requested `cache_keys` plus any `cache://...` / `{{cache:...}}` keys cited in `context_brief`.
+    # When neither supplies keys, inherit zero captures so fresh threads stay isolated from unrelated parent captures.
+    explicit_cache_keys: list[str] = []
+    seen_explicit_lower: set[str] = set()
+    for raw_key in (cache_keys or []):
+        cleaned_key = (raw_key or "").strip()
+        if cleaned_key and cleaned_key.lower() not in seen_explicit_lower:
+            seen_explicit_lower.add(cleaned_key.lower())
+            explicit_cache_keys.append(cleaned_key)
+
+    brief_cache_keys = extract_cache_keys_from_text(cleaned_brief)
+    selected_cache_keys: list[str] = list(explicit_cache_keys)
+    seen_selected_lower: set[str] = {k.lower() for k in selected_cache_keys}
+    for brief_key in brief_cache_keys:
+        if brief_key.lower() not in seen_selected_lower:
+            seen_selected_lower.add(brief_key.lower())
+            selected_cache_keys.append(brief_key)
+
+    # Inherit only selected captures from the spawning conversation (including CLI/eval `"nexus_primary"` runs)
+    # BEFORE logging the seeded brief so Turn 1 receives a lean attachment summary when captures were attached.
     cache_source_id = (source_cache_conversation_id or parent_conversation_id or "").strip() or None
-    inherited_captures = inherit_captures(cache_source_id, new_conv_id) if cache_source_id else 0
-    if inherited_captures > 0:
-        cache_block = (
-            f"### 📦 Inherited External Captures ({inherited_captures})\n"
-            f"{format_captures_manifest(new_conv_id)}"
+    inherited_captures = (
+        inherit_captures(cache_source_id, new_conv_id, cache_keys=selected_cache_keys)
+        if (cache_source_id and selected_cache_keys)
+        else 0
+    )
+
+    # Validate ONLY explicit `cache_keys` so prose-mentioned uncached handles (e.g. `cache://tab/notes.md`) never trigger false warnings.
+    missing_cache_keys = [
+        ref for ref in explicit_cache_keys if get_capture(new_conv_id, ref) is None
+    ]
+    cache_warning: Optional[str] = None
+    if missing_cache_keys:
+        cache_warning = (
+            f"[SYSTEM WARNING: Requested cache_keys not found in parent cache: "
+            f"{', '.join(missing_cache_keys)}. Verify handles via read_file(\"cache://\").]"
         )
-        formatted_brief = f"{formatted_brief}\n\n{cache_block}"
+
+    if inherited_captures > 0:
+        cache_block = format_attached_captures_summary(new_conv_id)
+        if cache_block:
+            formatted_brief = f"{formatted_brief}\n\n{cache_block}"
+
+    if cache_warning:
+        formatted_brief = f"{formatted_brief}\n\n{cache_warning}"
 
     if warning_block:
         formatted_brief = f"{formatted_brief}\n\n{warning_block}"
@@ -612,6 +654,8 @@ def spawn_seeded_conversation(
         "missing_files": missing_files,
         "warning_block": warning_block,
         "inherited_captures": inherited_captures,
+        "missing_cache_keys": missing_cache_keys,
+        "cache_warning": cache_warning,
     }
 
 

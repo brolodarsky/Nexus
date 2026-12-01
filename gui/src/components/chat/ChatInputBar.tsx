@@ -5,7 +5,7 @@
  * ChatInputBar.tsx — Multiline auto-expanding chat input with per-turn model selector dropdown.
  * Handles dynamic textarea height resizing, Enter/Shift+Enter keyboard shortcuts,
  * and delegates model switching to the shared `ModelSelectorDropdown` component
- * (`Gemini 4 Argon`, `Gemini 4 Hydrogen`, `Gemini 3.8 Flash`, `Claude Opus/Sonnet/Haiku 5.5`).
+ * (`Gemini 4 Neon`, `Gemini 4 Hydrogen`, `Gemini 3.8 Flash`, `Claude Opus/Sonnet/Haiku 5.5`).
  * Isolates live keystroke buffer state locally so typing never triggers full-page re-renders.
  */
 

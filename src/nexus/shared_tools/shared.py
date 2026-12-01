@@ -1933,23 +1933,26 @@ def transcribe_media(
 # `context_brief: str` is the self-contained Markdown handoff seeded into the fresh conversation's context window.
 # `nest_under_current: bool` nests the spawned conversation under the active thread by default (`True`), or creates a root thread (`False`).
 # `target_section: Optional[str]` optional Vault folder path whose live directory snapshot is appended to the seeded brief.
-# `-> str` returns a compact creation receipt containing the new conversation's title, UUID, and any path verification warnings.
+# `cache_keys: Optional[List[str]]` optional explicit `cache://...` keys or URLs to attach (in addition to keys cited in `context_brief`).
+# `-> str` returns a compact creation receipt containing the new conversation's title, UUID, and any path/cache verification warnings.
 @tool
 def spawn_conversation(
     title: str,
     context_brief: str,
     nest_under_current: bool = True,
     target_section: Optional[str] = None,
+    cache_keys: Optional[List[str]] = None,
 ) -> str:
     """Seed a new isolated conversation thread ("seed & wait") without firing an LLM turn.
 
-    Inherits `cache://` captures automatically and validates referenced `[[Wiki-Links]]` / filenames.
+    Attaches only captures passed via `cache_keys` or referenced via `cache://...` in `context_brief`, and validates `[[Wiki-Links]]` / filenames.
 
     Args:
         title: Concise conversation title.
         context_brief: Self-contained Markdown handoff brief (IDs, verified paths, `cache://` keys, goals).
         nest_under_current: Nest as child branch under current thread (True) or standalone root (False).
         target_section: Optional Vault folder whose live file tree is appended to the seeded brief.
+        cache_keys: Optional list of `cache://...` keys or cached URLs to attach to this thread.
     """
     from nexus.core.chat_branching import spawn_seeded_conversation
     from nexus.core.conversation_cache import get_active_conversation_id
@@ -1971,6 +1974,7 @@ def spawn_conversation(
             nest_under_parent=nest_under_current,
             target_section=target_section,
             source_cache_conversation_id=cache_source_id,
+            cache_keys=cache_keys,
         )
         new_id = result["conversation_id"]
         created_title = result["title"]
@@ -1981,7 +1985,7 @@ def spawn_conversation(
             if linked_parent
             else "standalone root conversation"
         )
-        cache_note = f", inherited captures: {inherited_count}" if inherited_count > 0 else ""
+        cache_note = f", attached captures: {inherited_count}" if inherited_count > 0 else ""
         receipt = (
             f"💬 Spawned {scope_note}: **{created_title}** "
             f"(conversation_id: `{new_id}`, seeded brief: {len(context_brief.strip()):,} chars{cache_note}). "
@@ -1989,6 +1993,8 @@ def spawn_conversation(
         )
         if result.get("section_warning"):
             receipt += f"\n{result['section_warning']}"
+        if result.get("cache_warning"):
+            receipt += f"\n{result['cache_warning']}"
         if result.get("warning_block"):
             receipt += f"\n{result['warning_block']}"
         return receipt

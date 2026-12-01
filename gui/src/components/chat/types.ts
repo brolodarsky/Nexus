@@ -13,7 +13,7 @@ import type { ChatHistoryEntry, ModelOption, TraceEvent } from "@/lib/api";
 // - domain: optional classified knowledge domain returned by the orchestrator
 // - confidence: optional router confidence score (0.0 to 1.0)
 // - modelTier: capability tier executed for this turn ("strong", "medium", "low")
-// - modelName: concrete LLM identifier (e.g., "gemini-4-argon", "gemini-4-hydrogen")
+// - modelName: concrete LLM identifier (e.g., "gemini-4-neon", "gemini-4-hydrogen")
 // - costUsd: estimated USD inference cost for this execution turn
 // - trace: optional array of lossless SSE TraceEvent payloads for ThinkingPanel inspection
 // - hasTrace: whether this message has execution traces stored in message_traces (enables lazy on-demand load)
@@ -44,6 +44,7 @@ export const RETIRED_MODEL_REPLACEMENTS: Record<string, string> = {
   "claude-opus-4-5": "claude-opus-5-5",
   "claude-opus-4.5": "claude-opus-5-5",
   "gemini-4-hydrogen": "medium",
+  "gemini-4-argon": "strong",
 };
 
 // Local calendar cutoff for Gemini 4 Argon promotional pricing expiry (2026-12-01)
@@ -149,26 +150,18 @@ export const FALLBACK_MODELS: ModelOption[] = [
     id: "strong",
     tier: "strong",
     provider: "gemini",
-    model_name: "gemini-4-argon",
-    label: "Gemini 4 Argon",
-    short_label: "Argon",
+    model_name: "gemini-4-neon",
+    label: "Gemini 4 Neon",
+    short_label: "Neon",
     description:
-      "Deep multi-step reasoning, cross-document synthesis, and hard analytical problems.",
-    pricing: isArgonStandardPricingActive()
-      ? {
-          input_per_m: 4.0,
-          output_per_m: 20.0,
-          cached_per_m: 0.2,
-          summary: "$4 / $20",
-          note: null,
-        }
-      : {
-          input_per_m: 2.0,
-          output_per_m: 10.0,
-          cached_per_m: 0.1,
-          summary: "$2 / $10",
-          note: "$4/$20 Dec 1",
-        },
+      "Fast frontier reasoning, deep tool orchestration, and complex multi-step synthesis.",
+    pricing: {
+      input_per_m: 3.0,
+      output_per_m: 15.0,
+      cached_per_m: 0.15,
+      summary: "$3 / $15",
+      note: null,
+    },
   },
   {
     id: "medium",
@@ -391,6 +384,7 @@ export function resolveLiveModelLabel(
 
 // Human-readable display labels for retired or non-catalog model identifiers stored in historical message records
 const LEGACY_MODEL_LABELS: Record<string, string> = {
+  "gemini-4-argon": "Gemini 4 Argon",
   "claude-opus-4-5": "Claude Opus 4.5",
   "claude-sonnet-4-5": "Claude Sonnet 4.5",
   "gpt-5.6-sol": "GPT-5.6 Sol",
@@ -532,11 +526,12 @@ export function extractTurnCost(
     const isSonnet = lowerName.includes("sonnet");
     const isHaiku = lowerName.includes("haiku");
     // Default active "low" tier to Gemini 3.8 Flash ($0.75/$0.075/$3.75), "medium" to Hydrogen ($1.50/$0.075/$7.50),
-    // and "strong" to Argon (promo $2/$0.10/$10 before Dec 1, 2026; standard $4/$0.20/$20 starting Dec 1).
+    // and "strong" to Neon ($3/$0.15/$15), while preserving legacy Argon rates (promo $2/$0.10/$10 before Dec 1, 2026; standard $4/$0.20/$20 starting Dec 1).
     const isHydrogen =
       lowerName.includes("hydrogen") ||
       (!lowerName && modelTier === "medium");
     const isFlash = lowerName.includes("flash") || (modelTier === "low" && !isHydrogen && !isSonnet && !isOpus && !isHaiku);
+    const isArgon = lowerName.includes("argon");
 
     // Claude Haiku 5.5 steps up 5x above 100k input tokens ($0.10/$0.01/$0.50 -> $0.50/$0.05/$2.50)
     const isHaikuLongContext = isHaiku && totalIn > 100000;
@@ -547,10 +542,10 @@ export function extractTurnCost(
     const argonCachedRate = isArgonStandardPricingActive() ? 0.20 : 0.10;
     const argonOutRate = isArgonStandardPricingActive() ? 20.00 : 10.00;
 
-    // Resolve per-million-token pricing across Anthropic Claude and Google Gemini model families
-    const inRate = isOpus45 ? 5.00 : isOpus ? 4.00 : isSonnet45 ? 3.00 : isSonnet ? 2.00 : isHaiku ? haikuInRate : isFlash ? 0.75 : isHydrogen ? 1.50 : argonInRate;
-    const cachedRate = isOpus45 ? 0.50 : isOpus ? 0.20 : isSonnet45 ? 0.30 : isSonnet ? 0.10 : isHaiku ? haikuCachedRate : isFlash ? 0.075 : isHydrogen ? 0.075 : argonCachedRate;
-    const outRate = isOpus45 ? 25.00 : isOpus ? 20.00 : isSonnet45 ? 15.00 : isSonnet ? 10.00 : isHaiku ? haikuOutRate : isFlash ? 3.75 : isHydrogen ? 7.50 : argonOutRate;
+    // Resolve per-million-token pricing across Anthropic Claude and Google Gemini model families (defaulting Strong fallback to Gemini 4 Neon $3/$0.15/$15)
+    const inRate = isOpus45 ? 5.00 : isOpus ? 4.00 : isSonnet45 ? 3.00 : isSonnet ? 2.00 : isHaiku ? haikuInRate : isFlash ? 0.75 : isHydrogen ? 1.50 : isArgon ? argonInRate : 3.00;
+    const cachedRate = isOpus45 ? 0.50 : isOpus ? 0.20 : isSonnet45 ? 0.30 : isSonnet ? 0.10 : isHaiku ? haikuCachedRate : isFlash ? 0.075 : isHydrogen ? 0.075 : isArgon ? argonCachedRate : 0.15;
+    const outRate = isOpus45 ? 25.00 : isOpus ? 20.00 : isSonnet45 ? 15.00 : isSonnet ? 10.00 : isHaiku ? haikuOutRate : isFlash ? 3.75 : isHydrogen ? 7.50 : isArgon ? argonOutRate : 15.00;
 
     const uncachedIn = Math.max(0, totalIn - totalCached);
     const cost = ((uncachedIn * inRate) + (totalCached * cachedRate) + (totalOut * outRate)) / 1000000;

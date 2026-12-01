@@ -14,7 +14,7 @@ export interface AskResponse {
   confidence: number | null;  // Router confidence score between 0.0 and 1.0
   reasoning: string | null;   // Explanation of why the router selected this agent
   model_tier?: string | null; // Effective model tier used for this turn ("strong", "medium", "low")
-  model_name?: string | null; // Concrete provider model identifier (e.g. "gemini-4-argon", "gemini-4-hydrogen")
+  model_name?: string | null; // Concrete provider model identifier (e.g. "gemini-4-neon", "gemini-4-hydrogen")
   cost_usd?: number | null;   // Estimated USD inference cost for this execution turn
   timestamp: string;          // ISO-8601 timestamp of response generation
 }
@@ -33,9 +33,9 @@ export interface ModelOption {
   id: string;                 // Selection key passed as `model_tier` (e.g. "strong", "low", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
   tier: "low" | "medium" | "strong" | string; // Capability/cost tier
   provider?: string;          // LLM provider family ("gemini", "anthropic", "openai")
-  model_name: string;         // Concrete LLM identifier (e.g. "gemini-4-argon", "claude-opus-5-5")
-  label: string;              // Standardized dropdown label (e.g. "Gemini 4 Argon", "Claude Opus 5.5")
-  short_label: string;        // Compact pill label (e.g. "Argon", "Hydrogen", "Flash", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5")
+  model_name: string;         // Concrete LLM identifier (e.g. "gemini-4-neon", "claude-opus-5-5")
+  label: string;              // Standardized dropdown label (e.g. "Gemini 4 Neon", "Claude Opus 5.5")
+  short_label: string;        // Compact pill label (e.g. "Neon", "Hydrogen", "Flash", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5")
   description: string;        // Single-sentence explanation of when to select this model
   pricing?: ModelPricingInfo; // Verified per-1M-token USD pricing summary and caveats
 }
@@ -78,7 +78,7 @@ export interface Conversation {
   merged_at?: string | null;             // ISO-8601 timestamp when distilled and merged back to parent
   title_source?: "placeholder" | "auto" | "manual" | "legacy" | string | null; // Provenance tracking whether AI auto-title ran or user renamed manually
   last_model_tier?: string | null;       // Remembered capability tier ("strong", "medium", "low") from the latest turn
-  last_model_name?: string | null;       // Remembered concrete model identifier (e.g. "claude-opus-5-5", "gemini-4-argon") from the latest turn
+  last_model_name?: string | null;       // Remembered concrete model identifier (e.g. "claude-opus-5-5", "gemini-4-neon") from the latest turn
 }
 
 // Interface representing an isolated subagent lifecycle within a structured run snapshot
@@ -427,7 +427,7 @@ export interface ActiveRunStatus {
   conversation_id: string;         // Target conversation UUID
   query?: string;                  // User prompt currently being processed
   model_tier?: string | null;      // Model tier selected for this active turn
-  model_name?: string | null;      // Concrete model identifier executing this turn (e.g. "gemini-4-argon")
+  model_name?: string | null;      // Concrete model identifier executing this turn (e.g. "gemini-4-neon")
   model_label?: string | null;     // Formatted model label for the live status indicator
   user_message_id?: number | null; // SQLite messages.id assigned to the turn's user message
   started_at?: string;             // ISO-8601 UTC start timestamp

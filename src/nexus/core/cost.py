@@ -67,7 +67,14 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
         "cached": 0.01875,
         "output": 0.30,
     },
-    # Deep Reasoning / Strong Tier: Gemini 4 Argon (promo rate through Nov 30, 2026; $4.00/$0.20/$20.00 starting Dec 1, 2026; flat 1M context)
+    # Deep Reasoning / Strong Tier: Gemini 4 Neon (flat rate across entire 1M unified context window)
+    "gemini-4-neon": {
+        "input": 3.00,      # $3.00 / 1M prompt tokens
+        "cached": 0.15,     # $0.15 / 1M cached tokens (95% implicit caching discount)
+        "output": 15.00,    # $15.00 / 1M completion & thinking tokens
+    },
+    # Legacy Deep Reasoning / Strong Tier: Gemini 4 Argon (retained for historical audit accuracy;
+    # promo rate through Nov 30, 2026; $4.00/$0.20/$20.00 starting Dec 1, 2026; flat 1M context)
     "gemini-4-argon": {
         "input": 2.00,      # $2.00 / 1M prompt tokens (flat across 1M context)
         "cached": 0.10,     # $0.10 / 1M cached tokens (95% discount)
@@ -186,7 +193,7 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
 TIER_FALLBACK_PRICING: Dict[str, Dict[str, float]] = {
     "low": MODEL_PRICING["gemini-3.8-flash"],
     "medium": MODEL_PRICING["gemini-4-hydrogen"],
-    "strong": MODEL_PRICING["gemini-4-argon"],
+    "strong": MODEL_PRICING["gemini-4-neon"],
 }
 
 
@@ -219,7 +226,7 @@ def resolve_model_pricing(
     (`$2/$0.10/$10`) before `2026-12-01` and standard rates (`$4/$0.20/$20`) on or after `2026-12-01`.
     
     Args:
-        model_name: Concrete model identifier (e.g. 'gemini-4-argon', 'gpt-5.4-mini')
+        model_name: Concrete model identifier (e.g. 'gemini-4-neon', 'gpt-5.4-mini')
         tier: Standardized capability tier ('low', 'medium', 'strong')
         input_tokens: Total prompt context length in tokens used to check for the >128k step-up threshold
         as_of: Optional run date/ISO timestamp so retrospective audits apply historical promo rates accurately.
@@ -258,6 +265,8 @@ def resolve_model_pricing(
                 base_rates = MODEL_PRICING["claude-opus-5-5"]
             elif "terra" in clean_model or "4o" in clean_model:
                 base_rates = MODEL_PRICING["gpt-5.6-terra"]
+            elif "neon" in clean_model:
+                base_rates = MODEL_PRICING["gemini-4-neon"]
             elif "argon" in clean_model or "pro" in clean_model:
                 base_rates = MODEL_PRICING["gemini-4-argon"]
             elif "sol" in clean_model or "o1" in clean_model:
@@ -272,11 +281,8 @@ def resolve_model_pricing(
             base_rates = TIER_FALLBACK_PRICING["strong"]
 
     # Date-aware cutover for Gemini 4 Argon (promo $2/$0.10/$10 prior to 2026-12-01; $4/$0.20/$20 starting 2026-12-01)
-    is_argon_target = (
-        "argon" in clean_model
-        or (not clean_model and clean_tier in ("", "strong") and base_rates is TIER_FALLBACK_PRICING["strong"])
-        or base_rates is MODEL_PRICING["gemini-4-argon"]
-    )
+    # Strictly match Argon itself so generic tier="strong" fallbacks resolve to active Strong (Gemini 4 Neon).
+    is_argon_target = "argon" in clean_model or base_rates is MODEL_PRICING["gemini-4-argon"]
     if is_argon_target:
         effective_date = _coerce_as_of_date(as_of)
         base_rates = ARGON_STANDARD_PRICING if effective_date >= ARGON_PROMO_END_DATE else ARGON_PROMO_PRICING
@@ -284,7 +290,7 @@ def resolve_model_pricing(
     # 6. Apply context-length tier step-up:
     # - Claude Haiku 5.5 steps up 5x above 100k input tokens ($0.10/$0.01/$0.50 -> $0.50/$0.05/$2.50).
     # - Legacy Gemini 1.5/2.5 Pro models double rates above 128k tokens.
-    # - Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash, Claude Opus/Sonnet 5.5, and OpenAI models maintain flat pricing across their windows.
+    # - Gemini 4 Neon, Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash, Claude Opus/Sonnet 5.5, and OpenAI models maintain flat pricing across their windows.
     if "haiku" in clean_model and input_tokens > HAIKU_CONTEXT_STEPUP_THRESHOLD:
         return {
             "input": round(base_rates["input"] * HAIKU_CONTEXT_STEPUP_MULTIPLIER, 6),
@@ -295,16 +301,20 @@ def resolve_model_pricing(
     is_non_gemini_provider = any(
         tok in clean_model for tok in ("claude", "opus", "sonnet", "haiku", "gpt", "o1", "o3")
     )
+    # Exclude flat-rate Gemini 4 (Neon/Argon/Hydrogen) and Flash/Mini families even on tier-only lookups
+    is_flat_gemini4_or_flash = (
+        any(tok in clean_model for tok in ("neon", "argon", "hydrogen", "flash", "mini"))
+        or base_rates in (
+            MODEL_PRICING["gemini-4-neon"],
+            MODEL_PRICING["gemini-4-hydrogen"],
+            MODEL_PRICING["gemini-4-argon"],
+            MODEL_PRICING["gemini-3.8-flash"],
+        )
+    )
     is_stepup_eligible = not is_non_gemini_provider and (
         clean_model in ("gemini-2.5-pro", "gemini-1.5-pro")
         or "pro" in clean_model
-        or (
-            clean_tier in ("strong", "medium")
-            and "argon" not in clean_model
-            and "flash" not in clean_model
-            and "hydrogen" not in clean_model
-            and "mini" not in clean_model
-        )
+        or (clean_tier in ("strong", "medium") and not is_flat_gemini4_or_flash)
     )
     if input_tokens > CONTEXT_STEPUP_THRESHOLD and is_stepup_eligible:
         return {

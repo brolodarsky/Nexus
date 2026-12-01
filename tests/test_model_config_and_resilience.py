@@ -41,6 +41,7 @@ def test_engine_settings_timeout_and_retries_defaults(monkeypatch: pytest.Monkey
     """Verify EngineSettings per-tier timeout/retry defaults, medium primary tier, and .env overrides."""
     settings = EngineSettings()
     assert settings.nexus_primary_tier == "medium"
+    assert settings.gemini_model_strong == "gemini-4-neon"
     assert settings.gemini_model_medium == "gemini-4-hydrogen"
     assert settings.nexus_allow_strong_subagents is False
     assert settings.ai_timeout_strong == 180
@@ -142,7 +143,7 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
     assert catalog["default_tier"] == "medium"
     assert catalog["default_model"] == "gemini-4-hydrogen"
     assert [m["label"] for m in catalog["models"]] == [
-        "Gemini 4 Argon",
+        "Gemini 4 Neon",
         "Gemini 4 Hydrogen",
         "Gemini 3.8 Flash",
         "Claude Opus 5.5",
@@ -161,8 +162,10 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
         assert entry["pricing"]["cached_per_m"] > 0
 
     strong_entry = next(m for m in catalog["models"] if m["id"] == "strong")
-    assert strong_entry["model_name"] == "gemini-4-argon"
-    assert strong_entry["pricing"]["summary"] in ("$2 / $10", "$4 / $20")
+    assert strong_entry["model_name"] == "gemini-4-neon"
+    assert strong_entry["short_label"] == "Neon"
+    assert strong_entry["pricing"]["summary"] == "$3 / $15"
+    assert strong_entry["pricing"]["note"] is None
 
     hydrogen_entry = next(m for m in catalog["models"] if m["id"] == "medium")
     assert hydrogen_entry["model_name"] == "gemini-4-hydrogen"
@@ -197,6 +200,21 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
         and m["pricing"]["summary"] == "$0.10 / $0.50"
         for m in catalog["models"]
     )
+
+    strong_cfg = resolve_model_config("strong")
+    assert strong_cfg["tier"] == "strong"
+    assert strong_cfg["provider"] == "gemini"
+    assert strong_cfg["model_name"] == "gemini-4-neon"
+
+    neon_cfg = resolve_model_config("gemini-4-neon")
+    assert neon_cfg["tier"] == "strong"
+    assert neon_cfg["provider"] == "gemini"
+    assert neon_cfg["model_name"] == "gemini-4-neon"
+
+    neon_alias_cfg = resolve_model_config("neon")
+    assert neon_alias_cfg["tier"] == "strong"
+    assert neon_alias_cfg["provider"] == "gemini"
+    assert neon_alias_cfg["model_name"] == "gemini-4-neon"
 
     low_cfg = resolve_model_config("low")
     assert low_cfg["tier"] == "low"
@@ -835,6 +853,9 @@ def test_sanitize_messages_cross_provider_anthropic_openai_and_empty_blocks() ->
     assert collapsed[0].content == ""
     assert collapsed[0].tool_calls == thinking_only_tc.tool_calls
     assert collapsed[1].content == "(no text)"
+
+    # Verify provider inference recognizes Gemini 4 Neon even when model_provider metadata is omitted
+    assert _infer_message_provider(AIMessage(content="ok", response_metadata={"model_name": "gemini-4-neon"})) == "gemini"
 
 
 def test_call_model_sanitizes_cross_provider_history_without_mutating_state(monkeypatch: pytest.MonkeyPatch) -> None:

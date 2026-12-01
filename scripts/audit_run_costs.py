@@ -41,15 +41,19 @@ def _infer_model_from_fields(
         return raw_model_name or "claude-sonnet-5-5", raw_model_tier or "medium"
     if "claude-haiku" in reasoning_str or "haiku" in reasoning_str:
         return raw_model_name or "claude-haiku-5-5", raw_model_tier or "low"
-    if "gemini-4-argon" in reasoning_str or "strong" in reasoning_str:
+    if "gemini-4-neon" in reasoning_str or "neon" in reasoning_str:
+        return raw_model_name or "gemini-4-neon", raw_model_tier or "strong"
+    if "gemini-4-argon" in reasoning_str or "argon" in reasoning_str:
         return raw_model_name or "gemini-4-argon", raw_model_tier or "strong"
+    if "strong" in reasoning_str:
+        return raw_model_name or "gemini-4-neon", raw_model_tier or "strong"
     if "gemini-4-hydrogen" in reasoning_str or "hydrogen" in reasoning_str:
         return raw_model_name or "gemini-4-hydrogen", raw_model_tier or "low"
     if "gemini-3.8-flash" in reasoning_str or "flash" in reasoning_str or "low" in reasoning_str:
         return raw_model_name or "gemini-3.8-flash", raw_model_tier or "low"
     if "gemini-2.5-pro" in reasoning_str or "medium" in reasoning_str:
         return raw_model_name or "gemini-2.5-pro", raw_model_tier or "medium"
-    return raw_model_name or "gemini-4-argon", raw_model_tier or "strong"
+    return raw_model_name or "gemini-4-neon", raw_model_tier or "strong"
 
 
 def audit_runs(
