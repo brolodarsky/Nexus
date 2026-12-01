@@ -75,7 +75,6 @@ _Systemic foundations for mental clarity, resilience, long-term vision, and dail
 
 ## 2.2. Medical
 - **[[Health Summary]]**: Master dashboard for symptoms, workups, doctors visits, lab work, biomarkers, medical history and longitudinal tracking.
-- **[[Therapy Intake Summary]]**
 - **[[Insurance Card]]**
 	- [[Doc - Medical Insurance 2027 Summary of Benefits and Coverage (SBC)]]: 2027 Oscar Health Summary of Benefits and Coverage
 - **[[Prescriptions]]**
@@ -87,6 +86,7 @@ _Systemic foundations for mental clarity, resilience, long-term vision, and dail
 
 
 ## 2.3. Psych
+- **[[Therapy Intake Summary]]**
 - **Profiles & Core Architecture:**
 	- **[[Profile & Maintenance - Job Search & Cognitive Load]]:** Master framework for ego-syntonic depression (BA + CBT thought records), OCD covert loops, ADHD stimulant calibration, and domestic boundaries.
 	- **[[Profile & Maintenance - Neuro-Sensory Conflict]]:** OCD developmental cascade, approach-avoidance dynamics, sensory regulation, and clinical status.
@@ -150,7 +150,7 @@ _Financial and logistical systems to support a life of freedom._ The "Engine"
 - **[[Portfolio Hub]]:** Project pitches and evidence locker.
 - **[[Platform Profiles]]:** Copy deck for LinkedIn, Handshake, and other career platforms with character limits.
 - **📁 Resumes**
-	- **[[Resume - Master|Resume - Master - Markdown]]:** The source-of-truth CV.
+	- **[[Resume - Technical|Resume - Master - Markdown]]:** The source-of-truth CV.
 		- **[[Resume - Master.pdf]]:** Exported PDF output.
 - **📁 Cover Letters**
 	- **[[Cover Letter - Agentic AI Focus]]**
