@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo, useDeferredValue } from "react";
+import { useEffect, useState, useMemo, useDeferredValue, useRef, useCallback } from "react";
 import MarkdownMessage from "@/components/MarkdownMessage";
 import { AgentGraphView, AGENT_THEME, formatHeaderArgValue, formatCharsAndTokens } from "@/components/AgentTraceVisualizer";
 import { formatShortCallId } from "@/lib/traceToolPairing";
@@ -27,6 +27,15 @@ export default function AuditPage() {
   const [loadingList, setLoadingList] = useState<boolean>(true);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  // contentScrollRef: scroll container for the right-hand audit detail body
+  const contentScrollRef = useRef<HTMLDivElement>(null);
+
+  const scrollToTop = useCallback(() => {
+    contentScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    if (typeof window !== "undefined" && window.scrollY > 0) {
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, []);
 
   // Fetch recent run summaries on initial mount
   useEffect(() => {
@@ -252,7 +261,7 @@ export default function AuditPage() {
             </p>
           </div>
         ) : (
-          <div className="flex-1 flex flex-col min-h-0">
+          <div className="flex-1 flex flex-col min-h-0 relative">
             {/* ── Run Overview Header ── */}
             <header className="px-4 md:px-8 py-3 md:py-4 border-b border-border-subtle bg-bg-secondary/40 shrink-0">
               <div className="flex items-center justify-between gap-4 flex-wrap mb-2">
@@ -398,7 +407,10 @@ export default function AuditPage() {
             </header>
 
             {/* ── Tab Content Body ── */}
-            <div className="flex-1 overflow-y-auto px-4 md:px-8 py-4 md:py-6">
+            <div
+              ref={contentScrollRef}
+              className="flex-1 overflow-y-auto px-4 md:px-8 py-4 md:py-6"
+            >
               {/* Tab 1: Visual Execution Graph (DAG) */}
               {activeTab === "graph" && (
                 <div className="max-w-6xl mx-auto">
@@ -635,6 +647,17 @@ export default function AuditPage() {
                 </div>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={scrollToTop}
+              aria-label="Scroll back to top of audit"
+              title="Back to top"
+              className="fixed md:absolute bottom-5 right-6 z-20 inline-flex items-center gap-1.5 px-3 py-2 rounded-full bg-bg-secondary/95 border border-accent-cyan/40 text-accent-cyan hover:bg-accent-cyan/20 hover:border-accent-cyan shadow-[0_4px_20px_rgba(0,0,0,0.45)] backdrop-blur-md text-xs font-semibold transition-all cursor-pointer"
+            >
+              <span>↑</span>
+              <span>Top</span>
+            </button>
           </div>
         )}
       </main>

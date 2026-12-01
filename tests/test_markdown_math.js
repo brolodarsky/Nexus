@@ -45,6 +45,7 @@ Module._load = function (request, parent, isMain) {
       },
       memo: (component) => component,
       useMemo: (factory) => factory(),
+      useEffect: () => {},
       createContext: () => ({}),
       useContext: () => undefined,
     };

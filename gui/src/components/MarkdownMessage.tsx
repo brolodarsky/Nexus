@@ -2,8 +2,9 @@
 
 // memo: Higher-order React wrapper that skips re-rendering when props (`content`) are shallowly equal
 // useMemo: Caches the regex-preprocessed Markdown string between renders unless `content` changes
+// useEffect: Registers the document-level list-copy listener while at least one MarkdownMessage is mounted
 // createContext, useContext: Supplies optional onWikiLinkClick callback to nested VaultNotePill components
-import React, { memo, useMemo, createContext, useContext } from "react";
+import React, { memo, useMemo, useEffect, createContext, useContext } from "react";
 // Link: Next.js client-side router navigation for cross-page Vault note deep-linking
 import Link from "next/link";
 // ReactMarkdown: Renders raw Markdown strings into React DOM elements safely without `dangerouslySetInnerHTML`
@@ -783,6 +784,257 @@ export interface MarkdownMessageProps {
   openInNewTab?: boolean;                     // Optional override: whether note links open in a new browser tab
 }
 
+// ── Clipboard List-Marker Preservation ───────────────────────────────────────
+
+// BLOCK_TAGS: Block-level HTML elements that introduce line breaks when serializing a copied DOM fragment to plain text
+const BLOCK_TAGS = new Set([
+  "P",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "BLOCKQUOTE",
+  "DIV",
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "SECTION",
+  "ARTICLE",
+]);
+
+/**
+ * getListItemCopyPrefix: Computes the plain-text marker (`1. `, `- `, `- [x] `, plus 2-space nesting indent)
+ * for a rendered `<li>` element using its live DOM ancestry and `<ol start>` offset.
+ *
+ * Why: Browsers render `list-decimal` and `list-disc` via CSS `::marker` pseudo-elements, which are excluded
+ * from `window.getSelection().toString()` when the user copies text with Ctrl+C.
+ */
+export function getListItemCopyPrefix(li: HTMLElement, root: HTMLElement): string {
+  // Count ancestor <ul>/<ol> containers between this item's parent list and the MarkdownMessage root
+  let depth = 0;
+  let cursor = li.parentElement?.parentElement ?? null;
+  while (cursor && cursor !== root) {
+    if (cursor.tagName === "UL" || cursor.tagName === "OL") {
+      depth++;
+    }
+    cursor = cursor.parentElement;
+  }
+  const indent = "  ".repeat(depth);
+
+  // Detect GFM task-list checkbox inside the item (either direct child or wrapped in a loose <p>)
+  const checkbox = li.querySelector(
+    ':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]'
+  ) as HTMLInputElement | null;
+  const taskTag = checkbox ? `[${checkbox.checked ? "x" : " "}] ` : "";
+
+  const parent = li.parentElement;
+  if (parent?.tagName === "OL") {
+    const rawStart = (parent as HTMLOListElement).start;
+    const startNum = Number.isFinite(rawStart) ? rawStart : 1;
+    // Count 0-based position among direct <li> siblings so partial selections preserve exact numbering
+    const listItems = Array.from(parent.children).filter((child) => child.tagName === "LI");
+    const itemIndex = Math.max(0, listItems.indexOf(li));
+    return `${indent}${startNum + itemIndex}. ${taskTag}`;
+  }
+
+  return `${indent}- ${taskTag}`;
+}
+
+/**
+ * serializeFragmentToPlainText: Converts a cloned `Range` `DocumentFragment` into clean plain text
+ * while preserving `data-copy-prefix` markers on `<li>` elements, table tabs, code blocks, and KaTeX math.
+ */
+export function serializeFragmentToPlainText(node: Node): string {
+  const serializeChildren = (parent: Node): string =>
+    Array.from(parent.childNodes).map(serializeNode).join("");
+
+  const serializeBlockChildren = (parent: Node): string => {
+    const parts: string[] = [];
+    for (const child of Array.from(parent.childNodes)) {
+      const text = serializeNode(child);
+      if (!text) continue;
+      parts.push(text);
+    }
+    return parts.join("");
+  };
+
+  const serializeNode = (current: Node): string => {
+    // Text node (nodeType === 3)
+    if (current.nodeType === 3) {
+      return current.nodeValue ?? "";
+    }
+
+    // DocumentFragment (nodeType === 11)
+    if (current.nodeType === 11) {
+      return serializeBlockChildren(current).replace(/\n{3,}/g, "\n\n").trim();
+    }
+
+    // Ignore comments and non-element nodes
+    if (current.nodeType !== 1) {
+      return "";
+    }
+
+    const el = current as HTMLElement;
+    const tag = el.tagName;
+
+    // Skip KaTeX's hidden MathML subtree so math expressions are not duplicated alongside `.katex-html`
+    if (el.classList?.contains("katex-mathml")) {
+      return "";
+    }
+    // Skip checkbox inputs because their `[ ]` / `[x]` state is already emitted in `data-copy-prefix`
+    if (tag === "INPUT" && (el as HTMLInputElement).type === "checkbox") {
+      return "";
+    }
+    if (tag === "BR") {
+      return "\n";
+    }
+    if (tag === "HR") {
+      return "\n---\n";
+    }
+    if (tag === "PRE") {
+      const codeText = (el.textContent ?? "").replace(/\n+$/, "");
+      return `\n${codeText}\n\n`;
+    }
+    if (tag === "TR") {
+      const cells = Array.from(el.children)
+        .filter((c) => c.tagName === "TH" || c.tagName === "TD")
+        .map((c) => serializeChildren(c).trim());
+      return cells.join("\t") + "\n";
+    }
+    if (tag === "UL" || tag === "OL") {
+      const items = Array.from(el.children)
+        .map((child) => serializeNode(child))
+        .filter((s) => s.length > 0);
+      return items.join("\n") + "\n\n";
+    }
+    if (tag === "LI") {
+      const prefix = el.dataset?.copyPrefix ?? "";
+      // Separate inline/paragraph content from nested sublists so nested items start on their own line
+      const chunks: string[] = [];
+      for (const child of Array.from(el.childNodes)) {
+        const isNestedList =
+          child.nodeType === 1 &&
+          ((child as HTMLElement).tagName === "UL" || (child as HTMLElement).tagName === "OL");
+        const chunk = serializeNode(child);
+        if (!chunk) continue;
+        if (isNestedList) {
+          const prev = chunks[chunks.length - 1] ?? "";
+          if (prev && !prev.endsWith("\n")) {
+            chunks.push("\n");
+          }
+          chunks.push(chunk.replace(/\n+$/, ""));
+        } else {
+          chunks.push(chunk);
+        }
+      }
+      const body = chunks.join("").replace(/^[ \n]+/, "").replace(/\n+$/, "");
+      return `${prefix}${body}`;
+    }
+
+    const inner = serializeChildren(el);
+    if (BLOCK_TAGS.has(tag)) {
+      const trimmed = inner.replace(/^\n+|\n+$/g, "");
+      return trimmed ? `${trimmed}\n\n` : "";
+    }
+    return inner;
+  };
+
+  return serializeNode(node).replace(/\n{3,}/g, "\n\n").trim();
+}
+
+// mountedMarkdownCount: Tracks mounted MarkdownMessage instances so a single document-level `copy` listener
+// is active whenever rendered Markdown is on screen (and cleanly removed when none remain).
+let mountedMarkdownCount = 0;
+
+// handleDocumentMarkdownCopy: Intercepts `copy` events when the selection intersects one or more
+// `[data-markdown-root="true"]` containers and includes the start of one or more list items (`<li>`),
+// injecting `1. ` / `- ` / `- [x] ` markers into `text/plain`.
+// Why document-level: Users frequently start drag-selecting in parent message padding/headers outside the
+// MarkdownMessage `<div>`, which would bypass an `onCopy` handler attached only to the inner `<div>`.
+function handleDocumentMarkdownCopy(e: ClipboardEvent): void {
+  if (e.defaultPrevented || !e.clipboardData) return;
+
+  const activeTag = document.activeElement?.tagName;
+  if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+
+  const range = selection.getRangeAt(0);
+  const intersectingRoots = Array.from(
+    document.querySelectorAll<HTMLElement>('[data-markdown-root="true"]')
+  ).filter((root) => range.intersectsNode(root));
+  if (intersectingRoots.length === 0) return;
+
+  const prefixedLis: Array<{ li: HTMLElement; prefix: string }> = [];
+
+  for (const root of intersectingRoots) {
+    const intersectingLis = Array.from(root.querySelectorAll("li")).filter((li) =>
+      range.intersectsNode(li)
+    );
+
+    for (const li of intersectingLis) {
+      // Skip items where the selection ends right at offset 0 (boundary touch with 0 selected chars)
+      if (li.contains(range.endContainer)) {
+        const endCheck = document.createRange();
+        endCheck.setStart(li, 0);
+        endCheck.setEnd(range.endContainer, range.endOffset);
+        if (endCheck.toString().length === 0) {
+          continue;
+        }
+      }
+
+      // Skip prepending a marker if the user started selecting mid-way through this item's text
+      if (li.contains(range.startContainer)) {
+        const startCheck = document.createRange();
+        startCheck.setStart(li, 0);
+        startCheck.setEnd(range.startContainer, range.startOffset);
+        if (startCheck.toString().trim().length > 0) {
+          continue;
+        }
+      }
+
+      prefixedLis.push({ li, prefix: getListItemCopyPrefix(li, root) });
+    }
+  }
+
+  // Let native browser copy handle prose or mid-item partial selections (e.g. copying a single word inside a bullet)
+  if (prefixedLis.length === 0) return;
+
+  // Tag live <li> elements temporarily so `range.cloneContents()` inherits exact <ol start> numbers & nesting depth
+  for (const { li, prefix } of prefixedLis) {
+    li.dataset.copyPrefix = prefix;
+  }
+
+  let fragment: DocumentFragment;
+  try {
+    fragment = range.cloneContents();
+  } finally {
+    for (const { li } of prefixedLis) {
+      delete li.dataset.copyPrefix;
+    }
+  }
+
+  let plainText = serializeFragmentToPlainText(fragment);
+  // If the user selected a single <li> from start to end, `commonAncestorContainer` may be a child text node
+  // so `<li>` itself is not in `fragment`; prepend its computed prefix directly.
+  if (prefixedLis.length === 1 && !fragment.querySelector("li[data-copy-prefix]")) {
+    plainText = `${prefixedLis[0].prefix}${plainText}`;
+  }
+
+  const htmlContainer = document.createElement("div");
+  htmlContainer.appendChild(fragment.cloneNode(true));
+  htmlContainer.querySelectorAll("li[data-copy-prefix]").forEach((el) => {
+    el.removeAttribute("data-copy-prefix");
+  });
+
+  e.clipboardData.setData("text/plain", plainText);
+  e.clipboardData.setData("text/html", htmlContainer.innerHTML);
+  e.preventDefault();
+}
+
 // MarkdownMessage: Memoized component that preprocesses Obsidian syntax and renders GFM Markdown.
 // Wrapped in `React.memo` so historical message bubbles skip AST parsing when sibling or parent state changes.
 const MarkdownMessage = memo(function MarkdownMessage({
@@ -791,6 +1043,19 @@ const MarkdownMessage = memo(function MarkdownMessage({
   className = "",
   openInNewTab = true,
 }: MarkdownMessageProps) {
+  useEffect(() => {
+    mountedMarkdownCount++;
+    if (mountedMarkdownCount === 1) {
+      document.addEventListener("copy", handleDocumentMarkdownCopy);
+    }
+    return () => {
+      mountedMarkdownCount = Math.max(0, mountedMarkdownCount - 1);
+      if (mountedMarkdownCount === 0) {
+        document.removeEventListener("copy", handleDocumentMarkdownCopy);
+      }
+    };
+  }, []);
+
   // Memoize regex preprocessing so string splitting and replacements only run when `content` actually mutates
   const formatted = useMemo(() => preprocessObsidianMarkdown(content), [content]);
 
@@ -802,7 +1067,10 @@ const MarkdownMessage = memo(function MarkdownMessage({
 
   return (
     <WikiLinkContext.Provider value={wikiLinkConfig}>
-      <div className={`min-w-0 max-w-full space-y-3 text-sm leading-relaxed text-text-primary break-words ${className}`}>
+      <div
+        data-markdown-root="true"
+        className={`min-w-0 max-w-full space-y-3 text-sm leading-relaxed text-text-primary break-words ${className}`}
+      >
         <ReactMarkdown
           remarkPlugins={REMARK_PLUGINS}
           rehypePlugins={REHYPE_PLUGINS}

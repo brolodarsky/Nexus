@@ -41,6 +41,24 @@ export const TRACE_ICONS: Record<string, string> = {
   info: "ℹ️",
 };
 
+// Maps trace event discriminators to high-contrast, color-coded badge classes for step headers
+export const TRACE_TYPE_BADGES: Record<string, string> = {
+  agent_start: "bg-emerald-500/20 text-emerald-300 border-emerald-400/40",
+  agent_end: "bg-slate-500/25 text-slate-200 border-slate-400/40",
+  llm_call: "bg-indigo-500/20 text-indigo-300 border-indigo-400/40",
+  llm_thinking: "bg-amber-500/20 text-amber-300 border-amber-400/40",
+  llm_response: "bg-violet-500/20 text-violet-300 border-violet-400/40",
+  tool_call: "bg-cyan-500/20 text-cyan-300 border-cyan-400/40",
+  tool_result: "bg-emerald-500/20 text-emerald-300 border-emerald-400/40",
+  tool_error: "bg-rose-500/20 text-rose-300 border-rose-400/40",
+  error: "bg-rose-500/20 text-rose-300 border-rose-400/40",
+  route: "bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-400/40",
+  delegate: "bg-purple-500/20 text-purple-300 border-purple-400/40",
+  info: "bg-sky-500/20 text-sky-300 border-sky-400/40",
+};
+
+const DEFAULT_TRACE_TYPE_BADGE = "bg-zinc-500/20 text-zinc-200 border-zinc-400/40";
+
 // Maps backend ANSI color names to Tailwind text, border, and background classes
 export const AGENT_THEME: Record<
   string,
@@ -778,7 +796,11 @@ function TraceStepCard({
           >
             {displayAgent}
           </span>
-          <span className="px-1.5 py-0.2 rounded bg-bg-tertiary text-text-secondary text-[0.62rem] uppercase tracking-wider shrink-0">
+          <span
+            className={`px-1.5 py-0.2 rounded border text-[0.65rem] font-semibold uppercase tracking-wider shrink-0 ${
+              TRACE_TYPE_BADGES[evt.type] ?? DEFAULT_TRACE_TYPE_BADGE
+            }`}
+          >
             {evt.type}
           </span>
 

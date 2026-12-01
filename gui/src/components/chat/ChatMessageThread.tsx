@@ -67,6 +67,9 @@ const ChatMessageThread = memo(function ChatMessageThread({
 }: ChatMessageThreadProps) {
   // scrollRef: DOM reference to the scrollable thread container for sticky bottom-pinning
   const scrollRef = useRef<HTMLDivElement>(null);
+  // messageRefs / liveMessageRef: DOM references for every turn in the feed for turn-to-turn navigation
+  const messageRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const liveMessageRef = useRef<HTMLDivElement>(null);
   // isAtBottomRef: mutable ref tracking whether user is currently scrolled to the bottom (within threshold)
   // Auto-Scroll Invariant: When true, incoming messages and AgentTracer liveTrace events keep the view pinned to bottom.
   // When false (user deliberately scrolled up to read earlier notes or tool results), auto-scroll is DISENGAGED
@@ -111,6 +114,53 @@ const ChatMessageThread = memo(function ChatMessageThread({
       });
     }
   }, []);
+
+  // Programmatically hops to the previous or next turn (human or AI message) in the thread
+  const hopTurn = useCallback(
+    (direction: "prev" | "next") => {
+      const container = scrollRef.current;
+      if (!container) return;
+
+      const turns: HTMLElement[] = messageRefs.current
+        .slice(0, messages.length)
+        .filter((el): el is HTMLDivElement => el !== null);
+      if (loading && liveMessageRef.current) {
+        turns.push(liveMessageRef.current);
+      }
+      if (turns.length === 0) return;
+
+      const paddingTop = parseFloat(getComputedStyle(container).paddingTop) || 0;
+      const anchorTop = container.getBoundingClientRect().top + paddingTop;
+      const TOLERANCE = 12;
+
+      if (direction === "prev") {
+        for (let i = turns.length - 1; i >= 0; i--) {
+          const relTop = turns[i].getBoundingClientRect().top - anchorTop;
+          if (relTop < -TOLERANCE) {
+            container.scrollTo({
+              top: Math.max(0, container.scrollTop + relTop),
+              behavior: "smooth",
+            });
+            return;
+          }
+        }
+        container.scrollTo({ top: 0, behavior: "smooth" });
+      } else {
+        for (let i = 0; i < turns.length; i++) {
+          const relTop = turns[i].getBoundingClientRect().top - anchorTop;
+          if (relTop > TOLERANCE) {
+            container.scrollTo({
+              top: container.scrollTop + relTop,
+              behavior: "smooth",
+            });
+            return;
+          }
+        }
+        scrollToBottom(true);
+      }
+    },
+    [loading, messages.length, scrollToBottom]
+  );
 
   // Tracks user scroll events to detect scroll detachment and update floating button visibility
   const handleScroll = useCallback(() => {
@@ -215,23 +265,29 @@ const ChatMessageThread = memo(function ChatMessageThread({
 
         {/* Historical & current session message bubbles */}
         {messages.map((msg, i) => (
-          <ChatMessageItem
+          <div
             key={msg.id ?? i}
-            message={msg}
-            conversationId={activeConvId}
-            messageIndex={i}
-            isLastTurn={i === messages.length - 1}
-            spawnedBranches={msg.id != null ? childBranchesByMessageId?.[msg.id] : undefined}
-            isBranching={branchingMessageIndex === i}
-            onRevertTurn={onRevertLastTurn}
-            onBranchMessage={onBranchMessage}
-            onSelectConversation={onSelectConversation}
-          />
+            ref={(el) => {
+              messageRefs.current[i] = el;
+            }}
+          >
+            <ChatMessageItem
+              message={msg}
+              conversationId={activeConvId}
+              messageIndex={i}
+              isLastTurn={i === messages.length - 1}
+              spawnedBranches={msg.id != null ? childBranchesByMessageId?.[msg.id] : undefined}
+              isBranching={branchingMessageIndex === i}
+              onRevertTurn={onRevertLastTurn}
+              onBranchMessage={onBranchMessage}
+              onSelectConversation={onSelectConversation}
+            />
+          </div>
         ))}
 
         {/* Live thinking panel while streaming (collapsed by default to prevent visual jumpiness during live token delivery) */}
         {loading && (
-          <div className="flex justify-start">
+          <div ref={liveMessageRef} className="flex justify-start">
             <div className="glass-card px-5 py-3.5 text-sm text-text-secondary max-w-4xl xl:max-w-5xl w-full">
               <div className="flex items-center justify-between gap-3 flex-wrap mb-2">
                 <span className="inline-flex items-center gap-1.5">
@@ -279,39 +335,91 @@ const ChatMessageThread = memo(function ChatMessageThread({
         )}
       </div>
 
-      {/* Floating Scroll to Bottom / New Activity Pill */}
-      {showScrollBottom && (
-        <button
-          type="button"
-          onClick={() => scrollToBottom(true)}
-          aria-label="Scroll to latest messages"
-          className="absolute bottom-5 right-6 md:right-10 z-20 flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-medium glass-card border border-border-subtle/80 bg-bg-secondary/95 hover:bg-bg-tertiary text-text-secondary hover:text-text-primary shadow-xl backdrop-blur-md transition-all hover:scale-105 active:scale-95 animate-in fade-in slide-in-from-bottom-2 duration-150 cursor-pointer"
-        >
-          {hasNewActivityWhileScrolled ? (
-            <>
-              <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-accent-cyan opacity-75" />
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-accent-cyan" />
-              </span>
-              <span className="text-accent-cyan font-medium">New activity</span>
-            </>
-          ) : (
-            <span>Scroll to bottom</span>
+      {/* Floating Turn-to-Turn Navigation & Scroll to Bottom Pills */}
+      {(messages.length > 0 || loading) && (
+        <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 max-w-[calc(100%-2rem)]">
+          <div className="flex items-center rounded-full glass-card border border-border-subtle/80 bg-bg-secondary/95 shadow-xl backdrop-blur-md overflow-hidden text-xs font-medium">
+            <button
+              type="button"
+              onClick={() => hopTurn("prev")}
+              aria-label="Jump to previous turn"
+              title="Previous turn (or top of current turn)"
+              className="flex items-center gap-1 px-3 py-1.5 text-text-secondary hover:text-accent-cyan hover:bg-bg-tertiary transition-colors cursor-pointer"
+            >
+              <svg
+                className="w-3.5 h-3.5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M5 15l7-7 7 7"
+                />
+              </svg>
+              <span>Prev turn</span>
+            </button>
+            <div className="w-px h-4 bg-border-subtle/80" />
+            <button
+              type="button"
+              onClick={() => hopTurn("next")}
+              aria-label="Jump to next turn"
+              title="Next turn"
+              className="flex items-center gap-1 px-3 py-1.5 text-text-secondary hover:text-accent-cyan hover:bg-bg-tertiary transition-colors cursor-pointer"
+            >
+              <span>Next turn</span>
+              <svg
+                className="w-3.5 h-3.5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </button>
+          </div>
+
+          {showScrollBottom && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom(true)}
+              aria-label="Scroll to latest messages"
+              className="flex items-center gap-2 px-3.5 py-1.5 rounded-full text-xs font-medium glass-card border border-border-subtle/80 bg-bg-secondary/95 hover:bg-bg-tertiary text-text-secondary hover:text-text-primary shadow-xl backdrop-blur-md transition-all hover:scale-105 active:scale-95 animate-in fade-in slide-in-from-bottom-2 duration-150 cursor-pointer"
+            >
+              {hasNewActivityWhileScrolled ? (
+                <>
+                  <span className="relative flex h-2 w-2">
+                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-accent-cyan opacity-75" />
+                    <span className="relative inline-flex rounded-full h-2 w-2 bg-accent-cyan" />
+                  </span>
+                  <span className="text-accent-cyan font-medium">New activity</span>
+                </>
+              ) : (
+                <span>Scroll to bottom</span>
+              )}
+              <svg
+                className="w-3.5 h-3.5"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  strokeWidth={2}
+                  d="M19 14l-7 7m0 0l-7-7m7 7V3"
+                />
+              </svg>
+            </button>
           )}
-          <svg
-            className="w-3.5 h-3.5"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
-          >
-            <path
-              strokeLinecap="round"
-              strokeLinejoin="round"
-              strokeWidth={2}
-              d="M19 14l-7 7m0 0l-7-7m7 7V3"
-            />
-          </svg>
-        </button>
+        </div>
       )}
     </div>
   );
