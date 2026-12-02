@@ -155,6 +155,64 @@ def _build_tool_free_synthesis_messages(messages: Sequence[BaseMessage]) -> list
     return synthesis_messages
 
 
+# Signature breakdown for _snapshot_conversation_captures:
+# - conversation_id: str identifying the active conversation scope in `conversation_captures`.
+# - Returns dict[str, tuple[str, int]]: maps `cache_key -> (created_at, char_count)` so we detect both
+#   brand-new captures and upserted captures whose content/timestamp changed during the subagent run.
+def _snapshot_conversation_captures(conversation_id: str) -> dict[str, tuple[str, int]]:
+    """Capture a lightweight `(created_at, char_count)` baseline of existing `cache://` entries before tool execution."""
+    if not conversation_id:
+        return {}
+    try:
+        from nexus.core.conversation_cache import list_captures
+
+        rows = list_captures(conversation_id)
+    except Exception:
+        # Never block or crash subagent execution if `chats.db` is uninitialized or mocked in unit tests.
+        return {}
+
+    return {
+        str(row["cache_key"]): (str(row.get("created_at") or ""), int(row.get("char_count") or 0))
+        for row in rows
+        if row.get("cache_key")
+    }
+
+
+# Signature breakdown for _format_new_captures_footer:
+# - conversation_id: str identifying the conversation whose captures were populated during the subagent run.
+# - before_snapshot: dict[str, tuple[str, int]] baseline taken before Turn 1 via `_snapshot_conversation_captures`.
+# - Returns str: deterministic `[New captures cached in this conversation: ...]` footer, or `""` when unchanged.
+def _format_new_captures_footer(
+    conversation_id: str,
+    before_snapshot: dict[str, tuple[str, int]],
+) -> str:
+    """Build a compact deterministic footer listing `cache://` handles created or updated during this subagent run."""
+    if not conversation_id:
+        return ""
+    try:
+        from nexus.core.conversation_cache import list_captures
+
+        rows = list_captures(conversation_id)
+    except Exception:
+        return ""
+
+    # `list_captures()` returns newest-first (`created_at DESC, id DESC`); reverse so handles read chronologically.
+    # Note: concurrent sibling subagents in the same `conversation_id` share this snapshot window, which is benign
+    # because every surfaced handle is a valid capture belonging to `conversation_id`.
+    entries: list[str] = []
+    for row in reversed(rows):
+        key = str(row.get("cache_key") or "").strip()
+        if not key:
+            continue
+        fingerprint = (str(row.get("created_at") or ""), int(row.get("char_count") or 0))
+        if before_snapshot.get(key) != fingerprint:
+            entries.append(f"{key} ({fingerprint[1]:,} chars)")
+
+    if not entries:
+        return ""
+    return f"\n\n[New captures cached in this conversation: {', '.join(entries)}]"
+
+
 # `task_prompt: str` is the self-contained objective and output specification for the subagent.
 # `model_tier: ModelTier` selects `"low"` (default), `"ultralow"` (provider-independent cheap summarizer), `"medium"`, or clamped `"strong"`.
 # `context_files: Optional[list[str]]` optional Vault paths (supports `:1-60` / `:tail:40` slices), protocols, or `cache://` keys.
@@ -174,7 +232,7 @@ def spawn_subagent(
     Args:
         task_prompt: Self-contained objective, scope, and expected output format.
         model_tier: `"low"` (default), `"ultralow"` (provider-independent ultra-cheap tier for summarizing emails/webpages/tabs), or `"medium"`.
-        context_files: Optional Vault paths (or `path.md:1-60,tail:40` slices), `Protocol - *.md` files, or `cache://...` keys.
+        context_files: Optional Vault paths (slice large trackers/logs via `path.md:1-90` or `:1-60,tail:40`), `Protocol - *.md` files, or `cache://...` keys.
         capability_profile: `"readonly"` (default), `"drafter"` (adds HITL writers), `"vault_readonly"` (4 Vault readers), or `"vault_drafter"` (8 Vault tools).
     """
     effective_tier: ModelTier = (
@@ -329,6 +387,9 @@ def spawn_subagent(
         cumulative_uncached_input_tokens = 0
         peak_context_tokens = 0
         soft_warning_sent = False
+        # Snapshot existing `cache://` keys right before Turn 1 so the return receipt deterministically surfaces
+        # any emails, webpages, or tabs cached during this subagent without relying on worker prose summaries.
+        captures_before = _snapshot_conversation_captures(parent_convo)
 
         while True:
             # Cancellation guard: abort subagent immediately if the parent turn was stopped by user
@@ -387,7 +448,8 @@ def spawn_subagent(
                 elapsed_sub = round(time.time() - t0, 2)
                 local_tracer.llm_response(final_text, metadata={"turn": turn_idx, "latency_seconds": elapsed_sub})
                 local_tracer.agent_end(f"Completed in {elapsed_sub:.1f}s")
-                return final_text
+                captures_footer = _format_new_captures_footer(parent_convo, captures_before)
+                return f"{final_text}{captures_footer}"
 
             # Turn & cumulative uncached input-token circuit breaker: if the model still wants tools at/past budget,
             # reject pending tool calls with synthetic `ToolMessage` stubs and invoke bound `sub_llm` so the KV cache
@@ -520,7 +582,8 @@ def spawn_subagent(
                     },
                 )
                 local_tracer.agent_end(f"Completed at budget cap in {elapsed_sub:.1f}s")
-                return final_text
+                captures_footer = _format_new_captures_footer(parent_convo, captures_before)
+                return f"{final_text}{captures_footer}"
 
             # If the LLM emitted intermediate thought/explanation alongside tool calls, trace that text too
             intermediate_text = extract_message_text(ai_msg).strip()

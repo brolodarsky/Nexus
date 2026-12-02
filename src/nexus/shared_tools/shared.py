@@ -45,23 +45,32 @@ def reset_prehydrated_subagent_digests(
 
 # ── 1. Vault Directory & Navigation Tools ────────────────────────────────────
 
-# Optional[str] (str | None) allows calling with no path to inspect the Vault root, or a section path to see notes.
+# Optional[str] / Optional[int] allow calling with no path to inspect the Vault root, or a section path + depth cap.
 @tool
-def get_directory_structure(path: Optional[str] = None) -> str:
-    """List Vault folders (when `path` omitted), Vault root files + top folders (`path=""` / `"."`), or a section tree.
+def get_directory_structure(
+    path: Optional[str] = None,
+    max_depth: Optional[int] = None,
+) -> str:
+    """List Vault folders (when `path` omitted), root files (`path=""`), or a section tree (default depth 2).
 
     Args:
         path: Optional Vault-relative folder path (e.g. "3. Operations/3.1. Career Strategy & Revenue").
+        max_depth: Optional folder depth cap (defaults to 1 for Vault root aliases, 2 for subfolders; pass 3+ for deeper trees).
     """
     from nexus.shared_tools.vault_reader import get_directory_tree
 
+    # Clamp explicit max_depth >= 1 so invalid inputs never yield empty or unbounded traversals.
+    clamped_depth = max(1, int(max_depth)) if max_depth is not None else None
+
     # If path is omitted, show folders only for fast orientation; root aliases list depth-1 files + folders only.
     if path is None:
-        return get_directory_tree(path=None, show_files=False)
+        return get_directory_tree(path=None, show_files=False, max_depth=clamped_depth)
     clean_path = path.strip()
     if clean_path in ("", ".", "/", "Vault", "Vault/"):
-        return get_directory_tree(path=None, show_files=True, max_depth=1)
-    return get_directory_tree(path=path, show_files=True)
+        return get_directory_tree(path=None, show_files=True, max_depth=clamped_depth if clamped_depth is not None else 1)
+    # Default non-root subfolder scans to depth 2 so deep Archive/YYYY trees collapse inline unless caller passes max_depth >= 3.
+    effective_depth = clamped_depth if clamped_depth is not None else 2
+    return get_directory_tree(path=path, show_files=True, max_depth=effective_depth)
 
 
 # ── 2. Vault File Reading & Search Tools ─────────────────────────────────────
@@ -1441,6 +1450,13 @@ def _hydrate_email_message_entry(
             "snippet": base_summary.get("snippet", ""),
             "body_error": f"Failed to hydrate full body: {last_exc}",
         }
+        # Preserve recipient headers from Phase-1 metadata when hydration fails so warm-intro/CC context survives.
+        summary_to = str(base_summary.get("to") or "").strip()
+        summary_cc = str(base_summary.get("cc") or "").strip()
+        if summary_to:
+            fallback_entry["to"] = summary_to
+        if summary_cc:
+            fallback_entry["cc"] = summary_cc
         return fallback_entry
 
     full_body = str(msg.get("body") or "")
@@ -1448,12 +1464,20 @@ def _hydrate_email_message_entry(
     inline_media = msg.get("inline_media") or []
     non_text_notice = str(msg.get("non_text_notice") or "").strip()
     effective_acc = msg.get("account", resolved_acc)
+    to_header = str(msg.get("to") or "").strip()
+    cc_header = str(msg.get("cc") or "").strip()
 
     cache_key: Optional[str] = None
     try:
         from nexus.core.conversation_cache import get_active_conversation_id, put_capture
 
         convo_id = get_active_conversation_id()
+        recipient_lines = ""
+        if to_header:
+            recipient_lines += f"- **To:** {to_header}\n"
+        if cc_header:
+            recipient_lines += f"- **Cc:** {cc_header}\n"
+
         attachment_lines = ""
         if attachments:
             att_summary = ", ".join(
@@ -1469,6 +1493,7 @@ def _hydrate_email_message_entry(
         email_doc = (
             f"# {msg.get('subject') or '(No Subject)'}\n"
             f"- **From:** {msg.get('sender') or ''}\n"
+            f"{recipient_lines}"
             f"- **Date:** {msg.get('date') or ''}\n"
             f"- **Account:** {effective_acc}\n"
             f"- **Message ID:** {msg['id']}\n"
@@ -1497,7 +1522,11 @@ def _hydrate_email_message_entry(
         "labels": msg.get("labels", (summary or {}).get("labels", [])),
         "body": full_body[:_BODY_CHAR_LIMIT],
     }
-    # Only include non-text metadata keys when present so plain-text emails stay lean
+    # Only include non-empty recipient headers and non-text metadata keys so simple emails stay lean
+    if to_header:
+        email_entry["to"] = to_header
+    if cc_header:
+        email_entry["cc"] = cc_header
     if attachments:
         email_entry["attachments"] = attachments
     if inline_media:
@@ -1584,8 +1613,10 @@ def fetch_emails(
         emails = []
         for idx, s in enumerate(summaries):
             msg_acc = s.get("account") or (account if account.lower() != "all" else "default")
+            summary_to = str(s.get("to") or "").strip()
+            summary_cc = str(s.get("cc") or "").strip()
             if not include_body:
-                emails.append({
+                entry = {
                     "id": s.get("id"),
                     "account": msg_acc,
                     "thread_id": s.get("thread_id"),
@@ -1594,11 +1625,16 @@ def fetch_emails(
                     "date": s.get("date"),
                     "labels": s.get("labels", []),
                     "snippet": s.get("snippet", ""),
-                })
+                }
+                if summary_to:
+                    entry["to"] = summary_to
+                if summary_cc:
+                    entry["cc"] = summary_cc
+                emails.append(entry)
                 continue
 
             if idx >= _FETCH_EMAILS_AUTO_BODY_CAP:
-                emails.append({
+                entry = {
                     "id": s.get("id"),
                     "account": msg_acc,
                     "thread_id": s.get("thread_id"),
@@ -1611,7 +1647,12 @@ def fetch_emails(
                         f"Summary only beyond first {_FETCH_EMAILS_AUTO_BODY_CAP} full bodies; "
                         f"call fetch_emails(message_ids=['{s.get('id')}'], account='{msg_acc}') for full body."
                     ),
-                })
+                }
+                if summary_to:
+                    entry["to"] = summary_to
+                if summary_cc:
+                    entry["cc"] = summary_cc
+                emails.append(entry)
                 continue
 
             emails.append(
@@ -2329,7 +2370,7 @@ def spawn_conversation(
 ) -> str:
     """Seed a new isolated conversation thread ("seed & wait") without firing an LLM turn.
 
-    Attaches only captures passed via `cache_keys` or referenced via `cache://...` in `context_brief`, and validates `[[Wiki-Links]]` / filenames.
+    Stage already-known Vault state updates (CRM, Missions, Tasks) in the current turn rather than deferring them into `context_brief`; attaches only captures passed via `cache_keys` or referenced via `cache://...` in `context_brief`, and validates `[[Wiki-Links]]` / filenames.
 
     Args:
         title: Concise conversation title.

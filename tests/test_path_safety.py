@@ -272,3 +272,39 @@ def test_get_directory_structure_root_aliases_are_bounded_depth_one(
     # 4. Path traversal still rejected
     assert shared_module.get_directory_structure.invoke({"path": "../"}).startswith("Error:")
     assert shared_module.get_directory_structure.invoke({"path": "/etc"}).startswith("Error:")
+
+
+def test_get_directory_structure_subfolder_defaults_to_depth_two(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Verify non-root `get_directory_structure` defaults to `max_depth=2` and honors explicit `max_depth`."""
+    from nexus.shared_tools import shared as shared_module, vault_reader
+
+    vault_dir = tmp_path / "Vault"
+    deep_dir = vault_dir / "Section" / "Sub" / "Archive" / "2025"
+    deep_dir.mkdir(parents=True, exist_ok=True)
+    (vault_dir / "Section" / "Top.md").write_text("# Top", encoding="utf-8")
+    (vault_dir / "Section" / "Sub" / "Active.md").write_text("# Active", encoding="utf-8")
+    (deep_dir / "Old.md").write_text("# Old", encoding="utf-8")
+
+    monkeypatch.setattr(vault_reader, "VAULT_PATH", vault_dir)
+    monkeypatch.setattr(shared_module, "VAULT_PATH", vault_dir)
+
+    # Default non-root call stops at depth 2, showing Section files, Sub/ files, and collapsing Archive/ [2025]
+    default_out = shared_module.get_directory_structure.invoke({"path": "Section"})
+    assert "Top.md" in default_out
+    assert "Sub/" in default_out
+    assert "Active.md" in default_out
+    assert "Archive/ [2025]" in default_out
+    assert "Old.md" not in default_out
+
+    # Explicit max_depth=4 expands all the way to Old.md
+    deep_out = shared_module.get_directory_structure.invoke({"path": "Section", "max_depth": 4})
+    assert "Old.md" in deep_out
+
+    # Explicit max_depth=1 collapses Sub/ [Archive] and omits Active.md
+    shallow_out = shared_module.get_directory_structure.invoke({"path": "Section", "max_depth": 1})
+    assert "Top.md" in shallow_out
+    assert "Sub/ [Archive]" in shallow_out
+    assert "Active.md" not in shallow_out

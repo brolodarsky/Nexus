@@ -803,6 +803,7 @@ def _summarize(raw: dict[str, Any]) -> dict[str, Any]:
         "date": _internal_date_iso(raw.get("internalDate")),
         "sender": headers.get("from", "(Unknown)"),
         "to": headers.get("to", ""),
+        "cc": headers.get("cc", ""),
         "subject": headers.get("subject", "(No Subject)"),
         "snippet": html.unescape(raw.get("snippet", "")),  # Gmail returns snippets HTML-escaped (&#39; etc.)
         "labels": raw.get("labelIds", []),
@@ -963,7 +964,7 @@ def list_messages(
                 userId=USER_ID,
                 id=stub["id"],
                 format="metadata",  # headers + snippet only; skips body bytes
-                metadataHeaders=["From", "To", "Subject", "Date"],
+                metadataHeaders=["From", "To", "Cc", "Subject", "Date"],
             )
         )
     batch.execute()

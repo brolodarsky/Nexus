@@ -681,3 +681,152 @@ def test_list_send_as_aliases_and_create_draft_send_as(monkeypatch: pytest.Monke
     gmail_engine.main()
     draft_out = capsys.readouterr().out
     assert "as 'William Volodarsky <bill@williamvolodarsky.com>'" in draft_out
+
+
+def test_fetch_emails_preserves_to_and_cc_headers_in_scan_hydration_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify `To`/`Cc` headers survive `list_messages` metadata scan, `fetch_emails` JSON, and `cache://email/<id>`."""
+    monkeypatch.setattr(chats_db, "DB_PATH", tmp_path / "test_chats.db")
+    chats_db.init_db()
+
+    # 1. `_summarize` extracts `cc` alongside `to`, and `list_messages` requests `Cc` in `metadataHeaders`
+    raw_meta = {
+        "id": "msg_cc",
+        "threadId": "th_cc",
+        "internalDate": "1733159513000",
+        "snippet": "Sharing Jon's info",
+        "labelIds": ["INBOX"],
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "Andy Levitt <andy@koog.com>"},
+                {"name": "To", "value": "William Volodarsky <bill@williamvolodarsky.com>"},
+                {"name": "Cc", "value": "Jon Levitt <jlevitt@frierlevitt.com>"},
+                {"name": "Subject", "value": "Warm Intro"},
+            ]
+        },
+    }
+    summarized = gmail_engine._summarize(raw_meta)
+    assert summarized["to"] == "William Volodarsky <bill@williamvolodarsky.com>"
+    assert summarized["cc"] == "Jon Levitt <jlevitt@frierlevitt.com>"
+
+    captured_meta_headers: list[list[str]] = []
+
+    class FakeBatch:
+        def __init__(self, callback=None):
+            self._cb = callback
+            self._items = []
+
+        def add(self, req):
+            self._items.append(req)
+
+        def execute(self):
+            for idx, req in enumerate(self._items):
+                self._cb(str(idx), req, None)
+
+    fake_svc = MagicMock()
+    fake_svc.users.return_value.messages.return_value.list.return_value.execute.return_value = {
+        "messages": [{"id": "msg_cc", "threadId": "th_cc"}]
+    }
+
+    def fake_get(userId="me", id="", format="metadata", metadataHeaders=None):
+        captured_meta_headers.append(list(metadataHeaders or []))
+        return raw_meta
+
+    fake_svc.users.return_value.messages.return_value.get.side_effect = fake_get
+    fake_svc.new_batch_http_request.side_effect = lambda callback=None: FakeBatch(callback=callback)
+    monkeypatch.setattr(gmail_engine, "get_gmail_service", lambda account="default": fake_svc)
+    monkeypatch.setattr(gmail_engine, "get_token_filename", lambda account="default": "token_gmail.json")
+    monkeypatch.setattr(gmail_engine, "resolve_account_display_name", lambda acc, tf: "williamvolodarsky@gmail.com")
+
+    listed = gmail_engine.list_messages(max_results=5, account="default")
+    assert len(listed) == 1
+    assert "Cc" in captured_meta_headers[0]
+    assert listed[0]["cc"] == "Jon Levitt <jlevitt@frierlevitt.com>"
+
+    # 2. `fetch_emails` Phase-1 scan and selective `message_ids` hydration keep `to`/`cc` when non-empty and omit when empty
+    monkeypatch.setattr(
+        gmail_engine,
+        "list_messages",
+        lambda **_kw: [
+            {
+                "id": "msg_cc",
+                "account": "williamvolodarsky@gmail.com",
+                "thread_id": "th_cc",
+                "date": "2026-12-02T12:11:53-05:00",
+                "sender": "Andy Levitt <andy@koog.com>",
+                "to": "William Volodarsky <bill@williamvolodarsky.com>",
+                "cc": "Jon Levitt <jlevitt@frierlevitt.com>",
+                "subject": "Warm Intro",
+                "snippet": "Sharing Jon's info",
+                "labels": ["INBOX"],
+            },
+            {
+                "id": "msg_nocc",
+                "account": "williamvolodarsky@gmail.com",
+                "thread_id": "th_nocc",
+                "date": "2026-12-02T10:00:00-05:00",
+                "sender": "solo@example.com",
+                "to": "",
+                "cc": "",
+                "subject": "No CC",
+                "snippet": "Hello",
+                "labels": ["INBOX"],
+            },
+        ],
+    )
+    monkeypatch.setattr(gmail_engine, "list_available_accounts", lambda: ["williamvolodarsky@gmail.com"])
+
+    def fake_get_msg(message_id, account="default", service=None):
+        if message_id == "msg_cc":
+            return {
+                "id": "msg_cc",
+                "account": account,
+                "thread_id": "th_cc",
+                "date": "2026-12-02T12:11:53-05:00",
+                "sender": "Andy Levitt <andy@koog.com>",
+                "to": "William Volodarsky <bill@williamvolodarsky.com>",
+                "cc": "Jon Levitt <jlevitt@frierlevitt.com>",
+                "subject": "Warm Intro",
+                "labels": ["INBOX"],
+                "body": "Bill, I am CCing Jon.",
+            }
+        return {
+            "id": "msg_nocc",
+            "account": account,
+            "thread_id": "th_nocc",
+            "date": "2026-12-02T10:00:00-05:00",
+            "sender": "solo@example.com",
+            "to": "",
+            "cc": "",
+            "subject": "No CC",
+            "labels": ["INBOX"],
+            "body": "Plain message.",
+        }
+
+    monkeypatch.setattr(gmail_engine, "get_message", fake_get_msg)
+    tok = set_hitl_execution_context(conversation_id="conv-cc-test", thread_id="conv-cc-test")
+    try:
+        scan = json.loads(fetch_emails.invoke({"count": 2, "account": "all"}))
+        assert scan[0]["to"] == "William Volodarsky <bill@williamvolodarsky.com>"
+        assert scan[0]["cc"] == "Jon Levitt <jlevitt@frierlevitt.com>"
+        assert "to" not in scan[1]
+        assert "cc" not in scan[1]
+
+        hydrated = json.loads(fetch_emails.invoke({"message_ids": ["msg_cc", "msg_nocc"], "account": "all"}))
+        assert hydrated[0]["to"] == "William Volodarsky <bill@williamvolodarsky.com>"
+        assert hydrated[0]["cc"] == "Jon Levitt <jlevitt@frierlevitt.com>"
+        assert "to" not in hydrated[1]
+        assert "cc" not in hydrated[1]
+
+        cached_cc = conversation_cache.get_capture("conv-cc-test", "cache://email/msg_cc")
+        assert cached_cc is not None
+        assert "- **To:** William Volodarsky <bill@williamvolodarsky.com>" in cached_cc["content"]
+        assert "- **Cc:** Jon Levitt <jlevitt@frierlevitt.com>" in cached_cc["content"]
+
+        cached_nocc = conversation_cache.get_capture("conv-cc-test", "cache://email/msg_nocc")
+        assert cached_nocc is not None
+        assert "- **To:**" not in cached_nocc["content"]
+        assert "- **Cc:**" not in cached_nocc["content"]
+    finally:
+        reset_hitl_execution_context(tok)

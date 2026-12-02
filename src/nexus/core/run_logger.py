@@ -54,10 +54,17 @@ def build_subagent_summaries_from_events(
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Aggregate isolated subagent breakdowns and token/cost totals from an ordered `trace_events` list."""
     subagents_map: dict[str, dict[str, Any]] = {}
+    meta = dict(parent_metadata or {})
     total_in_tokens = 0
     total_out_tokens = 0
     total_cached_tokens = 0
     total_reasoning_tokens = 0
+    # Accumulate costs and cache savings per LLM API call rather than summing multi-turn tokens first.
+    # Summing tokens across turns before pricing falsely trips per-call context-window step-ups
+    # (e.g., Claude Haiku 5.5's >100k 5x step-up) and misprices mid-run fallback models.
+    root_cost = 0.0
+    root_cache_savings = 0.0
+    sub_cache_savings = 0.0
 
     for evt in events_list:
         evt_type = evt.get("type")
@@ -68,6 +75,7 @@ def build_subagent_summaries_from_events(
         out_tok = 0
         cached_tok = 0
         reasoning_tok = 0
+        has_tokens = False
         if evt_type == "info" and isinstance(evt_data, dict) and ("input_tokens" in evt_data or "output_tokens" in evt_data):
             in_tok = int(evt_data.get("input_tokens", 0) or 0)
             out_tok = int(evt_data.get("output_tokens", 0) or 0)
@@ -77,6 +85,7 @@ def build_subagent_summaries_from_events(
             total_out_tokens += out_tok
             total_cached_tokens += cached_tok
             total_reasoning_tokens += reasoning_tok
+            has_tokens = bool(in_tok or out_tok)
 
         is_sub = str(evt_agent_id).startswith("subagent") or str(evt.get("agent", "")).lower().startswith("subagent")
         if is_sub:
@@ -102,10 +111,6 @@ def build_subagent_summaries_from_events(
                 }
             sub_entry = subagents_map[sub_key]
             sub_entry["steps"].append(evt)
-            if in_tok or out_tok:
-                sub_entry["input_tokens"] += in_tok
-                sub_entry["output_tokens"] += out_tok
-                sub_entry["cached_tokens"] += cached_tok
             if evt_type == "agent_start" and isinstance(evt_data, dict):
                 if evt_data.get("task_prompt"):
                     sub_entry["task_prompt"] = evt_data["task_prompt"]
@@ -142,50 +147,62 @@ def build_subagent_summaries_from_events(
             elif evt_type == "agent_end":
                 sub_entry["ended_at"] = evt.get("timestamp")
 
-    meta = dict(parent_metadata or {})
-    for sub in subagents_map.values():
-        sub["cost_usd"] = calculate_token_cost(
-            input_tokens=sub.get("input_tokens", 0),
-            output_tokens=sub.get("output_tokens", 0),
-            cached_tokens=sub.get("cached_tokens", 0),
-            model_name=sub.get("model_name"),
-            tier=sub.get("model_tier", "low"),
-        )
+            if has_tokens:
+                sub_entry["input_tokens"] += in_tok
+                sub_entry["output_tokens"] += out_tok
+                sub_entry["cached_tokens"] += cached_tok
+                if not sub_entry.get("model_name") and evt_data.get("model_name"):
+                    sub_entry["model_name"] = evt_data.get("model_name")
+                if evt_data.get("model_tier"):
+                    sub_entry["model_tier"] = evt_data.get("model_tier")
 
-    sub_in = sum(s.get("input_tokens", 0) for s in subagents_map.values())
-    sub_out = sum(s.get("output_tokens", 0) for s in subagents_map.values())
-    sub_cached = sum(s.get("cached_tokens", 0) for s in subagents_map.values())
-
-    root_in = max(0, total_in_tokens - sub_in)
-    root_out = max(0, total_out_tokens - sub_out)
-    root_cached = max(0, total_cached_tokens - sub_cached)
-
-    root_cost = calculate_token_cost(
-        input_tokens=root_in,
-        output_tokens=root_out,
-        cached_tokens=root_cached,
-        model_name=meta.get("model_name"),
-        tier=meta.get("model_tier"),
-    )
-    total_run_cost = round(root_cost + sum(s.get("cost_usd", 0.0) for s in subagents_map.values()), 6)
-    total_cache_savings = round(
-        calculate_cache_savings(
-            root_in,
-            root_cached,
-            model_name=meta.get("model_name"),
-            tier=meta.get("model_tier"),
-        )
-        + sum(
-            calculate_cache_savings(
-                s.get("input_tokens", 0),
-                s.get("cached_tokens", 0),
-                model_name=s.get("model_name"),
-                tier=s.get("model_tier", "low"),
+                call_model_name = evt_data.get("model_name") or sub_entry.get("model_name")
+                call_model_tier = evt_data.get("model_tier") or sub_entry.get("model_tier", "low")
+                raw_cost = evt_data.get("cost_usd")
+                if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                    call_cost = float(raw_cost)
+                else:
+                    call_cost = calculate_token_cost(
+                        input_tokens=in_tok,
+                        output_tokens=out_tok,
+                        cached_tokens=cached_tok,
+                        model_name=call_model_name,
+                        tier=call_model_tier,
+                    )
+                sub_entry["cost_usd"] += call_cost
+                sub_cache_savings += calculate_cache_savings(
+                    input_tokens=in_tok,
+                    cached_tokens=cached_tok,
+                    model_name=call_model_name,
+                    tier=call_model_tier,
+                )
+        elif has_tokens:
+            call_model_name = evt_data.get("model_name") or meta.get("model_name")
+            call_model_tier = evt_data.get("model_tier") or meta.get("model_tier")
+            raw_cost = evt_data.get("cost_usd")
+            if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool):
+                call_cost = float(raw_cost)
+            else:
+                call_cost = calculate_token_cost(
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    cached_tokens=cached_tok,
+                    model_name=call_model_name,
+                    tier=call_model_tier,
+                )
+            root_cost += call_cost
+            root_cache_savings += calculate_cache_savings(
+                input_tokens=in_tok,
+                cached_tokens=cached_tok,
+                model_name=call_model_name,
+                tier=call_model_tier,
             )
-            for s in subagents_map.values()
-        ),
-        6,
-    )
+
+    for sub in subagents_map.values():
+        sub["cost_usd"] = round(float(sub.get("cost_usd", 0.0)), 6)
+
+    total_run_cost = round(root_cost + sum(s.get("cost_usd", 0.0) for s in subagents_map.values()), 6)
+    total_cache_savings = round(root_cache_savings + sub_cache_savings, 6)
 
     stats = {
         "input_tokens": total_in_tokens,

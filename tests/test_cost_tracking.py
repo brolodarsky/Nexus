@@ -338,3 +338,95 @@ def test_log_run_persists_cost_and_subagent_breakdown():
     retrieved = get_run(data["run_id"])
     assert retrieved is not None
     assert retrieved["cost_usd"] == data["cost_usd"]
+
+
+def test_log_run_per_call_cost_avoids_false_haiku_cumulative_stepup():
+    """Verify multi-turn Haiku subagent runs price per-call instead of tripping >100k cumulative 5x step-up."""
+    single_haiku_call_cost = calculate_token_cost(
+        input_tokens=30_000,
+        output_tokens=500,
+        cached_tokens=20_000,
+        model_name="claude-haiku-5-5",
+    )
+    root_call_cost = calculate_token_cost(
+        input_tokens=20_000,
+        output_tokens=1_000,
+        cached_tokens=10_000,
+        model_name="gemini-4-hydrogen",
+    )
+
+    # Case A: Events WITHOUT explicit `cost_usd` (must compute per-call, NOT cumulative 120k > 100k step-up)
+    events_no_cost = [
+        {
+            "type": "info",
+            "agent_id": "nexus",
+            "data": {
+                "input_tokens": 20_000,
+                "output_tokens": 1_000,
+                "cached_tokens": 10_000,
+                "model_name": "gemini-4-hydrogen",
+                "model_tier": "medium",
+            },
+        },
+        {
+            "type": "agent_start",
+            "agent_id": "subagent-1",
+            "data": {"model_tier": "ultralow", "model_name": "claude-haiku-5-5", "task_prompt": "Sweep inbox"},
+        },
+        *[
+            {
+                "type": "info",
+                "agent_id": "subagent-1",
+                "data": {
+                    "input_tokens": 30_000,
+                    "output_tokens": 500,
+                    "cached_tokens": 20_000,
+                    "model_name": "claude-haiku-5-5",
+                    "model_tier": "ultralow",
+                },
+            }
+            for _ in range(4)
+        ],
+        {"type": "agent_end", "agent_id": "subagent-1"},
+    ]
+    run_id_a = log_run(
+        agent_name="nexus",
+        query="Test per-call pricing without wire cost_usd",
+        response="Done",
+        trace_events=events_no_cost,
+        metadata={"model_tier": "medium", "model_name": "gemini-4-hydrogen"},
+    )
+    snap_a = get_run(run_id_a)
+    assert snap_a is not None
+    expected_sub_cost = round(4 * single_haiku_call_cost, 6)
+    expected_total = round(root_call_cost + expected_sub_cost, 6)
+    assert snap_a["subagents"][0]["input_tokens"] == 120_000
+    assert snap_a["subagents"][0]["cost_usd"] == pytest.approx(expected_sub_cost, abs=1e-6)
+    assert snap_a["cost_usd"] == pytest.approx(expected_total, abs=1e-6)
+
+    # Case B: Events WITH explicit wire-time `cost_usd` (must sum exact call costs directly)
+    events_with_cost = [
+        {
+            **evt,
+            "data": (
+                {
+                    **evt["data"],
+                    "cost_usd": root_call_cost if evt.get("agent_id") == "nexus" else single_haiku_call_cost,
+                }
+                if evt.get("type") == "info"
+                else evt.get("data")
+            ),
+        }
+        for evt in events_no_cost
+    ]
+    run_id_b = log_run(
+        agent_name="nexus",
+        query="Test per-call pricing with wire cost_usd",
+        response="Done",
+        trace_events=events_with_cost,
+        metadata={"model_tier": "medium", "model_name": "gemini-4-hydrogen"},
+    )
+    snap_b = get_run(run_id_b)
+    assert snap_b is not None
+    assert snap_b["subagents"][0]["cost_usd"] == pytest.approx(expected_sub_cost, abs=1e-6)
+    assert snap_b["cost_usd"] == pytest.approx(expected_total, abs=1e-6)

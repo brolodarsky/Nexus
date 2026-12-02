@@ -359,3 +359,98 @@ def test_unbounded_read_file_default_cap_description_and_section_outline(
     assert err is None and hydrated is not None
     assert "[Truncated:" not in hydrated
     assert "- Behavioral story #25" in hydrated
+
+
+def test_spawn_subagent_appends_new_captures_footer_only_when_captures_added(
+    isolated_vault: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `spawn_subagent` appends newly created `cache://` handles on both normal and budget-cap returns."""
+    from langchain_core.messages import ToolMessage
+    from nexus.core import conversation_cache
+
+    convo_id = "conv-cap-footer"
+    conversation_cache.put_capture(
+        conversation_id=convo_id,
+        source_type="web",
+        title="Preexisting Page",
+        content="already cached",
+        source_url="https://example.com/old",
+        cache_key="cache://web/preexisting",
+    )
+
+    monkeypatch.setattr(subagent_mod, "get_chat_model", lambda tier=None, temperature=0.0: MagicMock())
+    runtime_mod.set_active_turn_provider("gemini", thread_id=convo_id)
+    tok = set_hitl_execution_context(conversation_id=convo_id, thread_id=convo_id)
+    try:
+        # Case A: No new captures written -> exact LLM text returned with zero footer noise
+        monkeypatch.setattr(
+            subagent_mod,
+            "_invoke_llm_with_resilience",
+            lambda **_kw: AIMessage(content="Done."),
+        )
+        out_a = subagent_mod.spawn_subagent.invoke({"task_prompt": "Quick check.", "model_tier": "low"})
+        assert out_a == "Done."
+
+        # Case B: Subagent tool writes `cache://email/msg_intro` -> footer surfaces only the new handle
+        turns_b = {"count": 0}
+
+        def fake_llm_b(**_kw):
+            turns_b["count"] += 1
+            if turns_b["count"] == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[{"name": "fetch_emails", "args": {"message_ids": ["msg_intro"]}, "id": "tc_b1"}],
+                )
+            return AIMessage(content="Triaged.")
+
+        def fake_tool_b(_tool_node, _state, timeout_seconds=None):
+            conversation_cache.put_capture(
+                conversation_id=convo_id,
+                source_type="email",
+                title="Andy Intro",
+                content="CC Jon Levitt",
+                cache_key="cache://email/msg_intro",
+            )
+            return {"messages": [ToolMessage(content="ok", name="fetch_emails", tool_call_id="tc_b1")]}
+
+        monkeypatch.setattr(subagent_mod, "_invoke_llm_with_resilience", fake_llm_b)
+        monkeypatch.setattr(subagent_mod, "_invoke_tool_node_resilient", fake_tool_b)
+        out_b = subagent_mod.spawn_subagent.invoke({"task_prompt": "Sweep inbox.", "model_tier": "low"})
+        assert out_b.startswith("Triaged.\n\n[New captures cached in this conversation: ")
+        assert "cache://email/msg_intro (13 chars)" in out_b
+        assert "cache://web/preexisting" not in out_b
+
+        # Case C: Budget-cap synthesis (`max_turns=2`) also appends newly created captures
+        monkeypatch.setattr(subagent_mod.settings, "subagent_max_turns", 2)
+        turns_c = {"count": 0}
+
+        def fake_llm_c(**kw):
+            turns_c["count"] += 1
+            msgs = kw["messages"]
+            if msgs and isinstance(msgs[-1], ToolMessage) and "do not call any more tools" in str(msgs[-1].content).lower():
+                return AIMessage(content="Budget cap summary.")
+            return AIMessage(
+                content="",
+                tool_calls=[{"name": "fetch_emails", "args": {"message_ids": ["msg_cap"]}, "id": f"tc_c{turns_c['count']}"}],
+            )
+
+        def fake_tool_c(_tool_node, _state, timeout_seconds=None):
+            conversation_cache.put_capture(
+                conversation_id=convo_id,
+                source_type="email",
+                title="Cap Email",
+                content="Body text",
+                cache_key="cache://email/msg_cap",
+            )
+            return {"messages": [ToolMessage(content="ok", name="fetch_emails", tool_call_id="tc_c1")]}
+
+        monkeypatch.setattr(subagent_mod, "_invoke_llm_with_resilience", fake_llm_c)
+        monkeypatch.setattr(subagent_mod, "_invoke_tool_node_resilient", fake_tool_c)
+        out_c = subagent_mod.spawn_subagent.invoke({"task_prompt": "Hit cap.", "model_tier": "low"})
+        assert out_c.startswith("Budget cap summary.\n\n[New captures cached in this conversation: ")
+        assert "cache://email/msg_cap (9 chars)" in out_c
+        assert "cache://email/msg_intro" not in out_c
+        assert "cache://web/preexisting" not in out_c
+    finally:
+        reset_hitl_execution_context(tok)
+        runtime_mod.reset_subagent_counter(convo_id)
