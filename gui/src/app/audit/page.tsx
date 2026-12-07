@@ -3,12 +3,48 @@
 import { useEffect, useState, useMemo, useDeferredValue, useRef, useCallback } from "react";
 import MarkdownMessage from "@/components/MarkdownMessage";
 import { AgentGraphView, AGENT_THEME, formatHeaderArgValue, formatCharsAndTokens } from "@/components/AgentTraceVisualizer";
+import { copyTextToClipboard } from "@/components/chat";
 import { formatShortCallId } from "@/lib/traceToolPairing";
 import { getAgentRuns, getAgentRun } from "@/lib/api";
 import type { RunSummary, RunSnapshot } from "@/lib/api";
 
 // ── Tab Navigation Keys ──────────────────────────────────────────────────────
 type AuditTab = "graph" | "subagents" | "steps" | "io" | "json";
+
+// Helper rendering a compact status badge for non-standard run outcomes ("interrupted", "running", "error")
+function renderRunStatusBadge(status?: string | null) {
+  if (status === "interrupted") {
+    return (
+      <span
+        className="text-[0.62rem] font-mono px-1.5 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/35"
+        title="Run was interrupted by a server restart; partial trace and output were recovered."
+      >
+        ⚠ Interrupted
+      </span>
+    );
+  }
+  if (status === "running") {
+    return (
+      <span
+        className="text-[0.62rem] font-mono px-1.5 py-0.5 rounded-full bg-accent-cyan/15 text-accent-cyan border border-accent-cyan/35 animate-pulse"
+        title="Run is currently executing"
+      >
+        ● Running
+      </span>
+    );
+  }
+  if (status === "error") {
+    return (
+      <span
+        className="text-[0.62rem] font-mono px-1.5 py-0.5 rounded-full bg-rose-500/15 text-rose-300 border border-rose-500/35"
+        title="Run terminated with an error"
+      >
+        ✕ Error
+      </span>
+    );
+  }
+  return null;
+}
 
 export default function AuditPage() {
   // runs: list of recent execution summaries fetched from GET /api/agents/runs
@@ -27,8 +63,32 @@ export default function AuditPage() {
   const [loadingList, setLoadingList] = useState<boolean>(true);
   const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  // copiedAuditKey: tracks transient "Copied!" feedback on clickable Run ID / Conv ID badges in the detail header
+  const [copiedAuditKey, setCopiedAuditKey] = useState<"run" | "conv" | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // contentScrollRef: scroll container for the right-hand audit detail body
   const contentScrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyAuditId = useCallback(async (target: "run" | "conv", value: string) => {
+    const copied = await copyTextToClipboard(value);
+    if (!copied) return;
+    setCopiedAuditKey(target);
+    if (copyTimerRef.current) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedAuditKey(null);
+      copyTimerRef.current = null;
+    }, 1500);
+  }, []);
 
   const scrollToTop = useCallback(() => {
     contentScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
@@ -88,7 +148,7 @@ export default function AuditPage() {
     };
   }, [selectedRunId]);
 
-  // Filter runs based on search input (matching query, run_id, conversation thread_id, or agent name)
+  // Filter runs based on search input (matching query, run_id, conversation_id, thread_id, or agent name)
   const filteredRuns = useMemo(() => {
     if (!deferredSearchQuery.trim()) return runs;
     const q = deferredSearchQuery.toLowerCase();
@@ -97,6 +157,7 @@ export default function AuditPage() {
         r.run_id.toLowerCase().includes(q) ||
         r.input_query?.toLowerCase().includes(q) ||
         r.agent_name?.toLowerCase().includes(q) ||
+        r.conversation_id?.toLowerCase().includes(q) ||
         r.thread_id?.toLowerCase().includes(q)
     );
   }, [runs, deferredSearchQuery]);
@@ -189,6 +250,12 @@ export default function AuditPage() {
                     minute: "2-digit",
                   })
                 : "Unknown time";
+              const convId =
+                r.conversation_id || (r.thread_id && r.thread_id !== "unspecified" ? r.thread_id : null);
+              const agentLabel =
+                r.agent_name === "nexus" || r.agent_name === "NexusAgent"
+                  ? "Head Agent"
+                  : r.agent_name || "Head Agent";
               return (
                 <button
                   key={r.run_id}
@@ -200,11 +267,17 @@ export default function AuditPage() {
                       : "bg-bg-tertiary/40 border-border-subtle/60 text-text-secondary hover:bg-bg-tertiary hover:text-text-primary"
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="font-mono text-[0.68rem] font-bold text-accent-cyan">
-                      #{r.run_id}
-                    </span>
-                    <span className="text-[0.62rem] text-text-muted">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className="font-mono text-[0.68rem] font-bold text-accent-cyan"
+                        title={`Run ID: ${r.run_id}`}
+                      >
+                        #{r.run_id}
+                      </span>
+                      {renderRunStatusBadge(r.status)}
+                    </div>
+                    <span className="text-[0.62rem] text-text-muted shrink-0">
                       {dateStr}
                     </span>
                   </div>
@@ -214,16 +287,12 @@ export default function AuditPage() {
                   </p>
 
                   <div className="flex items-center gap-2 flex-wrap text-[0.62rem] font-mono text-text-muted pt-1 border-t border-border-subtle/30">
-                    {/* Display truncated Conversation ID (thread_id) with full UUID tooltip; falls back to agent name for threadless runs */}
+                    {/* Display truncated Conversation ID (`conv: <8-char prefix>`) with full UUID tooltip; falls back to agent name */}
                     <span
                       className="px-1.5 py-0.5 rounded bg-bg-primary/60 text-cyan-300"
-                      title={r.thread_id && r.thread_id !== "unspecified" ? `Conversation ID: ${r.thread_id}` : `Agent: ${r.agent_name === "nexus" || r.agent_name === "NexusAgent" ? "Head Agent" : (r.agent_name || "Head Agent")}`}
+                      title={convId ? `Conv ID: ${convId}` : `Agent: ${agentLabel}`}
                     >
-                      {r.thread_id && r.thread_id !== "unspecified"
-                        ? (r.agent_name && r.agent_name !== "nexus" && r.agent_name !== "NexusAgent"
-                            ? `${r.agent_name} • conv: ${r.thread_id.slice(0, 8)}`
-                            : `Head Agent • conv: ${r.thread_id.slice(0, 8)}`)
-                        : (r.agent_name === "nexus" || r.agent_name === "NexusAgent" ? "Head Agent" : (r.agent_name || "Head Agent"))}
+                      {convId ? `${agentLabel} • conv: ${convId.slice(0, 8)}` : agentLabel}
                     </span>
                     {typeof r.cost_usd === "number" && r.cost_usd > 0 && (
                       <span className="text-amber-300 font-bold">
@@ -268,22 +337,66 @@ export default function AuditPage() {
                 <div className="flex items-center gap-3">
                   <span className="text-2xl">🧠</span>
                   <div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 flex-wrap">
                       <h2 className="text-base font-bold text-text-primary">
-                        Run Snapshot <span className="font-mono text-accent-cyan">#{activeSnapshot.run_id}</span>
+                        Run Snapshot{" "}
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyAuditId("run", activeSnapshot.run_id)}
+                          title={`Click to copy Run ID: ${activeSnapshot.run_id}`}
+                          className="font-mono text-accent-cyan hover:underline cursor-pointer"
+                        >
+                          {copiedAuditKey === "run" ? `Copied! (#${activeSnapshot.run_id})` : `#${activeSnapshot.run_id}`}
+                        </button>
                       </h2>
                       <span className="text-[0.65rem] font-mono px-2 py-0.5 rounded-full bg-accent-cyan/15 text-accent-cyan border border-accent-cyan/30">
                         {activeSnapshot.agent_name === "nexus" || activeSnapshot.agent_name === "NexusAgent" ? "Head Agent" : (activeSnapshot.agent_name || "Head Agent")}
                       </span>
+                      {renderRunStatusBadge(activeSnapshot.status)}
                       {activeSnapshot.domain && (
                         <span className="text-[0.65rem] font-mono px-2 py-0.5 rounded-full bg-bg-tertiary text-text-secondary">
                           domain: {activeSnapshot.domain}
                         </span>
                       )}
                     </div>
-                    <p className="text-xs text-text-muted mt-0.5 font-mono">
-                      {new Date(activeSnapshot.timestamp).toLocaleString()} • Thread ID: {activeSnapshot.thread_id}
-                    </p>
+                    {(() => {
+                      const detailConvId =
+                        activeSnapshot.conversation_id ||
+                        (activeSnapshot.thread_id && activeSnapshot.thread_id !== "unspecified"
+                          ? activeSnapshot.thread_id
+                          : null);
+                      const showSeparateThreadId =
+                        Boolean(activeSnapshot.conversation_id) &&
+                        Boolean(activeSnapshot.thread_id) &&
+                        activeSnapshot.thread_id !== "unspecified" &&
+                        activeSnapshot.thread_id !== activeSnapshot.conversation_id;
+                      return (
+                        <p className="text-xs text-text-muted mt-0.5 font-mono flex items-center gap-1.5 flex-wrap">
+                          <span>{new Date(activeSnapshot.timestamp).toLocaleString()}</span>
+                          <span>•</span>
+                          {detailConvId ? (
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyAuditId("conv", detailConvId)}
+                              title={`Click to copy Conversation ID: ${detailConvId}`}
+                              className="hover:text-accent-cyan transition-colors cursor-pointer"
+                            >
+                              {copiedAuditKey === "conv"
+                                ? `Copied! (${detailConvId})`
+                                : `Conv ID: ${detailConvId}`}
+                            </button>
+                          ) : (
+                            <span>Thread ID: {activeSnapshot.thread_id || "unspecified"}</span>
+                          )}
+                          {showSeparateThreadId && (
+                            <>
+                              <span>•</span>
+                              <span>Thread ID: {activeSnapshot.thread_id}</span>
+                            </>
+                          )}
+                        </p>
+                      );
+                    })()}
                   </div>
                 </div>
 

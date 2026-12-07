@@ -14,7 +14,7 @@
 import React, { useState, useCallback } from "react";
 import Link from "next/link";
 import MarkdownMessage from "@/components/MarkdownMessage";
-import NoteFrontmatter from "@/components/NoteFrontmatter";
+import NoteFrontmatter, { splitNoteFrontmatter } from "@/components/NoteFrontmatter";
 import type { PinnedNotesReaderProps } from "./types";
 
 /**
@@ -51,15 +51,8 @@ export default function PinnedNotesReader({
     setExpandedPath((prev) => (prev === activeReaderPath ? null : activeReaderPath));
   }, [activeReaderPath]);
 
-  // Strip backend `--- File: <path> ---` tool wrapper header
-  const cleanContent = activeNote?.content
-    ? activeNote.content.replace(/^---\s*File:[^\n]*---\r?\n\r?\n?/i, "")
-    : "";
-
-  // Separate YAML frontmatter block from markdown document body
-  const fmMatch = cleanContent ? cleanContent.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/) : null;
-  const frontmatterRaw = fmMatch ? fmMatch[1] : null;
-  const markdownBody = fmMatch ? cleanContent.slice(fmMatch[0].length) : cleanContent;
+  // Normalize note text (stripping any BOM or legacy tool wrappers) and separate YAML frontmatter
+  const { cleanContent, frontmatterRaw, markdownBody } = splitNoteFrontmatter(activeNote?.content || "");
   const wordCount = markdownBody ? markdownBody.split(/\s+/).filter(Boolean).length : 0;
 
   return (

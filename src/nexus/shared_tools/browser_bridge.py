@@ -32,8 +32,9 @@ FASTAPI_BASE_URL = "http://127.0.0.1:8000/api/browser"
 CLI_WS_HOST = "127.0.0.1"
 CLI_WS_PORT = 8765
 API_WS_PORT = 8000
-EXPECTED_BRIDGE_VERSION = "1.2.0"
+EXPECTED_BRIDGE_VERSION = "1.3.0"
 MAX_OPEN_TABS = 10
+MAX_CLOSE_TABS = 20
 MAX_FILL_FIELDS = 50
 VALID_GROUP_COLORS = frozenset({"grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"})
 EXTENSION_DIR: Path = PROJECT_ROOT / "src" / "nexus" / "shared_tools" / "browser_extension"
@@ -205,8 +206,8 @@ def _dispatch_browser_command(
     """Dispatches a browser bridge command via FastAPI (`localhost:8000`) if connected, else standalone WS (`8765`).
 
     Args:
-        action: One of `"ping"`, `"list_tabs"`, `"read_tabs"`, `"open_tabs"`, or `"fill_form"`.
-        params: Optional filter, extraction, tab-opening, or form-fill parameters dictionary.
+        action: One of `"ping"`, `"list_tabs"`, `"read_tabs"`, `"open_tabs"`, `"close_tabs"`, or `"fill_form"`.
+        params: Optional filter, extraction, tab-opening, tab-closing, or form-fill parameters dictionary.
         timeout: Maximum timeout in seconds for the command.
 
     Returns:
@@ -242,6 +243,8 @@ def _dispatch_browser_command(
                             r = api_client.post(f"{FASTAPI_BASE_URL}/read", json=clean_params)
                         elif action == "open_tabs":
                             r = api_client.post(f"{FASTAPI_BASE_URL}/open", json=clean_params)
+                        elif action == "close_tabs":
+                            r = api_client.post(f"{FASTAPI_BASE_URL}/close", json=clean_params)
                         elif action == "fill_form":
                             r = api_client.post(f"{FASTAPI_BASE_URL}/fill", json=clean_params)
                         else:
@@ -301,6 +304,29 @@ def validate_http_urls(urls: List[str]) -> tuple[List[str], Optional[str]]:
             return [], f"Rejected unsafe or invalid URL '{u}'. Only http:// and https:// URLs are permitted."
         cleaned.append(u)
     return cleaned, None
+
+
+# Validates and deduplicates explicit integer Chrome `tab_id` handles before dispatching `close_tabs`.
+# - tab_ids: List[int] of target tab IDs (rejects `bool`, because `isinstance(True, int)` is True in Python).
+# - Returns tuple[List[int], Optional[str]]: `(deduped_ids, error_message)` preserving caller order.
+def validate_tab_ids(tab_ids: List[int]) -> tuple[List[int], Optional[str]]:
+    """Validates and deduplicates a bounded list of positive integer Chrome `tab_id` handles for `close_tabs()`."""
+    if not isinstance(tab_ids, list) or not tab_ids:
+        return [], "Provide at least 1 integer `tab_id` to close."
+
+    deduped: List[int] = []
+    seen: set[int] = set()
+    for raw in tab_ids:
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+            return [], f"Invalid tab_id '{raw!r}'. Each `tab_id` must be a positive integer."
+        if raw not in seen:
+            seen.add(raw)
+            deduped.append(raw)
+
+    if len(deduped) > MAX_CLOSE_TABS:
+        return [], f"Cannot close more than {MAX_CLOSE_TABS} tabs per call (received {len(deduped)})."
+
+    return deduped, None
 
 
 # ── Public Pure-Python API ───────────────────────────────────────────────────
@@ -459,6 +485,33 @@ def open_tabs(
             "activate_first": bool(activate_first),
         },
         timeout=20.0,
+    )
+
+
+# Closes 1-20 explicit Chrome tabs by integer `tab_id`, protecting pinned tabs unless `allow_pinned=True`.
+# - tab_ids: List[int] of explicit Chrome tab IDs (from `list_tabs` / `open_tabs`); wildcard closing is disallowed.
+# - allow_pinned: bool flag; when False (default), pinned tabs are reported as `skipped` instead of closed.
+def close_tabs(
+    tab_ids: List[int],
+    allow_pinned: bool = False,
+) -> Dict[str, Any]:
+    """Closes 1-20 explicit Chrome tabs by `tab_id` (skipping pinned tabs unless `allow_pinned=True`).
+
+    Args:
+        tab_ids: List of 1-20 positive integer Chrome `tab_id` handles to close.
+        allow_pinned: If True, also closes pinned tabs; if False (default), pinned tabs are skipped safely.
+    """
+    cleaned_ids, err = validate_tab_ids(tab_ids)
+    if err:
+        return {"ok": False, "error": err}
+
+    return _dispatch_browser_command(
+        action="close_tabs",
+        params={
+            "tab_ids": cleaned_ids,
+            "allow_pinned": bool(allow_pinned),
+        },
+        timeout=15.0,
     )
 
 
@@ -638,6 +691,54 @@ def format_open_tabs_as_markdown(result: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# Formats the output of `close_tabs()` into a structured Markdown audit summary with per-tab status badges.
+def format_close_tabs_as_markdown(result: Dict[str, Any]) -> str:
+    """Formats the output of `close_tabs()` into a structured Markdown report per `tab_id`."""
+    if not result.get("ok"):
+        return f"❌ **Nexus Browser Bridge Error:**\n{result.get('error', 'Unknown error')}"
+
+    data = result.get("data") or {}
+    entries: List[Dict[str, Any]] = data.get("tabs") or []
+    req_count = data.get("requested_count", len(entries))
+    closed_count = data.get("closed_count", 0)
+    skipped_count = data.get("skipped_count", 0)
+    not_found_count = data.get("not_found_count", 0)
+    error_count = data.get("error_count", 0)
+
+    lines: List[str] = [
+        f"# Closed Chrome Tabs ({closed_count}/{req_count} closed)",
+        (
+            f"- **Summary:** {closed_count} closed | {skipped_count} skipped | "
+            f"{not_found_count} not found | {error_count} errors"
+        ),
+    ]
+    drift = _version_drift_callout(data, result)
+    if drift:
+        lines.append(drift)
+
+    for item in entries:
+        tid = item.get("tab_id")
+        status = item.get("status", "unknown")
+        title = (item.get("title") or "").strip()
+        url = item.get("url") or ""
+        label = f" **{title}**" if title else ""
+        url_suffix = f" ({url})" if url else ""
+        if status == "closed":
+            pinned_badge = " `[PINNED]`" if item.get("pinned") else ""
+            lines.append(f"- ✅ **`[tab_id: {tid}]`**{pinned_badge}{label}{url_suffix}")
+        elif status == "skipped":
+            reason = item.get("reason") or "Skipped"
+            lines.append(f"- ⚠️ **`[tab_id: {tid}]`** **SKIPPED** — {reason}:{label}{url_suffix}")
+        elif status == "not_found":
+            err_msg = item.get("error") or "Tab not found or already closed."
+            lines.append(f"- ❌ **`[tab_id: {tid}]`** **NOT FOUND** — {err_msg}")
+        else:
+            err_msg = item.get("error") or "Failed to close tab."
+            lines.append(f"- ❌ **`[tab_id: {tid}]`** **ERROR** — {err_msg}{label}{url_suffix}")
+
+    return "\n".join(lines)
+
+
 def format_fill_form_as_markdown(result: Dict[str, Any]) -> str:
     """Formats the output of `fill_form()` into a clear audit report for human review."""
     if not result.get("ok"):
@@ -706,7 +807,7 @@ def main() -> None:
     parser.add_argument(
         "--list",
         action="store_true",
-        help="List open Chrome tabs and Chrome Tab Groups (default action if --read/--open/--fill are not passed).",
+        help="List open Chrome tabs and Chrome Tab Groups (default action if --read/--open/--close/--fill are not passed).",
     )
     parser.add_argument(
         "--read",
@@ -735,6 +836,16 @@ def main() -> None:
         "--activate",
         action="store_true",
         help="Focus the first newly opened tab when using --open.",
+    )
+    parser.add_argument(
+        "--close",
+        action="store_true",
+        help="Close 1-20 Chrome tabs specified via --tab-id (pinned tabs are skipped unless --allow-pinned is passed).",
+    )
+    parser.add_argument(
+        "--allow-pinned",
+        action="store_true",
+        help="Allow --close to close pinned Chrome tabs.",
     )
     parser.add_argument(
         "--fill",
@@ -767,7 +878,7 @@ def main() -> None:
         type=int,
         nargs="+",
         default=None,
-        help="One or more specific Chrome tab_id integers to read (or single tab_id for --fill).",
+        help="One or more specific Chrome tab_id integers to read or close (or single tab_id for --fill).",
     )
     parser.add_argument(
         "--active",
@@ -822,6 +933,22 @@ def main() -> None:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
             print(format_open_tabs_as_markdown(res))
+        if not res.get("ok"):
+            sys.exit(1)
+        return
+
+    if args.close:
+        if not args.tab_id:
+            print("❌ Error: --close requires one or more --tab-id values.", file=sys.stderr)
+            sys.exit(1)
+        res = close_tabs(
+            tab_ids=args.tab_id,
+            allow_pinned=args.allow_pinned,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(format_close_tabs_as_markdown(res))
         if not res.get("ok"):
             sys.exit(1)
         return

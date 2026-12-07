@@ -28,6 +28,7 @@ from nexus.api.routers import browser as browser_router
 from nexus.mcp.server import mcp as nexus_mcp
 from nexus.shared_tools import browser_bridge
 from nexus.shared_tools.shared import (
+    close_browser_tabs,
     fill_browser_form,
     list_browser_tabs,
     open_browser_tabs,
@@ -36,9 +37,15 @@ from nexus.shared_tools.shared import (
 
 
 def test_browser_tools_registered_in_mcp_server() -> None:
-    """Ensure all four Chrome browser tools are exposed identically by the unified FastMCP server."""
+    """Ensure all five Chrome browser tools are exposed identically by the unified FastMCP server."""
     mcp_names = {t.name for t in nexus_mcp._tool_manager.list_tools()}
-    assert {"list_browser_tabs", "read_browser_tabs", "open_browser_tabs", "fill_browser_form"} <= mcp_names
+    assert {
+        "list_browser_tabs",
+        "read_browser_tabs",
+        "open_browser_tabs",
+        "close_browser_tabs",
+        "fill_browser_form",
+    } <= mcp_names
 
 
 def test_browser_tools_bound_in_core_tools() -> None:
@@ -47,6 +54,7 @@ def test_browser_tools_bound_in_core_tools() -> None:
     assert "list_browser_tabs" in tool_names
     assert "read_browser_tabs" in tool_names
     assert "open_browser_tabs" in tool_names
+    assert "close_browser_tabs" in tool_names
     assert "fill_browser_form" in tool_names
     assert "get_directory_structure" in tool_names
     assert "get_vault_structure" not in tool_names
@@ -328,6 +336,7 @@ def test_browser_router_loopback_guard() -> None:
     lan_client = TestClient(app, client=("192.168.1.42", 54321))
     assert lan_client.get("/api/browser/status").status_code == 403
     assert lan_client.post("/api/browser/open", json={"urls": ["https://example.com"]}).status_code == 403
+    assert lan_client.post("/api/browser/close", json={"tab_ids": [1]}).status_code == 403
     assert lan_client.post("/api/browser/fill", json={"tab_id": 1, "fields": {"f0_1": "x"}}).status_code == 403
 
     from starlette.websockets import WebSocketDisconnect
@@ -577,3 +586,107 @@ def test_get_bridge_status_flags_update_required() -> None:
         assert fresh_status["connected"] is True
         assert fresh_status["loaded_bridge_version"] == browser_bridge.EXPECTED_BRIDGE_VERSION
         assert fresh_status["update_required"] is False
+
+
+def test_close_tabs_local_validation_and_deduplication() -> None:
+    """Verify `validate_tab_ids` and `close_tabs` reject invalid payloads and deduplicate IDs."""
+    assert browser_bridge.close_tabs([])["ok"] is False
+    assert browser_bridge.close_tabs([True])["ok"] is False  # type: ignore[list-item]
+    assert browser_bridge.close_tabs([0])["ok"] is False
+    assert browser_bridge.close_tabs([-4])["ok"] is False
+
+    too_many = browser_bridge.close_tabs(list(range(1, 22)))
+    assert too_many["ok"] is False
+    assert "20" in too_many["error"]
+
+    # Duplicates collapse to unique IDs preserving order before dispatch
+    deduped, err = browser_bridge.validate_tab_ids([12, 15, 12, 18])
+    assert err is None
+    assert deduped == [12, 15, 18]
+
+    with patch(
+        "nexus.shared_tools.browser_bridge._dispatch_browser_command",
+        return_value={"ok": True, "data": {"requested_count": 2, "closed_count": 2, "tabs": []}},
+    ) as mock_dispatch:
+        res = browser_bridge.close_tabs([12, 12, 15], allow_pinned=True)
+        assert res["ok"] is True
+        mock_dispatch.assert_called_once_with(
+            action="close_tabs",
+            params={"tab_ids": [12, 15], "allow_pinned": True},
+            timeout=15.0,
+        )
+
+
+def test_ephemeral_ws_close_tabs_roundtrip() -> None:
+    """Verify standalone ephemeral WebSocket roundtrip for `close_tabs`."""
+
+    async def _run_close_cmd() -> Dict[str, Any]:
+        server_task = asyncio.create_task(
+            browser_bridge._execute_via_ephemeral_ws(
+                action="close_tabs",
+                params={"tab_ids": [42, 43], "allow_pinned": False},
+                connect_timeout=3.0,
+                response_timeout=3.0,
+            )
+        )
+        await asyncio.sleep(0.15)
+        async with connect(f"ws://127.0.0.1:{browser_bridge.CLI_WS_PORT}/api/browser/ws") as ws:
+            cmd = json.loads(await ws.recv())
+            assert cmd["action"] == "close_tabs"
+            assert cmd["params"] == {"tab_ids": [42, 43], "allow_pinned": False}
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "response",
+                        "request_id": cmd["request_id"],
+                        "ok": True,
+                        "data": {
+                            "bridge_version": browser_bridge.EXPECTED_BRIDGE_VERSION,
+                            "requested_count": 2,
+                            "closed_count": 1,
+                            "skipped_count": 1,
+                            "not_found_count": 0,
+                            "error_count": 0,
+                            "tabs": [
+                                {"tab_id": 42, "status": "closed", "title": "Temp Job", "url": "https://example.com/1", "pinned": False},
+                                {"tab_id": 43, "status": "skipped", "title": "Pinned Mail", "url": "https://mail.example.com", "pinned": True, "reason": "Tab is pinned (pass allow_pinned=True to close pinned tabs)."},
+                            ],
+                        },
+                    }
+                )
+            )
+        return await server_task
+
+    res = asyncio.run(_run_close_cmd())
+    assert res["ok"] is True
+    assert res["data"]["closed_count"] == 1
+    assert res["data"]["skipped_count"] == 1
+
+
+def test_close_browser_tabs_tool_and_formatter() -> None:
+    """Verify `close_browser_tabs` LangChain @tool wrapper and `format_close_tabs_as_markdown`."""
+    mock_result = {
+        "ok": True,
+        "bridge_version": "1.2.0",
+        "data": {
+            "requested_count": 3,
+            "closed_count": 1,
+            "skipped_count": 1,
+            "not_found_count": 1,
+            "error_count": 0,
+            "tabs": [
+                {"tab_id": 11, "status": "closed", "title": "Example Docs", "url": "https://example.com/docs", "pinned": False},
+                {"tab_id": 12, "status": "skipped", "title": "Pinned Inbox", "url": "https://mail.example.com", "pinned": True, "reason": "Tab is pinned (pass allow_pinned=True to close pinned tabs)."},
+                {"tab_id": 99, "status": "not_found", "title": "", "url": "", "pinned": False, "error": "Tab not found or already closed."},
+            ],
+        },
+    }
+    with patch("nexus.shared_tools.browser_bridge.close_tabs", return_value=mock_result) as mock_close:
+        out = close_browser_tabs.invoke({"tab_ids": [11, 12, 99], "allow_pinned": False})
+        mock_close.assert_called_once_with(tab_ids=[11, 12, 99], allow_pinned=False)
+        assert "# Closed Chrome Tabs (1/3 closed)" in out
+        assert "1 closed | 1 skipped | 1 not found | 0 errors" in out
+        assert "Stale Chrome Extension Detected" in out
+        assert "`[tab_id: 11]`" in out
+        assert "SKIPPED" in out
+        assert "NOT FOUND" in out

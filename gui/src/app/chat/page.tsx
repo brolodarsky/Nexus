@@ -68,7 +68,13 @@ function historyMatchesMessages(history: ChatHistoryEntry[], current: Message[])
   for (let i = 0; i < history.length; i++) {
     const h = history[i];
     const m = current[i];
-    if (h.id !== m.id || h.role !== m.role || h.content !== m.content) {
+    if (
+      h.id !== m.id ||
+      h.role !== m.role ||
+      h.content !== m.content ||
+      (h.run_id ?? null) !== (m.runId ?? null) ||
+      (h.run_status ?? null) !== (m.runStatus ?? null)
+    ) {
       return false;
     }
   }
@@ -790,6 +796,8 @@ export default function ChatPage() {
               costUsd,
               trace: liveTraceRef.current,
               hasTrace: liveTraceRef.current.length > 0,
+              runId: typeof doneEvt.run_id === "string" ? doneEvt.run_id : null,
+              runStatus: "done",
             };
             setMessages((msgs) => {
               // Avoid appending duplicate bubble if history reconciliation already loaded this message ID

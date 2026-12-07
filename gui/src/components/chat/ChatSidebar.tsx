@@ -455,7 +455,6 @@ const ChatSidebar = memo(function ChatSidebar({
         {treeRows.map(({ conv, depth, childCount, isBranchCollapsed }, idx) => {
           const hasDraft = Boolean(drafts?.[conv.id]?.trim());
           const isRunning = activeRunSet.has(conv.id);
-          const isChildBranch = Boolean(conv.parent_conversation_id);
           const isRowMenuOpen =
             openMenuTarget?.convId === conv.id && openMenuTarget.isMobile === isMobileDrawer;
           // Open upward on bottom-most rows when the list is long enough to scroll so the popover stays visible
@@ -607,12 +606,12 @@ const ChatSidebar = memo(function ChatSidebar({
                       </>
                     )}
 
-                    {/* Primary ID copy action: Thread ID for branched child conversations, Conv ID for root conversations */}
+                    {/* Primary ID copy action: always labeled Conv ID for consistency with ChatHeader & Audit Log */}
                     <button
                       type="button"
                       role="menuitem"
                       onClick={() => void handleCopyRowId(primaryCopyKey, conv.id)}
-                      title={`Click to copy ${isChildBranch ? "Thread" : "Conversation"} ID: ${conv.id}`}
+                      title={`Click to copy Conversation ID: ${conv.id}`}
                       className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors text-left ${
                         isPrimaryCopied
                           ? "text-emerald-300 bg-emerald-500/10"
@@ -634,7 +633,7 @@ const ChatSidebar = memo(function ChatSidebar({
                           </>
                         ) : (
                           <>
-                            {isChildBranch ? "Thread ID:" : "Conv ID:"}{" "}
+                            Conv ID:{" "}
                             <span className="font-mono text-text-primary">{formatShortId(conv.id)}</span>
                           </>
                         )}
@@ -669,7 +668,7 @@ const ChatSidebar = memo(function ChatSidebar({
                             </>
                           ) : (
                             <>
-                              Parent ID:{" "}
+                              Parent Conv ID:{" "}
                               <span className="font-mono text-text-primary">
                                 {formatShortId(conv.parent_conversation_id)}
                               </span>

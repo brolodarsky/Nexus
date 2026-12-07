@@ -4,7 +4,7 @@
  * Architecture & Security Invariants:
  * 1. Assisted Draft Mode (No Auto-Submit): Inspects tab metadata (`chrome.tabs.query`),
  *    tab groups (`chrome.tabGroups.query`), extracts rendered DOM Markdown (with optional
- *    transient `data-nexus-ref` handles), opens/groups `http(s)` tabs, and draft-fills
+ *    transient `data-nexus-ref` handles), opens/groups/closes `http(s)` tabs, and draft-fills
  *    form fields while hard-blocking passwords, payment/SSN fields, and form submission.
  * 2. Loopback-Only Transport: Connects exclusively to `ws://127.0.0.1:8000/api/browser/ws`
  *    (when the FastAPI Control Panel is running) and `ws://127.0.0.1:8765/api/browser/ws`
@@ -14,10 +14,11 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.2.0";
+const BRIDGE_VERSION = "1.3.0";
 
-// Hard bounds preventing runaway tab opening or massive form-fill payloads
+// Hard bounds preventing runaway tab opening, mass tab closing, or massive form-fill payloads
 const MAX_OPEN_TABS = 10;
+const MAX_CLOSE_TABS = 20;
 const MAX_FILL_FIELDS = 50;
 // Chrome Tab Group color enum accepted by `chrome.tabGroups.update`
 const VALID_GROUP_COLORS = new Set(["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]);
@@ -209,6 +210,14 @@ async function connectEndpoint(key) {
           ok: true,
           data,
         });
+      } else if (action === "close_tabs") {
+        const data = await handleCloseTabs(payload.params || {});
+        safeSend(ws, {
+          type: "response",
+          request_id: requestId,
+          ok: true,
+          data,
+        });
       } else if (action === "fill_form") {
         const data = await handleFillForm(payload.params || {});
         safeSend(ws, {
@@ -222,7 +231,7 @@ async function connectEndpoint(key) {
           type: "response",
           request_id: requestId,
           ok: false,
-          error: `Unsupported action: '${action}'. Allowed actions: ping, list_tabs, read_tabs, open_tabs, fill_form.`,
+          error: `Unsupported action: '${action}'. Allowed actions: ping, list_tabs, read_tabs, open_tabs, close_tabs, fill_form.`,
         });
       }
     } catch (err) {
@@ -1891,6 +1900,114 @@ async function handleOpenTabs(params = {}) {
       url: t.pendingUrl || t.url || "",
       active: Boolean(t.active),
     })),
+  };
+}
+
+/**
+ * Closes 1-20 explicit Chrome tabs by integer `tab_id` while protecting pinned tabs by default.
+ *
+ * Signature & Parameters:
+ * - `async function`: Returns a Promise that resolves once all target `chrome.tabs.get` / `chrome.tabs.remove` calls settle.
+ * - `params.tab_ids` (`number[]`): Explicit list of positive integer Chrome tab IDs to close (no wildcard closing).
+ * - `params.allow_pinned` (`boolean`, default `false`): When false, pinned tabs are reported as `skipped` instead of closed.
+ */
+async function handleCloseTabs(params = {}) {
+  const rawIds = Array.isArray(params.tab_ids) ? params.tab_ids : [];
+  if (rawIds.length === 0) {
+    throw new Error("Provide at least 1 integer tab_id in `tab_ids`.");
+  }
+
+  // Validate every entry strictly as a positive integer (rejecting booleans/strings/<=0) and deduplicate in order
+  const seen = new Set();
+  const uniqueIds = [];
+  for (const raw of rawIds) {
+    if (typeof raw === "boolean" || typeof raw !== "number" || !Number.isInteger(raw) || raw <= 0) {
+      throw new Error(`Invalid tab_id '${String(raw)}'. Each tab_id must be a positive integer.`);
+    }
+    if (!seen.has(raw)) {
+      seen.add(raw);
+      uniqueIds.push(raw);
+    }
+  }
+
+  if (uniqueIds.length > MAX_CLOSE_TABS) {
+    throw new Error(`Cannot close more than ${MAX_CLOSE_TABS} tabs per call (received ${uniqueIds.length}).`);
+  }
+
+  const allowPinned = Boolean(params.allow_pinned);
+  const results = [];
+  let closedCount = 0;
+  let skippedCount = 0;
+  let notFoundCount = 0;
+  let errorCount = 0;
+
+  // Process tabs sequentially per ID so missing or protected tabs never abort valid closures in the same batch
+  for (const tabId of uniqueIds) {
+    let tab;
+    try {
+      tab = await chrome.tabs.get(tabId);
+    } catch (_err) {
+      notFoundCount += 1;
+      results.push({
+        tab_id: tabId,
+        status: "not_found",
+        title: "",
+        url: "",
+        pinned: false,
+        error: "Tab not found or already closed.",
+      });
+      continue;
+    }
+
+    const title = (tab && tab.title) || "(Untitled Tab)";
+    const url = (tab && tab.url) || "";
+    const isPinned = Boolean(tab && tab.pinned);
+
+    // Protect pinned tabs unless the caller explicitly opted in via `allow_pinned: true`
+    if (isPinned && !allowPinned) {
+      skippedCount += 1;
+      results.push({
+        tab_id: tabId,
+        status: "skipped",
+        title,
+        url,
+        pinned: true,
+        reason: "Tab is pinned (pass allow_pinned=True to close pinned tabs).",
+      });
+      continue;
+    }
+
+    try {
+      await chrome.tabs.remove(tabId);
+      closedCount += 1;
+      results.push({
+        tab_id: tabId,
+        status: "closed",
+        title,
+        url,
+        pinned: isPinned,
+      });
+    } catch (err) {
+      errorCount += 1;
+      results.push({
+        tab_id: tabId,
+        status: "error",
+        title,
+        url,
+        pinned: isPinned,
+        error: err && err.message ? err.message : String(err),
+      });
+    }
+  }
+
+  return {
+    bridge_version: BRIDGE_VERSION,
+    requested_count: uniqueIds.length,
+    closed_count: closedCount,
+    skipped_count: skippedCount,
+    not_found_count: notFoundCount,
+    error_count: errorCount,
+    tabs: results,
   };
 }
 

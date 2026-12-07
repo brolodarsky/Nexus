@@ -9,7 +9,7 @@ from datetime import datetime
 import mimetypes
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 import uuid
 
 from langchain_core.messages import HumanMessage, ToolMessage
@@ -30,7 +30,13 @@ from nexus.core.config import warn_if_langsmith_enabled
 from nexus.core.constants import PROJECT_ROOT, resolve_model_config
 from nexus.core.context_telemetry import build_head_agent_start_manifest
 from nexus.core.engine_constitution import inject_root_instructions
-from nexus.core.hitl_queue import reset_hitl_execution_context, set_hitl_execution_context
+from nexus.core.hitl_queue import (
+    format_hitl_outcomes_notice,
+    get_undelivered_hitl_outcomes,
+    mark_hitl_outcomes_delivered,
+    reset_hitl_execution_context,
+    set_hitl_execution_context,
+)
 from nexus.core.run_logger import log_run
 from nexus.core.trace import (
     bind_thread_run_id,
@@ -73,6 +79,20 @@ def resolve_image_to_data_url(image_ref: str) -> str:
     data = file_path.read_bytes()
     encoded = base64.b64encode(data).decode("utf-8")
     return f"data:{mime};base64,{encoded}"
+
+
+# Prepends undelivered HITL lifecycle outcomes to the incoming user prompt idempotently so
+# `SystemMessage` and prior `thread_messages` remain byte-identical for provider KV prompt caching.
+def prepend_hitl_outcomes_to_prompt(prompt: str, outcomes: Sequence[dict[str, Any]]) -> str:
+    """Attach undelivered `[HITL Outcomes Since Last Turn]` notices to an incoming user prompt idempotently."""
+    if not outcomes or "[HITL Outcomes Since Last Turn]" in prompt:
+        return prompt
+    notice = format_hitl_outcomes_notice(outcomes)
+    if not notice:
+        return prompt
+    if not prompt:
+        return notice
+    return f"{notice}\n\n{prompt}"
 
 
 # Prepends a localized sent-at timestamp to each incoming HumanMessage (`[Current Time: YYYY-MM-DD HH:MM]`)
@@ -157,6 +177,13 @@ def run_nexus_agent_with_trace(
         if filter_str:
             user_prompt = f"[Context Filter Hint: {filter_str}]\n\n{query}"
 
+    # Inject undelivered HITL review outcomes before prepending `[Current Time: ...]` so the wire format
+    # stays `[Current Time: ...]\n\n[HITL Outcomes Since Last Turn]\n...\n\n<query>` and SystemMessage stays cached.
+    undelivered_outcomes = get_undelivered_hitl_outcomes(active_thread)
+    delivered_outcome_ids = [int(o["id"]) for o in undelivered_outcomes if o.get("id") is not None]
+    if undelivered_outcomes:
+        user_prompt = prepend_hitl_outcomes_to_prompt(user_prompt, undelivered_outcomes)
+
     # Attach current local timestamp to the new user message rather than SystemMessage to keep SystemMessage 100% cache-stable
     user_prompt = prepend_current_time_to_prompt(user_prompt)
 
@@ -205,6 +232,11 @@ def run_nexus_agent_with_trace(
             "context_summary": start_summary,
         },
     )
+    if undelivered_outcomes:
+        nexus_tracer.info(
+            f"📋 Injected {len(undelivered_outcomes)} HITL outcome notice(s) into turn context",
+            data={"hitl_outcome_ids": delivered_outcome_ids},
+        )
 
     # Pass `model_tier` and provenance inside LangGraph `configurable` so `call_model` and HITL tools resolve active context
     config = {
@@ -239,6 +271,9 @@ def run_nexus_agent_with_trace(
                 turn_id=active_run_id,
                 image_refs=images,
             )
+            # Mark notices delivered ONLY after the turn's messages are durably persisted in `chats.db`
+            if delivered_outcome_ids:
+                mark_hitl_outcomes_delivered(delivered_outcome_ids, run_id=active_run_id)
 
         # Build a lookup map of tool_call_id -> full ToolMessage output from the current turn
         last_human_idx = 0
@@ -430,14 +465,20 @@ def execute_vault_query(
     )
     try:
         prior_msgs = load_thread_lc_messages(active_thread)
-        human_msg = HumanMessage(content=prepend_current_time_to_prompt(query))
+        undelivered_outcomes = get_undelivered_hitl_outcomes(active_thread)
+        delivered_outcome_ids = [int(o["id"]) for o in undelivered_outcomes if o.get("id") is not None]
+        eval_prompt = prepend_hitl_outcomes_to_prompt(query, undelivered_outcomes) if undelivered_outcomes else query
+        human_msg = HumanMessage(content=prepend_current_time_to_prompt(eval_prompt))
         final_state = nexus_graph.invoke(
             {"messages": list(prior_msgs) + [human_msg]},
             config=config,
         )
         all_msgs = final_state.get("messages", [])
         if len(all_msgs) > len(prior_msgs):
-            append_thread_lc_messages(active_thread, list(all_msgs[len(prior_msgs):]), turn_id=f"eval_{active_thread}")
+            eval_run_id = f"eval_{active_thread}"
+            append_thread_lc_messages(active_thread, list(all_msgs[len(prior_msgs):]), turn_id=eval_run_id)
+            if delivered_outcome_ids:
+                mark_hitl_outcomes_delivered(delivered_outcome_ids, run_id=eval_run_id)
         return final_state
     finally:
         reset_hitl_execution_context(ctx_token)

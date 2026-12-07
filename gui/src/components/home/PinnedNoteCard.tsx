@@ -11,6 +11,7 @@
 import React, { useMemo } from "react";
 import Link from "next/link";
 import MarkdownMessage from "@/components/MarkdownMessage";
+import { splitNoteFrontmatter } from "@/components/NoteFrontmatter";
 import type { PinnedNoteCardProps } from "./types";
 
 /**
@@ -45,14 +46,11 @@ export default function PinnedNoteCard({
   const displayTitle = data?.title || path.split("/").pop()?.replace(/\.md$/, "");
   const displayFolder = data?.folder || "Vault Root";
 
-  // Clean raw content by stripping backend tool headers and frontmatter so compact cards reveal note body immediately
+  // Clean raw content by stripping BOM, any legacy tool headers, and YAML frontmatter so compact cards reveal note body immediately
   const rawContent = data?.content;
   const previewBody = useMemo(() => {
     if (!rawContent) return "";
-    return rawContent
-      .replace(/^---\s*File:[^\n]*---\r?\n\r?\n?/i, "")
-      .replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "")
-      .trim();
+    return splitNoteFrontmatter(rawContent).markdownBody.trim();
   }, [rawContent]);
 
   const wordCount = previewBody ? previewBody.split(/\s+/).filter(Boolean).length : 0;

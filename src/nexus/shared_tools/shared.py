@@ -1398,6 +1398,94 @@ def delete_file(
         )
 
 
+@tool
+def get_hitl_outcomes(
+    scope: str = "current",
+    status: Optional[str] = None,
+    only_undelivered: bool = False,
+    limit: int = 20,
+) -> str:
+    """Inspect HITL review outcomes (approved, rejected, rolled_back, rebased, stale_base, rebase_conflict, or pending) for the current or all threads."""
+    from nexus.core.hitl_queue import (
+        get_hitl_execution_context,
+        get_hitl_outcomes as fetch_hitl_outcomes,
+        get_pending_transactions,
+    )
+
+    safe_limit = max(1, min(int(limit or 20), 50))
+    scope_norm = (scope or "current").strip().lower()
+    status_norm = (status or "").strip().lower() or None
+
+    conv_filter: Optional[str] = None
+    if scope_norm == "current":
+        ctx = get_hitl_execution_context()
+        raw_conv = (ctx.get("conversation_id") or ctx.get("thread_id") or "").strip()
+        if raw_conv:
+            conv_filter = raw_conv.split(":", 1)[0] or None
+
+    def _matches_scope(tx_row: Dict[str, Any]) -> bool:
+        if not conv_filter:
+            return True
+        row_conv = (tx_row.get("conversation_id") or "").strip()
+        if not row_conv:
+            row_thread = (tx_row.get("thread_id") or "").strip()
+            row_conv = row_thread.split(":", 1)[0] if row_thread else ""
+        return row_conv == conv_filter
+
+    pending_rows = [tx for tx in get_pending_transactions() if _matches_scope(tx)]
+
+    if status_norm == "pending":
+        if not pending_rows:
+            return f"No pending HITL transactions found (scope={scope_norm})."
+        lines = [f"Pending HITL transactions ({len(pending_rows)}, showing up to {safe_limit}):"]
+        for tx in pending_rows[:safe_limit]:
+            target = tx.get("target_file") or ""
+            dest = tx.get("destination_file")
+            path_label = f"`{target}` -> `{dest}`" if dest else f"`{target}`"
+            who = tx.get("agent_role") or tx.get("agent_name") or "agent"
+            reason_raw = (tx.get("reasoning") or "").strip().replace("\n", " ")
+            if len(reason_raw) > 160:
+                reason_raw = reason_raw[:157].rstrip() + "..."
+            reason_suffix = f" — {reason_raw}" if reason_raw else ""
+            lines.append(
+                f"- Ticket #{tx['id']} [PENDING] ({tx.get('action_type')}) {path_label} | {who} | {tx.get('created_at')}{reason_suffix}"
+            )
+        return "\n".join(lines)
+
+    outcomes = fetch_hitl_outcomes(
+        conversation_id=conv_filter,
+        status=status_norm,
+        only_undelivered=bool(only_undelivered),
+        limit=safe_limit,
+    )
+    if not outcomes:
+        return (
+            f"No HITL outcomes found (scope={scope_norm}, status={status_norm or 'any'}, "
+            f"only_undelivered={bool(only_undelivered)}).\nPending HITL tickets in scope: {len(pending_rows)}."
+        )
+
+    lines = [f"HITL outcomes ({len(outcomes)} shown, scope={scope_norm}):"]
+    for row in outcomes:
+        tx_id = row.get("tx_id")
+        outcome_label = str(row.get("outcome") or "unknown").upper()
+        forced_tag = " (forced)" if row.get("forced") else ""
+        action = str(row.get("action_type") or "modify")
+        target = str(row.get("target_file") or "")
+        dest = row.get("destination_file")
+        path_label = f"`{target}` -> `{dest}`" if dest else f"`{target}`"
+        detail = (row.get("detail") or "").strip()
+        detail_suffix = f" — {detail}" if detail else ""
+        tx_status = row.get("tx_status") or "unknown"
+        delivery = "delivered" if row.get("delivered_at") else "undelivered"
+        created_at = row.get("created_at") or ""
+        lines.append(
+            f"- Ticket #{tx_id} [{outcome_label}{forced_tag}] ({action}) {path_label}{detail_suffix} "
+            f"(tx_status={tx_status}, {delivery}, {created_at})"
+        )
+    lines.append(f"Pending HITL tickets in scope: {len(pending_rows)}.")
+    return "\n".join(lines)
+
+
 # ── 4. External Communication & Schedule Tools (Gmail & Calendar) ────────────
 
 # Cap each email body so a long newsletter cannot blow the context window
@@ -2075,6 +2163,26 @@ def open_browser_tabs(
         activate_first=activate_first,
     )
     return format_open_tabs_as_markdown(result)
+
+
+# Signature breakdown for close_browser_tabs:
+# - tab_ids: List[int] of 1-20 explicit positive integer Chrome `tab_id` handles (from `list_browser_tabs` / `open_browser_tabs`)
+# - allow_pinned: bool flag; when False (default), pinned Chrome tabs are protected and reported as skipped
+@tool
+def close_browser_tabs(
+    tab_ids: List[int],
+    allow_pinned: bool = False,
+) -> str:
+    """Close 1–20 explicit Chrome tabs by `tab_id` (skips pinned tabs unless `allow_pinned=True`).
+
+    Args:
+        tab_ids: 1–20 integer Chrome `tab_id` handles to close.
+        allow_pinned: Set True to also close pinned tabs (default: False).
+    """
+    from nexus.shared_tools.browser_bridge import close_tabs, format_close_tabs_as_markdown
+
+    result = close_tabs(tab_ids=tab_ids, allow_pinned=allow_pinned)
+    return format_close_tabs_as_markdown(result)
 
 
 # Signature breakdown for fill_browser_form:

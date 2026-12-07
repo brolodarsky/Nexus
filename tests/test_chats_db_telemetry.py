@@ -18,15 +18,19 @@ from fastapi.testclient import TestClient
 import nexus.core.chats_db as chats_db
 from nexus.core.chats_db import (
     _get_conn,
+    append_trace_event_record,
     create_conversation,
     delete_conversation,
     get_chat_history,
     get_conversation,
     get_message_trace,
+    get_run_record,
     init_db,
     log_message,
     revert_last_turn,
+    start_run_record,
 )
+from nexus.core.run_logger import reconcile_interrupted_runs
 from nexus.core.trace import AgentTracer, trace_bus
 from nexus.api.main import app
 
@@ -393,3 +397,151 @@ def test_create_and_list_conversations_last_model_api():
         assert match["last_model_name"] == "claude-opus-5-5"
     finally:
         delete_conversation(conv_id)
+
+
+def test_reconcile_interrupted_runs_recovers_stranded_chat_turn(temp_conv):
+    """Verify orphaned running turns are finalized as interrupted and recover subagent output + trace into Chat."""
+    log_message(
+        role="user",
+        content="Check my emails",
+        conversation_id=temp_conv,
+        model_tier="medium",
+        model_name="gemini-4-hydrogen",
+    )
+    run_id = "deadbeef"
+    start_run_record(
+        run_id=run_id,
+        thread_id=temp_conv,
+        agent_name="nexus",
+        query="Check my emails",
+        source="chat",
+        model_tier="medium",
+        model_name="gemini-4-hydrogen",
+        timestamp="2026-12-02T22:00:00+00:00",
+    )
+    append_trace_event_record(
+        run_id,
+        {
+            "id": "e1",
+            "type": "agent_start",
+            "agent": "Head Agent",
+            "agent_id": "nexus",
+            "thread_id": temp_conv,
+            "timestamp": "2026-12-02T22:00:01+00:00",
+            "data": {"model_tier": "medium", "model_name": "gemini-4-hydrogen"},
+        },
+    )
+    append_trace_event_record(
+        run_id,
+        {
+            "id": "e2",
+            "type": "info",
+            "agent": "Subagent #1 (low)",
+            "agent_id": "subagent-1",
+            "parent_id": "nexus",
+            "thread_id": temp_conv,
+            "timestamp": "2026-12-02T22:01:00+00:00",
+            "data": {
+                "input_tokens": 1000,
+                "output_tokens": 200,
+                "cached_tokens": 0,
+                "cost_usd": 0.0123,
+                "model_tier": "low",
+                "model_name": "gemini-3.8-flash",
+            },
+        },
+    )
+    append_trace_event_record(
+        run_id,
+        {
+            "id": "e3",
+            "type": "llm_response",
+            "agent": "Subagent #1 (low)",
+            "agent_id": "subagent-1",
+            "parent_id": "nexus",
+            "thread_id": temp_conv,
+            "timestamp": "2026-12-02T22:02:00+00:00",
+            "message": "## Recovered Checklist\n- Email A\n- Email B",
+        },
+    )
+
+    reconciled = reconcile_interrupted_runs()
+    assert len(reconciled) == 1
+    assert reconciled[0]["run_id"] == run_id
+    assert reconciled[0]["recovered_message_id"] is not None
+
+    run_rec = get_run_record(run_id)
+    assert run_rec is not None
+    assert run_rec["status"] == "interrupted"
+    assert run_rec["conversation_id"] == temp_conv
+    assert run_rec["latency_seconds"] == pytest.approx(120.0, abs=0.1)
+    assert run_rec["cost_usd"] == pytest.approx(0.0123, abs=1e-6)
+    assert run_rec["subagents_count"] == 1
+
+    history = get_chat_history(temp_conv)
+    assert len(history) == 2
+    asst = history[1]
+    assert asst["role"] == "assistant"
+    assert asst["run_id"] == run_id
+    assert asst["run_status"] == "interrupted"
+    assert asst["has_trace"] is True
+    assert "Run interrupted by server restart" in asst["content"]
+    assert "## Recovered Checklist" in asst["content"]
+
+    trace = get_message_trace(asst["id"])
+    assert len(trace) == 3
+
+    # Idempotency: second run finds zero running runs and inserts no duplicate message
+    assert reconcile_interrupted_runs() == []
+    assert len(get_chat_history(temp_conv)) == 2
+
+
+def test_reconcile_interrupted_runs_skips_message_when_not_stranded(temp_conv):
+    """Verify runs whose conversation already moved past the turn are marked interrupted without adding stray messages."""
+    log_message(role="user", content="Q1", conversation_id=temp_conv)
+    log_message(role="assistant", content="A1", conversation_id=temp_conv, run_id="prevrun1")
+
+    run_id = "orphan01"
+    start_run_record(
+        run_id=run_id,
+        thread_id=temp_conv,
+        agent_name="nexus",
+        query="",
+        source="chat",
+        timestamp="2026-12-02T22:00:00+00:00",
+    )
+    append_trace_event_record(
+        run_id,
+        {
+            "id": "e1",
+            "type": "agent_start",
+            "agent": "Head Agent",
+            "agent_id": "nexus",
+            "thread_id": temp_conv,
+            "timestamp": "2026-12-02T22:00:05+00:00",
+        },
+    )
+
+    reconciled = reconcile_interrupted_runs()
+    assert len(reconciled) == 1
+    assert reconciled[0]["recovered_message_id"] is None
+    assert get_run_record(run_id)["status"] == "interrupted"
+    assert len(get_chat_history(temp_conv)) == 2
+
+
+def test_revert_last_turn_cleans_recovered_interrupted_turn(temp_conv):
+    """Verify revert_last_turn deletes a recovered interrupted assistant message, its user prompt, and its run."""
+    log_message(role="user", content="Stranded prompt", conversation_id=temp_conv)
+    run_id = "intrev01"
+    start_run_record(run_id=run_id, thread_id=temp_conv, query="Stranded prompt")
+    append_trace_event_record(run_id, {"id": "e1", "type": "agent_start", "timestamp": "2026-12-02T22:00:01+00:00"})
+
+    reconcile_interrupted_runs()
+    assert len(get_chat_history(temp_conv)) == 2
+
+    res = revert_last_turn(temp_conv)
+    assert res is not None
+    assert res["restored_query"] == "Stranded prompt"
+    assert res["deleted_count"] == 2
+    assert get_chat_history(temp_conv) == []
+    assert get_run_record(run_id) is None

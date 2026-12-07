@@ -62,7 +62,9 @@ export interface ChatHistoryEntry {
   model_tier?: string | null; // Optional model tier executed during this turn
   model_name?: string | null; // Optional concrete model name executed during this turn
   cost_usd?: number | null;   // Optional calculated turn inference cost in USD
-  has_trace?: boolean;        // Whether this message has full diagnostic trace events in SQLite message_traces
+  has_trace?: boolean;        // Whether this message has full diagnostic trace events in SQLite trace_events
+  run_id?: string | null;     // Linked 8-char execution run ID in `runs`
+  run_status?: string | null; // Status of the linked run ("running", "done", "error", "interrupted")
 }
 
 // Interface representing a persistent conversation thread in the sidebar (with DAG branching lineage)
@@ -112,7 +114,9 @@ export interface RunSummary {
   run_id: string;                   // 8-char UUID run identifier
   filename: string;                 // JSON filename on disk in logs/runs/
   timestamp: string;                // ISO-8601 UTC execution timestamp
-  thread_id: string;                // Conversation thread UUID
+  status?: string;                  // Run lifecycle status ("running", "done", "error", "interrupted")
+  thread_id: string;                // Conversation/LangGraph thread UUID
+  conversation_id?: string | null;  // Linked Chat conversation UUID (null for CLI/eval runs)
   agent_name: string;               // Root agent name (e.g. "nexus")
   domain: string | null;            // Domain classification if applicable
   input_query: string;              // Full user query text
@@ -131,7 +135,9 @@ export interface RunSummary {
 export interface RunSnapshot {
   run_id: string;
   timestamp: string;
+  status?: string;
   thread_id: string;
+  conversation_id?: string | null;
   agent_name: string;
   domain: string | null;
   confidence: number | null;

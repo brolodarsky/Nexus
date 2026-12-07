@@ -37,6 +37,20 @@ if (fillStartIdx === -1 || fillEndIdx === -1) {
 }
 const fillFuncCode = bgCode.slice(fillStartIdx, fillEndIdx).trim();
 
+const closeStartIdx = bgCode.indexOf("async function handleCloseTabs(");
+if (closeStartIdx === -1 || closeStartIdx > fillStartIdx) {
+  console.error("Could not locate handleCloseTabs in background.js");
+  process.exit(1);
+}
+const closeFuncCode = bgCode.slice(closeStartIdx, fillStartIdx).trim();
+const versionMatch = bgCode.match(/const BRIDGE_VERSION\s*=\s*"([^"]+)"/);
+const maxCloseMatch = bgCode.match(/const MAX_CLOSE_TABS\s*=\s*(\d+)/);
+if (!versionMatch || !maxCloseMatch) {
+  console.error("Could not locate BRIDGE_VERSION or MAX_CLOSE_TABS in background.js");
+  process.exit(1);
+}
+const closeEnvHeader = `const BRIDGE_VERSION = ${JSON.stringify(versionMatch[1])}; const MAX_CLOSE_TABS = ${Number(maxCloseMatch[1])};`;
+
 // Lightweight Mock DOM for Node.js
 class MockNode {
   constructor(tag, attrs = {}, text = "") {
@@ -752,4 +766,82 @@ if ("f0_999" in fillRes13) {
   throw new Error("Test 13 expected unknown ref to be absent from frame outcome map");
 }
 
-console.log("All Node.js browser extension DOM tests passed successfully!");
+// ── Test 14: handleCloseTabs closes normal tabs, protects pinned by default, deduplicates, and handles missing IDs ──
+const evalCloseTabs = new Function(`${closeEnvHeader}\n${closeFuncCode}; return handleCloseTabs;`)();
+
+async function runCloseTabsTests() {
+  const mockTabs = new Map([
+    [101, { id: 101, title: "Docs Tab", url: "https://example.com/docs", pinned: false }],
+    [102, { id: 102, title: "Pinned Inbox", url: "https://mail.example.com", pinned: true }],
+    [103, { id: 103, title: "Temp Search", url: "https://example.com/search", pinned: false }],
+  ]);
+  const removedIds = [];
+
+  global.chrome = {
+    tabs: {
+      get: async (tabId) => {
+        if (!mockTabs.has(tabId)) {
+          throw new Error(`No tab with id: ${tabId}.`);
+        }
+        return mockTabs.get(tabId);
+      },
+      remove: async (tabId) => {
+        if (!mockTabs.has(tabId)) {
+          throw new Error(`No tab with id: ${tabId}.`);
+        }
+        mockTabs.delete(tabId);
+        removedIds.push(tabId);
+      },
+    },
+  };
+
+  // Deduplicates repeated tab IDs, skips pinned tab 102, records missing 999 as not_found, closes 101
+  const res14 = await evalCloseTabs({ tab_ids: [101, 102, 101, 999], allow_pinned: false });
+  if (res14.requested_count !== 3 || res14.closed_count !== 1 || res14.skipped_count !== 1 || res14.not_found_count !== 1) {
+    throw new Error(`Test 14 unexpected summary counts: ${JSON.stringify(res14)}`);
+  }
+  if (removedIds.length !== 1 || removedIds[0] !== 101) {
+    throw new Error(`Test 14 expected only tab 101 removed, got: ${JSON.stringify(removedIds)}`);
+  }
+  if (res14.tabs[1].status !== "skipped" || !res14.tabs[1].pinned) {
+    throw new Error("Test 14 expected pinned tab 102 to be skipped");
+  }
+  if (res14.tabs[2].status !== "not_found") {
+    throw new Error("Test 14 expected missing tab 999 to report not_found");
+  }
+
+  // Test 15: allow_pinned: true closes pinned tab 102 and normal tab 103
+  const res15 = await evalCloseTabs({ tab_ids: [102, 103], allow_pinned: true });
+  if (res15.closed_count !== 2 || res15.skipped_count !== 0 || mockTabs.size !== 0) {
+    throw new Error(`Test 15 expected both tabs closed: ${JSON.stringify(res15)}`);
+  }
+
+  // Test 16: Reject empty, non-positive, boolean, and >20 tab_ids payloads
+  const badPayloads = [
+    { tab_ids: [] },
+    { tab_ids: [0] },
+    { tab_ids: [-5] },
+    { tab_ids: [true] },
+    { tab_ids: Array.from({ length: 21 }, (_, idx) => idx + 1) },
+  ];
+  for (const bad of badPayloads) {
+    let threw = false;
+    try {
+      await evalCloseTabs(bad);
+    } catch (_err) {
+      threw = true;
+    }
+    if (!threw) {
+      throw new Error(`Test 16 expected error for invalid payload: ${JSON.stringify(bad)}`);
+    }
+  }
+}
+
+runCloseTabsTests()
+  .then(() => {
+    console.log("All Node.js browser extension DOM tests passed successfully!");
+  })
+  .catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });

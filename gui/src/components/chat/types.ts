@@ -31,6 +31,8 @@ export interface Message {
   costUsd?: number | null;
   trace?: TraceEvent[];
   hasTrace?: boolean;
+  runId?: string | null;
+  runStatus?: string | null;
   images?: string[];
 }
 
@@ -584,6 +586,8 @@ export function mapHistoryEntriesToMessages(history: ChatHistoryEntry[]): Messag
       costUsd,
       trace: entry.trace,
       hasTrace,
+      runId: entry.run_id ?? null,
+      runStatus: entry.run_status ?? null,
       timestamp: new Date(entry.timestamp),
     };
   });

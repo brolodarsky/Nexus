@@ -8,7 +8,7 @@
  */
 
 // memo: Wraps individual message bubbles so historical turns never re-render unless their `message` reference changes
-import { memo, useMemo, useState, useRef, useEffect } from "react";
+import { memo, useMemo, useState, useRef, useEffect, useCallback } from "react";
 // MarkdownMessage: Shared GFM + Obsidian [[Wiki-Link]] renderer (also used by the HITL Pre-Commit Preview)
 import MarkdownMessage from "@/components/MarkdownMessage";
 import { resolveImageUrl, type BranchMode, type Conversation } from "@/lib/api";
@@ -22,6 +22,26 @@ import {
   formatShortId,
   type Message,
 } from "./types";
+
+// Auto-disarm window (ms) before an armed "Confirm revert?" pill resets back to idle
+export const REVERT_CONFIRM_TIMEOUT_MS = 4000;
+
+/**
+ * Pure two-step state transition for the completed-turn `Revert turn` pill.
+ *
+ * Returns `{ nextConfirming, shouldRevert }`:
+ * - First click (`isConfirming === false`): arms confirmation without reverting.
+ * - Second click (`isConfirming === true`): triggers `onRevertTurn` and disarms.
+ */
+export function resolveRevertButtonClick(isConfirming: boolean): {
+  nextConfirming: boolean;
+  shouldRevert: boolean;
+} {
+  if (!isConfirming) {
+    return { nextConfirming: true, shouldRevert: false };
+  }
+  return { nextConfirming: false, shouldRevert: true };
+}
 
 // ChatMessageItemProps: props for rendering a single conversation turn bubble
 // - message: Message object containing role, markdown content, agent/model metadata, and optional trace events
@@ -58,23 +78,92 @@ const ChatMessageItem = memo(function ChatMessageItem({
 }: ChatMessageItemProps) {
   const isUser = message.role === "user";
   const hasTrace = Boolean(message.hasTrace || (message.trace && message.trace.length > 0));
-  // isMenuOpen: controls visibility of the per-message kebab popover displaying Thread/Message & Conversation IDs
+  // isMenuOpen: controls visibility of the per-message kebab popover displaying Message, Run, and Conversation IDs
   const [isMenuOpen, setIsMenuOpen] = useState<boolean>(false);
-  // copiedTarget: tracks which ID item ("msg" | "conv") recently copied so the menu shows transient "Copied!" feedback
-  const [copiedTarget, setCopiedTarget] = useState<"msg" | "conv" | null>(null);
+  // copiedTarget: tracks which ID item ("msg" | "run" | "conv") recently copied so the menu shows transient "Copied!" feedback
+  const [copiedTarget, setCopiedTarget] = useState<"msg" | "run" | "conv" | null>(null);
+  // confirmingRevert: arms the 2-step confirmation guard on completed-turn "Revert turn" clicks
+  const [confirmingRevert, setConfirmingRevert] = useState<boolean>(false);
   // menuRef: container ref used for outside-click dismissal of the per-message kebab popover
   const menuRef = useRef<HTMLDivElement>(null);
+  // revertBtnRef: button ref used to disarm "Confirm revert?" when clicking outside the pill
+  const revertBtnRef = useRef<HTMLButtonElement>(null);
   // copyTimerRef: timeout handle cleared on unmount or rapid re-copy
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // revertTimerRef: auto-disarm timeout handle cleared on confirm, cancel, turn change, or unmount
+  const revertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  // Clean up transient copy-feedback timer on unmount
+  // Clears any active revert auto-disarm timer and resets the confirmation pill to idle
+  const disarmRevert = useCallback(() => {
+    if (revertTimerRef.current) {
+      clearTimeout(revertTimerRef.current);
+      revertTimerRef.current = null;
+    }
+    setConfirmingRevert(false);
+  }, []);
+
+  // Clean up transient copy-feedback and revert-confirm timers on unmount
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) {
         clearTimeout(copyTimerRef.current);
       }
+      if (revertTimerRef.current) {
+        clearTimeout(revertTimerRef.current);
+      }
     };
   }, []);
+
+  // Reset armed revert state if this message stops being the latest turn or its ID changes
+  useEffect(() => {
+    if (!isLastTurn) {
+      disarmRevert();
+      return;
+    }
+    disarmRevert();
+  }, [isLastTurn, message.id, disarmRevert]);
+
+  // Dismiss armed "Confirm revert?" pill on outside click or Escape key press
+  useEffect(() => {
+    if (!confirmingRevert) return;
+    const handleClickOutside = (e: MouseEvent) => {
+      if (revertBtnRef.current && !revertBtnRef.current.contains(e.target as Node)) {
+        disarmRevert();
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        disarmRevert();
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [confirmingRevert, disarmRevert]);
+
+  // Two-step revert handler: first click arms a 4s confirmation window; second click executes `onRevertTurn`
+  const handleRevertClick = () => {
+    const { nextConfirming, shouldRevert } = resolveRevertButtonClick(confirmingRevert);
+    if (revertTimerRef.current) {
+      clearTimeout(revertTimerRef.current);
+      revertTimerRef.current = null;
+    }
+    if (shouldRevert) {
+      setConfirmingRevert(false);
+      onRevertTurn?.();
+      return;
+    }
+    if (nextConfirming) {
+      setConfirmingRevert(true);
+      revertTimerRef.current = setTimeout(() => {
+        setConfirmingRevert(false);
+        revertTimerRef.current = null;
+      }, REVERT_CONFIRM_TIMEOUT_MS);
+    }
+  };
 
   // Dismiss message kebab popover on outside click or Escape key press
   useEffect(() => {
@@ -97,8 +186,8 @@ const ChatMessageItem = memo(function ChatMessageItem({
     };
   }, [isMenuOpen]);
 
-  // Copies either the message/thread ID or parent conversation UUID and displays transient "Copied!" feedback
-  const handleCopyMessageId = async (target: "msg" | "conv", value: string) => {
+  // Copies the message, run, or parent conversation ID and displays transient "Copied!" feedback
+  const handleCopyMessageId = async (target: "msg" | "run" | "conv", value: string) => {
     const copied = await copyTextToClipboard(value);
     if (!copied) return;
     setCopiedTarget(target);
@@ -137,9 +226,10 @@ const ChatMessageItem = memo(function ChatMessageItem({
     [message.modelName, message.modelTier]
   );
   const showCostBadge = effectiveCost != null && effectiveCost > 0;
+  const isInterrupted = !isUser && message.runStatus === "interrupted";
   const showRevertButton = Boolean(isLastTurn && onRevertTurn);
   const showHeaderRow =
-    !isUser && (showAgentBadge || Boolean(modelBadgeLabel) || showCostBadge || showRevertButton);
+    !isUser && (showAgentBadge || isInterrupted || Boolean(modelBadgeLabel) || showCostBadge || showRevertButton);
 
   return (
     <div className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
@@ -178,6 +268,16 @@ const ChatMessageItem = memo(function ChatMessageItem({
               </span>
             )}
 
+            {isInterrupted && (
+              <span
+                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[0.65rem] font-mono font-medium border bg-amber-500/15 border-amber-500/35 text-amber-300"
+                title="This run was interrupted by a server restart; partial output and execution trace were recovered."
+              >
+                <span>⚠</span>
+                <span>Interrupted</span>
+              </span>
+            )}
+
             {modelBadgeLabel && (
               <span
                 className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[0.65rem] font-mono font-medium uppercase tracking-wider border ${
@@ -205,14 +305,32 @@ const ChatMessageItem = memo(function ChatMessageItem({
 
             {showRevertButton && (
               <button
+                ref={revertBtnRef}
                 type="button"
-                onClick={onRevertTurn}
-                title="Revert this turn, cancel staged mutations, and restore prompt to composer"
-                aria-label="Revert turn"
-                className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[0.65rem] font-mono font-medium border bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/30 text-rose-300 transition-colors ml-auto cursor-pointer"
+                onClick={handleRevertClick}
+                title={
+                  confirmingRevert
+                    ? "Click again to permanently revert this turn and restore its prompt to the composer (approved Vault edits remain on disk)"
+                    : "Revert this turn, cancel staged mutations, and restore prompt to composer (click twice to confirm)"
+                }
+                aria-label={confirmingRevert ? "Confirm revert turn" : "Revert turn"}
+                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[0.65rem] font-mono font-medium border transition-colors ml-auto cursor-pointer ${
+                  confirmingRevert
+                    ? "bg-rose-500/25 hover:bg-rose-500/35 border-rose-400/60 text-rose-200 ring-1 ring-rose-400/40"
+                    : "bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/30 text-rose-300"
+                }`}
               >
-                <span>↩</span>
-                <span>Revert turn</span>
+                {confirmingRevert ? (
+                  <>
+                    <span>⚠</span>
+                    <span>Confirm revert?</span>
+                  </>
+                ) : (
+                  <>
+                    <span>↩</span>
+                    <span>Revert turn</span>
+                  </>
+                )}
               </button>
             )}
           </div>
@@ -252,12 +370,13 @@ const ChatMessageItem = memo(function ChatMessageItem({
                 })}
               </div>
             )}
-            {/* User prompt text: rendered with full GFM + Wiki-Link Markdown support so note links typed by the user also click into new tabs */}
+            {/* User prompt text: rendered with full GFM + Wiki-Link Markdown support and AST-level soft line breaks
+                (avoiding CSS `whitespace-pre-wrap`, which renders hast `\n` nodes as blank lines and drops loose list markers onto their own line) */}
             {message.content && (
               <MarkdownMessage
                 content={message.content}
                 openInNewTab={true}
-                className="whitespace-pre-wrap"
+                preserveLineBreaks={true}
               />
             )}
           </div>
@@ -320,12 +439,12 @@ const ChatMessageItem = memo(function ChatMessageItem({
                   aria-orientation="vertical"
                   className="absolute bottom-full right-0 mb-1.5 w-56 max-w-[calc(100vw-2rem)] rounded-xl bg-bg-secondary/95 backdrop-blur-md border border-border-subtle shadow-2xl p-1 z-30 animate-in fade-in zoom-in-95 duration-100"
                 >
-                  {/* Thread / Message ID click-to-copy item */}
+                  {/* Message ID click-to-copy item */}
                   <button
                     type="button"
                     role="menuitem"
                     onClick={() => void handleCopyMessageId("msg", msgIdStr)}
-                    title={`Click to copy Thread / Message ID: ${msgIdStr}`}
+                    title={`Click to copy Message ID: ${msgIdStr}`}
                     className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors text-left ${
                       copiedTarget === "msg"
                         ? "text-emerald-300 bg-emerald-500/10"
@@ -347,11 +466,46 @@ const ChatMessageItem = memo(function ChatMessageItem({
                         </>
                       ) : (
                         <>
-                          Thread ID: <span className="font-mono text-text-primary">{msgIdLabel}</span>
+                          Message ID: <span className="font-mono text-text-primary">{msgIdLabel}</span>
                         </>
                       )}
                     </span>
                   </button>
+
+                  {/* Run ID click-to-copy item (matches Audit Log `#run_id`) */}
+                  {message.runId && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => void handleCopyMessageId("run", message.runId!)}
+                      title={`Click to copy Run ID: ${message.runId}`}
+                      className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition-colors text-left ${
+                        copiedTarget === "run"
+                          ? "text-emerald-300 bg-emerald-500/10"
+                          : "text-text-secondary hover:text-text-primary hover:bg-bg-tertiary"
+                      }`}
+                    >
+                      {copiedTarget === "run" ? (
+                        <span className="w-3.5 text-center shrink-0 font-bold">✓</span>
+                      ) : (
+                        <svg className="w-3.5 h-3.5 text-text-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                          <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1" />
+                        </svg>
+                      )}
+                      <span className="truncate">
+                        {copiedTarget === "run" ? (
+                          <>
+                            Copied! (<span className="font-mono">#{message.runId}</span>)
+                          </>
+                        ) : (
+                          <>
+                            Run ID: <span className="font-mono text-accent-cyan">#{message.runId}</span>
+                          </>
+                        )}
+                      </span>
+                    </button>
+                  )}
 
                   {/* Parent Conversation ID click-to-copy item */}
                   {conversationId && (

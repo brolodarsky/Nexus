@@ -592,11 +592,70 @@ export function preprocessObsidianMarkdown(raw: string): string {
     .join("");
 }
 
+// MdastNode: Minimal structural subset of a Markdown AST (mdast) node used by `remarkSoftBreaks`.
+// `value` holds literal string content on `"text"` leaf nodes; `children` holds nested child AST nodes.
+interface MdastNode {
+  type: string;
+  value?: string;
+  children?: MdastNode[];
+}
+
+/**
+ * remarkSoftBreaks: Unified/Remark plugin that turns single soft newlines (`\n`) inside `"text"` nodes
+ * into explicit `{ type: "break" }` (`<br />`) nodes at the AST level.
+ *
+ * Why AST-level breaks instead of CSS `whitespace-pre-wrap`:
+ * `mdast-util-to-hast` inserts structural `"\n"` formatting text nodes inside `<ul>`, `<ol>`, and loose
+ * `<li>\n<p>...</p>\n</li>` items. Inherited CSS `white-space: pre-wrap` turns those invisible formatting
+ * newlines into huge vertical gaps and drops list text onto a new line below its `1.` / `•` marker.
+ * Walking mdast `"text"` nodes preserves Shift+Enter line breaks in user messages without touching
+ * `"code"`, `"inlineCode"`, `"math"`, `"inlineMath"`, or list container structure.
+ */
+export function remarkSoftBreaks() {
+  const transformNode = (node: MdastNode): void => {
+    // Only container nodes with a `children` array can hold nested text nodes
+    if (!Array.isArray(node.children)) return;
+    const nextChildren: MdastNode[] = [];
+
+    for (const child of node.children) {
+      // Only rewrite plain prose `"text"` nodes containing newlines; leave `code`/`math` nodes intact
+      if (child.type === "text" && typeof child.value === "string" && child.value.includes("\n")) {
+        const parts = child.value.split("\n");
+        parts.forEach((part, idx) => {
+          if (part) {
+            nextChildren.push({ type: "text", value: part });
+          }
+          // Insert a hard break node between split segments (omitted after the final segment)
+          if (idx < parts.length - 1) {
+            nextChildren.push({ type: "break" });
+          }
+        });
+      } else {
+        transformNode(child);
+        nextChildren.push(child);
+      }
+    }
+
+    node.children = nextChildren;
+  };
+
+  // Unified expects a transformer function `(tree: unknown) => void` that mutates the parsed mdast tree in place
+  return (tree: unknown): void => {
+    if (tree && typeof tree === "object") {
+      transformNode(tree as MdastNode);
+    }
+  };
+}
+
 // REMARK_PLUGINS: Module-level static Remark plugin array passed to ReactMarkdown.
 // Hoisting this outside the component prevents allocating a new array reference on every render,
 // preserving ReactMarkdown's internal unified/remark processor cache across re-renders.
 // Combines remarkGfm (tables, checklists, strikethrough) and remarkMath ($inline$, $$block$$ math).
 const REMARK_PLUGINS: PluggableList = [remarkGfm, remarkMath];
+
+// REMARK_PLUGINS_WITH_BREAKS: Static variant appending `remarkSoftBreaks` for user-authored messages
+// where single Shift+Enter newlines should render as visible `<br />` breaks without CSS `whitespace-pre-wrap`.
+const REMARK_PLUGINS_WITH_BREAKS: PluggableList = [remarkGfm, remarkMath, remarkSoftBreaks];
 
 // REHYPE_PLUGINS: Module-level static Rehype plugin array for KaTeX mathematical typesetting.
 // Configured with `strict: false` and `throwOnError: false` so malformed or non-standard LaTeX
@@ -627,16 +686,35 @@ export const MARKDOWN_COMPONENTS: Components = {
     </h4>
   ),
   p: ({ children }) => <p className="leading-relaxed last:mb-0">{children}</p>,
-  ul: ({ children }) => <ul className="list-disc pl-5 space-y-1.5 my-2 marker:text-accent-cyan/70">{children}</ul>,
-  ol: ({ children }) => <ol className="list-decimal pl-5 space-y-1.5 my-2 marker:text-accent-cyan/80 font-medium">{children}</ol>,
+  ul: ({ children }) => (
+    // `whitespace-normal` shields list containers from any ancestor `whitespace-pre*` class;
+    // nested `ul` descendants step through disc -> circle -> square markers with tighter vertical spacing.
+    <ul className="list-disc pl-5 space-y-2 my-2 first:mt-0 last:mb-0 whitespace-normal marker:text-accent-cyan/75 [&_ul]:list-[circle] [&_ul]:mt-1.5 [&_ul]:mb-0 [&_ul]:space-y-1 [&_ul]:marker:text-accent-cyan/55 [&_ul_ul]:list-[square] [&_ol]:mt-1.5 [&_ol]:mb-0 [&_ol]:space-y-1">
+      {children}
+    </ul>
+  ),
+  ol: ({ children, start }) => (
+    // Forward `start` so ordered lists beginning above 1 render accurately; keep body text `font-normal`
+    // while giving only the `::marker` ordinal `font-semibold` and `tabular-nums` alignment.
+    <ol
+      start={start}
+      className="list-decimal pl-6 space-y-2 my-2 first:mt-0 last:mb-0 font-normal whitespace-normal marker:text-accent-cyan/90 marker:font-semibold marker:tabular-nums [&_ul]:mt-1.5 [&_ul]:mb-0 [&_ul]:space-y-1 [&_ol]:mt-1.5 [&_ol]:mb-0 [&_ol]:space-y-1"
+    >
+      {children}
+    </ol>
+  ),
   li: ({ children, className }) => {
     // If remark-gfm parsed a task checkbox item, remove the bullet styling and position the checkbox
     // in the parent list's `pl-5` gutter via `relative` + `absolute` instead of `display: flex`.
     // Why: `flex` on `<li>` turns every inline text node, `<strong>`, `<code>`, and `<VaultNotePill>`
     // into a separate side-by-side column (and breaks loose multi-paragraph or nested sublists).
+    // Note: `[&>p+p]:mt-2` spaces subsequent paragraphs inside loose items without shifting a leading `<p>`
+    // downward relative to an absolutely positioned task `<input type="checkbox">` (as `space-y-*` would).
     const isTask = Boolean(className?.includes("task-list-item"));
     return (
-      <li className={`leading-relaxed text-text-primary/95 pl-0.5 ${isTask ? "list-none relative" : ""}`}>
+      <li
+        className={`leading-relaxed text-text-primary/95 pl-1 whitespace-normal [&>p+p]:mt-2 ${isTask ? "list-none relative" : ""}`}
+      >
         {children}
       </li>
     );
@@ -777,11 +855,13 @@ export const MARKDOWN_COMPONENTS: Components = {
 // - onWikiLinkClick: optional callback for in-place Vault note switching
 // - className: optional container styling overrides
 // - openInNewTab: optional boolean specifying whether note links open in a new browser tab (defaults to true when onWikiLinkClick is omitted)
+// - preserveLineBreaks: optional boolean converting single prose newlines (`\n`) into `<br />` via `remarkSoftBreaks`
 export interface MarkdownMessageProps {
   content: string;                            // Raw or preprocessed markdown document string
   onWikiLinkClick?: (target: string) => void; // Optional callback for in-place Vault note switching
   className?: string;                         // Optional container styling overrides
   openInNewTab?: boolean;                     // Optional override: whether note links open in a new browser tab
+  preserveLineBreaks?: boolean;               // Optional override: render single `\n` soft breaks as `<br />`
 }
 
 // ── Clipboard List-Marker Preservation ───────────────────────────────────────
@@ -863,7 +943,14 @@ export function serializeFragmentToPlainText(node: Node): string {
   const serializeNode = (current: Node): string => {
     // Text node (nodeType === 3)
     if (current.nodeType === 3) {
-      return current.nodeValue ?? "";
+      const value = current.nodeValue ?? "";
+      // mdast-util-to-hast emits a formatting "\n" text node right after `<br>` (`break` node);
+      // strip that single leading newline so clipboard copy does not turn `<br />\n` into a blank line.
+      const prev = (current as Node & { previousSibling?: Node | null }).previousSibling;
+      if (prev && prev.nodeType === 1 && (prev as HTMLElement).tagName === "BR" && value.startsWith("\n")) {
+        return value.slice(1);
+      }
+      return value;
     }
 
     // DocumentFragment (nodeType === 11)
@@ -1042,6 +1129,7 @@ const MarkdownMessage = memo(function MarkdownMessage({
   onWikiLinkClick,
   className = "",
   openInNewTab = true,
+  preserveLineBreaks = false,
 }: MarkdownMessageProps) {
   useEffect(() => {
     mountedMarkdownCount++;
@@ -1072,7 +1160,7 @@ const MarkdownMessage = memo(function MarkdownMessage({
         className={`min-w-0 max-w-full space-y-3 text-sm leading-relaxed text-text-primary break-words ${className}`}
       >
         <ReactMarkdown
-          remarkPlugins={REMARK_PLUGINS}
+          remarkPlugins={preserveLineBreaks ? REMARK_PLUGINS_WITH_BREAKS : REMARK_PLUGINS}
           rehypePlugins={REHYPE_PLUGINS}
           components={MARKDOWN_COMPONENTS}
         >

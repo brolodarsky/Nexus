@@ -3,8 +3,8 @@ browser.py — FastAPI Router & Loopback WebSocket Relay for the Nexus Browser B
 
 Provides the loopback WebSocket endpoint (`/api/browser/ws`) that the unpacked Chrome Extension
 (`src/nexus/shared_tools/browser_extension/`) connects to, alongside REST endpoints (`/status`,
-`/tabs`, `/read`, `/open`, `/fill`) so both local CLI tools (`browser_bridge.py`) and Nexus
-agents can inspect Chrome Tab Groups, extract DOM Markdown (with optional form refs), open/group
+`/tabs`, `/read`, `/open`, `/close`, `/fill`) so both local CLI tools (`browser_bridge.py`) and Nexus
+agents can inspect Chrome Tab Groups, extract DOM Markdown (with optional form refs), open/group/close
 tabs, and draft-fill form fields without auto-submitting.
 
 Security Boundary:
@@ -94,6 +94,16 @@ class BrowserOpenRequest(BaseModel):
     group_name: Optional[str] = Field(default=None, description="Optional Chrome Tab Group title to assign.")
     group_color: str = Field(default="blue", description="Chrome Tab Group color (grey, blue, red, yellow, green, pink, purple, cyan, orange).")
     activate_first: bool = Field(default=False, description="Focus the first newly opened tab.")
+
+
+# Schema describing the JSON payload accepted by `POST /api/browser/close`
+# - BaseModel: Pydantic runtime validator rejecting missing/wrong-typed JSON request fields with HTTP 422
+# - Field(..., min_length=1, max_length=20): Requires an explicit bounded list of 1-20 Chrome tab IDs (no wildcard closing)
+class BrowserCloseRequest(BaseModel):
+    """Request parameters for closing specific Chrome tabs by integer `tab_id`."""
+    tab_ids: List[int] = Field(..., min_length=1, max_length=20, description="List of 1-20 positive integer Chrome tab IDs to close.")
+    # Guard flag protecting pinned tabs unless the caller explicitly opts in
+    allow_pinned: bool = Field(default=False, description="Allow closing pinned Chrome tabs (default: False skips pinned tabs).")
 
 
 # Schema describing the JSON payload accepted by `POST /api/browser/fill`
@@ -195,11 +205,11 @@ class BrowserBridgeManager:
         params: Optional[Dict[str, Any]] = None,
         timeout: float = 15.0,
     ) -> Dict[str, Any]:
-        """Sends a JSON-RPC command (`ping`, `list_tabs`, `read_tabs`, `open_tabs`, `fill_form`) to Chrome.
+        """Sends a JSON-RPC command (`ping`, `list_tabs`, `read_tabs`, `open_tabs`, `close_tabs`, `fill_form`) to Chrome.
 
         Args:
-            action: Command name (`"ping"`, `"list_tabs"`, `"read_tabs"`, `"open_tabs"`, or `"fill_form"`).
-            params: Optional dictionary of filter, extraction, tab-opening, or form-fill arguments.
+            action: Command name (`"ping"`, `"list_tabs"`, `"read_tabs"`, `"open_tabs"`, `"close_tabs"`, or `"fill_form"`).
+            params: Optional dictionary of filter, extraction, tab-opening, tab-closing, or form-fill arguments.
             timeout: Maximum seconds to wait for Chrome to respond before raising TimeoutError.
         """
         if self._active_ws is None:
@@ -328,6 +338,20 @@ async def open_browser_tabs_endpoint(req: BrowserOpenRequest) -> Dict[str, Any]:
             "activate_first": req.activate_first,
         },
         timeout=20.0,
+    )
+
+
+# Loopback-only + Bearer-authenticated POST endpoint closing 1-20 explicit Chrome tabs
+@router.post("/close", dependencies=[Depends(require_loopback_client), Depends(verify_api_token)])
+async def close_browser_tabs_endpoint(req: BrowserCloseRequest) -> Dict[str, Any]:
+    """Close 1-20 explicit Chrome tabs by `tab_id` (protecting pinned tabs unless `allow_pinned=True`)."""
+    return await bridge_manager.send_command(
+        action="close_tabs",
+        params={
+            "tab_ids": req.tab_ids,
+            "allow_pinned": req.allow_pinned,
+        },
+        timeout=15.0,
     )
 
 

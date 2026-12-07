@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getPendingHitl,
   approveHitl,
@@ -105,6 +105,17 @@ export default function HitlPage() {
   // isMobile: tracks whether viewport width is below 768px (`md:`) so Monaco DiffEditor dynamically switches
   // from side-by-side split view (`renderSideBySide: true`) to inline unified diff (`renderSideBySide: false`) on phones
   const [isMobile, setIsMobile] = useState(false);
+  // isRejecting / rejectReason: toggles the optional inline rejection-reason bar so reviewers can explain why an edit was rejected
+  const [isRejecting, setIsRejecting] = useState(false);
+  const [rejectReason, setRejectReason] = useState("");
+  const rejectInputRef = useRef<HTMLInputElement>(null);
+
+  // Focus the optional rejection-reason input whenever the inline reject bar opens
+  useEffect(() => {
+    if (isRejecting) {
+      rejectInputRef.current?.focus();
+    }
+  }, [isRejecting]);
 
   // Listen to "(max-width: 767px)" media query changes so Monaco DiffEditor adapts immediately on mobile or resize
   useEffect(() => {
@@ -161,10 +172,12 @@ export default function HitlPage() {
     return () => { active = false; };
   }, []);
 
-  // Switching cards clears any conflict state that belonged to the previous card; auto-collapses queue on mobile screens
+  // Switching cards clears any conflict or reject-draft state that belonged to the previous card; auto-collapses queue on mobile screens
   function selectTx(tx: Transaction) {
     setSelectedTx(tx);
     setConflict(null);
+    setIsRejecting(false);
+    setRejectReason("");
     setView("diff");
     if (isMobile) {
       setIsQueueCollapsed(true);
@@ -175,6 +188,8 @@ export default function HitlPage() {
     if (!selectedTx) return;
     setActionLoading(true);
     setError(null);
+    setIsRejecting(false);
+    setRejectReason("");
     try {
       const res = await approveHitl(selectedTx.id, force);
       setNotice(`Applied Ticket #${selectedTx.id} → ${res.target_file.split("/").pop()}${res.forced ? " (forced)" : ""}. Undo is available below.`);
@@ -198,9 +213,15 @@ export default function HitlPage() {
   async function handleReject() {
     if (!selectedTx) return;
     setActionLoading(true);
+    setError(null);
+    const trimmedReason = rejectReason.trim() || undefined;
     try {
-      await rejectHitl(selectedTx.id);
+      await rejectHitl(selectedTx.id, trimmedReason);
+      const filename = selectedTx.target_file.split("/").pop() || selectedTx.target_file;
+      setNotice(`Rejected Ticket #${selectedTx.id} → ${filename} (notice queued for agent).`);
       setConflict(null);
+      setIsRejecting(false);
+      setRejectReason("");
       setView("diff");
       await fetchPending();
     } catch (e) {
@@ -215,6 +236,8 @@ export default function HitlPage() {
     if (!selectedTx) return;
     setActionLoading(true);
     setError(null);
+    setIsRejecting(false);
+    setRejectReason("");
     try {
       const res = await rebaseHitl(selectedTx.id);
       setNotice(`Ticket #${selectedTx.id}: ${res.message}. Review the updated diff, then approve.`);
@@ -589,8 +612,9 @@ export default function HitlPage() {
                 {/* Thumb-friendly full-width buttons on mobile (`flex-1 sm:flex-initial`), compact on desktop */}
                 <div className="flex gap-2.5 md:gap-3 w-full sm:w-auto shrink-0">
                   <button 
-                    onClick={handleReject} 
+                    onClick={() => setIsRejecting((prev) => !prev)} 
                     disabled={actionLoading}
+                    aria-expanded={isRejecting}
                     className="flex-1 sm:flex-initial justify-center px-4 py-2.5 md:py-2 rounded-lg border border-accent-rose/30 text-accent-rose hover:bg-accent-rose/10 transition-colors font-medium text-sm disabled:opacity-50 flex items-center"
                   >
                     Reject
@@ -604,6 +628,52 @@ export default function HitlPage() {
                   </button>
                 </div>
               </div>
+
+              {/* Optional Inline Rejection Reason Bar */}
+              {isRejecting && (
+                <div className="mt-3 p-3 rounded-xl border border-accent-rose/30 bg-accent-rose/5 flex flex-col sm:flex-row gap-2 sm:items-center">
+                  <input
+                    ref={rejectInputRef}
+                    type="text"
+                    value={rejectReason}
+                    onChange={(e) => setRejectReason(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !actionLoading) {
+                        e.preventDefault();
+                        void handleReject();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setIsRejecting(false);
+                        setRejectReason("");
+                      }
+                    }}
+                    disabled={actionLoading}
+                    placeholder="Optional reason for the agent (leave blank or press Enter to reject)..."
+                    className="flex-1 px-3 py-1.5 rounded-lg bg-background-dark/60 border border-background-light text-sm text-text-primary placeholder:text-text-muted focus:outline-none focus:border-accent-rose/50"
+                  />
+                  <div className="flex gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => void handleReject()}
+                      disabled={actionLoading}
+                      className="flex-1 sm:flex-initial px-3 py-1.5 rounded-lg bg-accent-rose/20 border border-accent-rose/40 text-accent-rose hover:bg-accent-rose/30 text-xs font-semibold transition-colors disabled:opacity-50"
+                    >
+                      {actionLoading ? "Rejecting..." : "Confirm Reject"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsRejecting(false);
+                        setRejectReason("");
+                      }}
+                      disabled={actionLoading}
+                      className="px-3 py-1.5 rounded-lg text-xs text-text-muted hover:text-text-secondary transition-colors disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {reasoningDisplay && (
                 <div className="mt-4 rounded-xl border border-background-light/50 bg-background-light/20 relative overflow-hidden transition-all">

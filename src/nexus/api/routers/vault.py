@@ -88,15 +88,24 @@ async def get_note(path: str = Query(..., description="Relative path from Vault 
         raise HTTPException(status_code=400, detail=f"Invalid note path: '{path}'")
 
     try:
-        from nexus.shared_tools.vault_reader import read_note_content
-        content = read_note_content(path)
+        from nexus.shared_tools.vault_reader import read_note_content, resolve_vault_note_path
 
-        if content.startswith("Error: Refusing to access path outside the Vault") or content.startswith("Error: Absolute"):
-            raise HTTPException(status_code=400, detail=content)
-        if content.startswith("File not found"):
-            raise HTTPException(status_code=404, detail=content)
-        if content.startswith("Error:"):
-            raise HTTPException(status_code=400, detail=content)
+        # Resolve and sandbox-check the note path before reading from disk.
+        # Reading Markdown/text notes directly here (instead of calling `read_note_content()`)
+        # avoids injecting LLM-only tool headers (`--- File: ... ---`, `[Description: ...]`) and
+        # 250-line truncation caps into the human GUI reader.
+        resolved_path, err = resolve_vault_note_path(path)
+        if err or resolved_path is None:
+            detail = err or f"File not found: {path}"
+            if detail.startswith("File not found"):
+                raise HTTPException(status_code=404, detail=detail)
+            raise HTTPException(status_code=400, detail=detail)
+
+        if resolved_path.suffix.lower() == ".pdf":
+            content = read_note_content(path, apply_default_cap=False)
+        else:
+            # `utf-8-sig` strips any leading UTF-8 BOM (`\ufeff`) so YAML `---` fences stay at offset 0.
+            content = resolved_path.read_text(encoding="utf-8-sig")
 
         return NoteContentResponse(path=path, content=content)
     except HTTPException:

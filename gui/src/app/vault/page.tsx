@@ -13,7 +13,7 @@
 import React, { useEffect, useState, useMemo, useCallback } from "react";
 import { VaultEntry, listVault, getNote } from "@/lib/api";
 import MarkdownMessage from "@/components/MarkdownMessage";
-import NoteFrontmatter from "@/components/NoteFrontmatter";
+import NoteFrontmatter, { splitNoteFrontmatter } from "@/components/NoteFrontmatter";
 
 export default function BrainExplorerPage() {
   // currentPath: relative directory path from Vault root (e.g. "1. Core/1.1. Philosophy & Personal North Star")
@@ -184,24 +184,11 @@ export default function BrainExplorerPage() {
 
   // ── Note Content Parsing & Separation ─────────────────────────────────────
 
-  // Strip backend `--- File: <path> ---` tool header wrapper
-  const cleanContent = useMemo(() => {
-    if (!noteContent) return "";
-    return noteContent.replace(/^---\s*File:[^\n]*---\r?\n\r?\n?/i, "");
-  }, [noteContent]);
-
-  // Extract YAML frontmatter block and separate it from the markdown document body
-  const { frontmatterRaw, markdownBody } = useMemo(() => {
-    if (!cleanContent) return { frontmatterRaw: null, markdownBody: "" };
-    const match = cleanContent.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
-    if (match) {
-      return {
-        frontmatterRaw: match[1],
-        markdownBody: cleanContent.slice(match[0].length),
-      };
-    }
-    return { frontmatterRaw: null, markdownBody: cleanContent };
-  }, [cleanContent]);
+  // Normalize note text (stripping any BOM or legacy tool wrappers) and extract YAML frontmatter
+  const { cleanContent, frontmatterRaw, markdownBody } = useMemo(
+    () => splitNoteFrontmatter(noteContent || ""),
+    [noteContent]
+  );
 
   // Document metrics: word count and estimated reading time
   const wordCount = useMemo(() => {

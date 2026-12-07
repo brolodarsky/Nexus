@@ -8,6 +8,7 @@
  */
 
 import React from "react";
+import { splitNoteFrontmatter } from "@/components/NoteFrontmatter";
 import PinnedNoteCard from "./PinnedNoteCard";
 import type { PinnedCardGridProps } from "./types";
 
@@ -51,7 +52,7 @@ export default function PinnedCardGrid({
             isCopied={isCopied}
             onMovePrev={() => onMovePin(index, "prev")}
             onMoveNext={() => onMovePin(index, "next")}
-            onCopy={() => onCopyNote(path, data?.content || "")}
+            onCopy={() => onCopyNote(path, splitNoteFrontmatter(data?.content || "").cleanContent)}
             onToggleExpand={() => onToggleCardExpand(path)}
             onUnpin={(e) => onUnpinNote(path, e)}
           />

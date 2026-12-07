@@ -189,12 +189,50 @@ def test_http_get_note_rejects_traversal(client: TestClient, malicious_http_path
 
 
 def test_http_get_note_accepts_valid_note(client: TestClient):
-    """Assert that GET /api/vault/note returns HTTP 200 for safe, existing Vault notes."""
+    """Assert that GET /api/vault/note returns full raw note content without LLM tool wrappers or line caps."""
     resp = client.get("/api/vault/note?path=Table of Contents.md")
     assert resp.status_code == 200
     data = resp.json()
     assert "content" in data
-    assert "Table of Contents" in data["content"]
+    content = data["content"]
+    assert "# 0. Inbox" in content
+    assert "--- File:" not in content
+    assert "[Description:" not in content
+    assert "[Truncated:" not in content
+    assert len(content.splitlines()) > 250
+
+
+def test_http_get_note_strips_bom_and_omits_description_banner(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Assert that GET /api/vault/note strips UTF-8 BOM and omits `[Description: ...]` / truncation for GUI readers."""
+    import nexus.api.routers.vault as vault_router
+    import nexus.shared_tools.vault_reader as vault_reader
+
+    body_lines = [f"Line {idx}" for idx in range(1, 265)]
+    note_text = (
+        "\ufeff---\n"
+        "title: Temp\n"
+        "description: Summary line.\n"
+        "---\n\n"
+        "# Body\n"
+        + "\n".join(body_lines)
+        + "\n"
+    )
+    temp_note = tmp_path / "temp.md"
+    temp_note.write_text(note_text, encoding="utf-8")
+
+    monkeypatch.setattr(vault_reader, "VAULT_PATH", tmp_path)
+    monkeypatch.setattr(vault_router, "VAULT_PATH", tmp_path)
+
+    resp = client.get("/api/vault/note?path=temp.md")
+    assert resp.status_code == 200
+    content = resp.json()["content"]
+    assert content.startswith("---\n")
+    assert "[Description:" not in content
+    assert "--- File:" not in content
+    assert "[Truncated:" not in content
+    assert "Line 264" in content
 
 
 @pytest.mark.parametrize(

@@ -778,6 +778,7 @@ def list_run_records(limit: int = 50, agent: Optional[str] = None) -> list[dict[
                 "status": r["status"],
                 "source": r["source"],
                 "thread_id": r["thread_id"] or "unspecified",
+                "conversation_id": r["conversation_id"],
                 "agent_name": r["agent_name"],
                 "domain": r["domain"],
                 "input_query": full_query,
@@ -832,6 +833,7 @@ def get_run_record(run_id: str) -> dict[str, Any] | None:
             "status": row["status"],
             "source": row["source"],
             "thread_id": row["thread_id"] or "unspecified",
+            "conversation_id": row["conversation_id"],
             "agent_name": row["agent_name"],
             "domain": row["domain"],
             "confidence": row["confidence"],
@@ -855,6 +857,80 @@ def get_latest_run_record() -> dict[str, Any] | None:
     if not row:
         return None
     return get_run_record(row["run_id"])
+
+
+# `-> list[dict[str, Any]]`: returns oldest-first orphaned `status='running'` runs hydrated with their `trace_events`.
+def get_running_run_records() -> list[dict[str, Any]]:
+    """Fetch all `runs` rows currently stuck in `status='running'` along with their ordered `trace_events`."""
+    with _get_conn() as conn:
+        # Materialize `.fetchall()` before nested trace queries so the outer SQLite cursor is never reused
+        rows = conn.execute(
+            "SELECT * FROM runs WHERE status = 'running' ORDER BY timestamp ASC"
+        ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            exact_id = row["run_id"]
+            trace_events = _load_trace_events_for_run_conn(conn, exact_id)
+            meta = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
+            tool_calls = json.loads(row["tool_calls_json"]) if row["tool_calls_json"] else []
+            results.append({
+                "run_id": exact_id,
+                "timestamp": row["timestamp"],
+                "ended_at": row["ended_at"],
+                "status": row["status"],
+                "source": row["source"],
+                "thread_id": row["thread_id"] or "unspecified",
+                "conversation_id": row["conversation_id"],
+                "agent_name": row["agent_name"],
+                "domain": row["domain"],
+                "confidence": row["confidence"],
+                "reasoning": row["reasoning"],
+                "input_query": row["input_query"] or "",
+                "output_response": row["output_response"] or "",
+                "model_tier": row["model_tier"],
+                "model_name": row["model_name"],
+                "cost_usd": row["cost_usd"],
+                "latency_seconds": row["latency_seconds"],
+                "tool_calls": tool_calls,
+                "subagents_count": row["subagents_count"] or 0,
+                "trace_events_count": len(trace_events) or (row["trace_events_count"] or 0),
+                "trace_events": trace_events,
+                "metadata": meta,
+            })
+        return results
+
+
+# `conversation_id: str | None` is the parent thread UUID; `run_id: str` is the 8-char interrupted run identifier.
+def should_recover_interrupted_chat_message(conversation_id: str | None, run_id: str) -> bool:
+    """
+    Return True only when `conversation_id` exists, no message already links `run_id`,
+    and the conversation's latest message is still an unanswered `'user'` prompt.
+    """
+    if not conversation_id or conversation_id == "unspecified" or not run_id:
+        return False
+    with _get_conn() as conn:
+        # Guard 1: ensure the target conversation row actually exists in `conversations`
+        has_conv = conn.execute(
+            "SELECT 1 FROM conversations WHERE id = ? LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        if not has_conv:
+            return False
+
+        # Guard 2: ensure recovery is idempotent (skip if a message already links this `run_id`)
+        already_linked = conn.execute(
+            "SELECT 1 FROM messages WHERE run_id = ? LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if already_linked:
+            return False
+
+        # Guard 3: only recover when the tail of the conversation is genuinely stranded on a `'user'` prompt
+        tail_msg = conn.execute(
+            "SELECT role FROM messages WHERE conversation_id = ? ORDER BY id DESC LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        return bool(tail_msg and tail_msg["role"] == "user")
 
 
 def delete_run_record(run_id: str) -> bool:
@@ -1659,12 +1735,15 @@ def get_chat_history(
                      without pulling multi-megabyte trace blobs into memory.
     """
     with _get_conn() as conn:
+        # LEFT JOIN `runs` so assistant bubbles know when their linked run was `'interrupted'` vs `'done'`
         query = """
-            SELECT id, role, content, agent, domain, confidence,
-                   timestamp, images, model_tier, model_name, cost_usd, has_trace, run_id
-            FROM messages
-            WHERE conversation_id = ?
-            ORDER BY id ASC
+            SELECT m.id, m.role, m.content, m.agent, m.domain, m.confidence,
+                   m.timestamp, m.images, m.model_tier, m.model_name, m.cost_usd,
+                   m.has_trace, m.run_id, r.status AS run_status
+            FROM messages m
+            LEFT JOIN runs r ON r.run_id = m.run_id
+            WHERE m.conversation_id = ?
+            ORDER BY m.id ASC
         """
 
         params = (conversation_id, limit) if limit is not None else (conversation_id,)
@@ -1701,6 +1780,7 @@ def get_chat_history(
                 "cost_usd": r["cost_usd"] if "cost_usd" in r.keys() else None,
                 "has_trace": has_trace,
                 "run_id": r["run_id"] if "run_id" in r.keys() else None,
+                "run_status": r["run_status"] if "run_status" in r.keys() else None,
             })
         return history
 
@@ -1848,10 +1928,18 @@ def revert_last_turn(conversation_id: str) -> dict | None:
             )
             conn.commit()
 
+            # Reopen any HITL outcome notices consumed during the reverted run(s) so the next turn receives them again.
+            reverted_run_ids = sorted(run_ids_to_delete)
+            if reverted_run_ids:
+                from nexus.core.hitl_queue import reopen_hitl_outcomes_for_runs
+
+                reopen_hitl_outcomes_for_runs(reverted_run_ids)
+
             return {
                 "restored_query": restored_query,
                 "images": restored_images,
                 "deleted_count": len(ids_to_delete),
+                "reverted_run_ids": reverted_run_ids,
             }
 
         return None

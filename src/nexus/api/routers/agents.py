@@ -845,6 +845,7 @@ def _run_pipeline(
             "model_name": used_model,
             "cost_usd": turn_cost_formatted,
             "timestamp": now,
+            "run_id": effective_run_id,
             "user_message_id": user_msg_id,
             "assistant_message_id": assistant_msg_id,
         })

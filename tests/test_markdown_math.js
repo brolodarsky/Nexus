@@ -55,7 +55,7 @@ Module._load = function (request, parent, isMain) {
 
 const mod = new Module("MarkdownMessage.js");
 mod._compile(compiled, "MarkdownMessage.js");
-const { preprocessObsidianMarkdown, MARKDOWN_COMPONENTS } = mod.exports;
+const { preprocessObsidianMarkdown, MARKDOWN_COMPONENTS, remarkSoftBreaks } = mod.exports;
 
 (async () => {
   // Verify KaTeX CSS/JS alignment (must both resolve to 0.16.x with no nested rehype-katex override)
@@ -191,6 +191,81 @@ const { preprocessObsidianMarkdown, MARKDOWN_COMPONENTS } = mod.exports;
   const checkboxEl = MARKDOWN_COMPONENTS.input({ type: "checkbox", checked: true });
   const checkboxTokens = String(checkboxEl.props.className || "").split(/\s+/).filter(Boolean);
   assert(checkboxTokens.includes("absolute"), `Expected absolute gutter positioning on task checkbox: ${checkboxEl.props.className}`);
+
+  // 8. Soft-break AST plugin + list typography polish + user-bubble whitespace regression guard
+  const softBreakProcessor = unified()
+    .use(remarkParse)
+    .use(remarkGfm)
+    .use(remarkMath)
+    .use(remarkSoftBreaks)
+    .use(remarkRehype)
+    .use(rehypeKatex, { strict: false, throwOnError: false });
+
+  async function renderSoftBreakAst(md) {
+    const pre = preprocessObsidianMarkdown(md);
+    const tree = await softBreakProcessor.run(softBreakProcessor.parse(pre));
+    return JSON.stringify(tree);
+  }
+
+  const proseSoftJson = await renderSoftBreakAst("Line 1\nLine 2");
+  assert(proseSoftJson.includes('"tagName":"br"'), `Expected <br> for prose soft break: ${proseSoftJson}`);
+
+  const tightListSoftJson = await renderSoftBreakAst("1. Line A\n   Line B\n2. Second");
+  assert(
+    tightListSoftJson.includes('"tagName":"br"'),
+    `Expected <br> inside multi-line tight list item: ${tightListSoftJson}`
+  );
+
+  const looseListJson = await renderSoftBreakAst("1. First\n\n2. Second\n\n3. Third");
+  assert(
+    !looseListJson.includes('"tagName":"br"'),
+    `Loose ordered list should not inject <br> nodes: ${looseListJson}`
+  );
+  assert(
+    looseListJson.includes('"tagName":"ol"') && looseListJson.includes('"tagName":"p"'),
+    `Expected clean <ol><li><p> structure for loose list: ${looseListJson}`
+  );
+
+  const codeSoftJson = await renderSoftBreakAst("Inline `a\nb` and fence:\n\n```\ncode line 1\ncode line 2\n```");
+  assert(
+    !codeSoftJson.includes('"tagName":"br"'),
+    `Code spans/blocks must not receive <br> nodes from remarkSoftBreaks: ${codeSoftJson}`
+  );
+
+  const olEl = MARKDOWN_COMPONENTS.ol({ start: 3, children: "x" });
+  assert.strictEqual(olEl.props.start, 3, `Expected <ol> to forward start=3, got ${olEl.props.start}`);
+  const olTokens = String(olEl.props.className || "").split(/\s+/).filter(Boolean);
+  assert(olTokens.includes("font-normal"), `Expected font-normal on <ol>: ${olEl.props.className}`);
+  assert(olTokens.includes("marker:font-semibold"), `Expected marker:font-semibold on <ol>: ${olEl.props.className}`);
+  assert(olTokens.includes("whitespace-normal"), `Expected whitespace-normal on <ol>: ${olEl.props.className}`);
+  assert(olTokens.includes("first:mt-0"), `Expected first:mt-0 on <ol>: ${olEl.props.className}`);
+  assert(olTokens.includes("last:mb-0"), `Expected last:mb-0 on <ol>: ${olEl.props.className}`);
+  assert(!olTokens.includes("font-medium"), `<ol> must not apply font-medium to item body text: ${olEl.props.className}`);
+
+  const ulEl = MARKDOWN_COMPONENTS.ul({ children: "x" });
+  const ulTokens = String(ulEl.props.className || "").split(/\s+/).filter(Boolean);
+  assert(ulTokens.includes("whitespace-normal"), `Expected whitespace-normal on <ul>: ${ulEl.props.className}`);
+  assert(ulTokens.includes("first:mt-0"), `Expected first:mt-0 on <ul>: ${ulEl.props.className}`);
+  assert(ulTokens.includes("last:mb-0"), `Expected last:mb-0 on <ul>: ${ulEl.props.className}`);
+  assert(ulTokens.includes("[&_ul]:list-[circle]"), `Expected nested circle bullets on <ul>: ${ulEl.props.className}`);
+
+  const liEl = MARKDOWN_COMPONENTS.li({ children: "x" });
+  const liTokens = String(liEl.props.className || "").split(/\s+/).filter(Boolean);
+  assert(liTokens.includes("whitespace-normal"), `Expected whitespace-normal on <li>: ${liEl.props.className}`);
+  assert(liTokens.includes("[&>p+p]:mt-2"), `Expected [&>p+p]:mt-2 paragraph spacing on <li>: ${liEl.props.className}`);
+
+  const chatMsgItemSrc = fs.readFileSync(
+    path.join(guiDir, "src", "components", "chat", "ChatMessageItem.tsx"),
+    "utf8"
+  );
+  assert(
+    chatMsgItemSrc.includes("preserveLineBreaks={true}"),
+    "ChatMessageItem.tsx must pass preserveLineBreaks={true} to user MarkdownMessage"
+  );
+  assert(
+    !chatMsgItemSrc.includes('className="whitespace-pre-wrap"'),
+    "ChatMessageItem.tsx must not pass whitespace-pre-wrap to user MarkdownMessage"
+  );
 
   console.log("test_markdown_math.js: all assertions passed.");
 })();

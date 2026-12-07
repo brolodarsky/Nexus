@@ -21,8 +21,11 @@ from nexus.core.chats_db import (
     gc_unreferenced_telemetry,
     get_latest_run_record,
     get_run_record,
+    get_running_run_records,
     get_trace_blobs_batch,
     list_run_records,
+    log_message,
+    should_recover_interrupted_chat_message,
 )
 from nexus.core.cost import calculate_cache_savings, calculate_token_cost
 from nexus.core.trace import trace_bus
@@ -298,6 +301,209 @@ def log_run(
         metadata=merged_metadata,
     )
     return effective_run_id
+
+
+# `_parse_iso_utc(raw)`: parses ISO-8601 strings (including trailing `Z`) to aware UTC `datetime` or `None`.
+def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
+    """Parse an ISO-8601 timestamp string into a timezone-aware `datetime`, returning None if invalid."""
+    if not raw or not isinstance(raw, str):
+        return None
+    try:
+        normalized = raw.strip()
+        if normalized.endswith("Z"):
+            normalized = normalized[:-1] + "+00:00"
+        dt = datetime.fromisoformat(normalized)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+# `exclude_run_ids: set[str] | None`: optional run IDs to leave untouched (e.g., genuinely in-flight runs).
+def reconcile_interrupted_runs(exclude_run_ids: Optional[set[str]] = None) -> list[dict[str, Any]]:
+    """
+    Finalize orphaned `status='running'` runs (e.g., killed mid-turn by a server reload) as `'interrupted'`,
+    backfill their token/cost/latency metrics, and recover an `assistant` message for stranded chat turns.
+    """
+    skip_ids = exclude_run_ids or set()
+    orphaned_runs = get_running_run_records()
+    reconciled: list[dict[str, Any]] = []
+
+    for rec in orphaned_runs:
+        run_id = rec["run_id"]
+        if run_id in skip_ids:
+            continue
+
+        events_list: list[dict[str, Any]] = rec.get("trace_events") or []
+        merged_metadata: dict[str, Any] = dict(rec.get("metadata") or {})
+
+        # Resolve model metadata from the `runs` row first, falling back to root trace events if missing
+        model_tier = rec.get("model_tier") or merged_metadata.get("model_tier")
+        model_name = rec.get("model_name") or merged_metadata.get("model_name")
+        for evt in events_list:
+            if model_tier and model_name:
+                break
+            is_root = not evt.get("parent_id") and evt.get("agent_id") in (None, "nexus")
+            if is_root and evt.get("type") in ("agent_start", "llm_call") and isinstance(evt.get("data"), dict):
+                model_tier = model_tier or evt["data"].get("model_tier")
+                model_name = model_name or evt["data"].get("model_name")
+
+        if model_tier and "model_tier" not in merged_metadata:
+            merged_metadata["model_tier"] = model_tier
+        if model_name and "model_name" not in merged_metadata:
+            merged_metadata["model_name"] = model_name
+
+        # Aggregate subagent breakdowns, token totals, and per-call USD costs from saved `trace_events`
+        subagents_list, stats = build_subagent_summaries_from_events(events_list, merged_metadata)
+        total_in = stats["input_tokens"]
+        total_out = stats["output_tokens"]
+        total_cached = stats["cached_tokens"]
+        total_reasoning = stats["reasoning_tokens"]
+        total_cost = stats["cost_usd"]
+        total_savings = stats["cache_savings_usd"]
+
+        if total_in or total_out:
+            tok_summary: dict[str, Any] = {
+                "input_tokens": total_in,
+                "output_tokens": total_out,
+                "cached_tokens": total_cached,
+                "total_tokens": total_in + total_out,
+                "cost_usd": total_cost,
+                "cache_savings_usd": total_savings,
+            }
+            if total_reasoning > 0:
+                tok_summary["reasoning_tokens"] = total_reasoning
+            merged_metadata["token_usage"] = tok_summary
+
+        # Determine end timestamp from the final captured trace event (or UTC now if no events were recorded)
+        last_evt_ts: Optional[str] = None
+        for evt in reversed(events_list):
+            ts_val = evt.get("timestamp")
+            if isinstance(ts_val, str) and ts_val.strip():
+                last_evt_ts = ts_val.strip()
+                break
+        ended_at = last_evt_ts or datetime.now(timezone.utc).isoformat()
+
+        start_dt = _parse_iso_utc(rec.get("timestamp"))
+        end_dt = _parse_iso_utc(ended_at)
+        latency_seconds = rec.get("latency_seconds")
+        if start_dt and end_dt:
+            delta = (end_dt - start_dt).total_seconds()
+            if delta >= 0:
+                latency_seconds = round(delta, 3)
+
+        # Extract any completed subagent outputs or root Head Agent partial LLM responses from trace_events
+        completed_subagents: list[tuple[str, str]] = []
+        for sub in subagents_list:
+            resp = sub.get("final_response")
+            if isinstance(resp, str) and resp.strip():
+                label = str(sub.get("agent_name") or sub.get("agent_id") or "Subagent")
+                completed_subagents.append((label, resp.strip()))
+
+        root_partial_response: Optional[str] = None
+        for evt in reversed(events_list):
+            if evt.get("type") == "llm_response" and not evt.get("parent_id"):
+                agent_id = evt.get("agent_id")
+                agent_label = evt.get("agent")
+                if agent_id in (None, "nexus") or agent_label in ("Head Agent", "NexusAgent", "nexus"):
+                    evt_data = evt.get("data") if isinstance(evt.get("data"), dict) else {}
+                    candidate = evt_data.get("response") or evt.get("message")
+                    if isinstance(candidate, str) and candidate.strip():
+                        root_partial_response = candidate.strip()
+                        break
+
+        raw_thread_id = rec.get("thread_id")
+        conv_id = rec.get("conversation_id") or (
+            raw_thread_id if raw_thread_id and raw_thread_id != "unspecified" else None
+        )
+        should_recover_msg = should_recover_interrupted_chat_message(conv_id, run_id)
+
+        # Format a clear callout + any completed subagent/root partial work so the user can inspect or continue
+        cost_part = ""
+        if total_cost and total_cost > 0:
+            cost_part = f" · ~${total_cost:.4f}" if total_cost < 0.01 else f" · ~${total_cost:.3f}"
+
+        if completed_subagents:
+            recovered_scope = "execution trace and completed subagent work were"
+        elif root_partial_response:
+            recovered_scope = "execution trace and partial output were"
+        else:
+            recovered_scope = "execution trace was"
+
+        recovered_sections: list[str] = [
+            (
+                f"> ⚠️ **Run interrupted by server restart** (`#{run_id}` · {len(events_list)} trace steps{cost_part}). "
+                f"The agent did not finish its final response, but the {recovered_scope} recovered below. "
+                "You can reply to continue from here or click **Revert turn** to retry cleanly."
+            )
+        ]
+        if root_partial_response:
+            recovered_sections.append(f"### Recovered Partial Output (Head Agent)\n\n{root_partial_response}")
+        for sub_label, sub_text in completed_subagents:
+            recovered_sections.append(f"### Recovered Output ({sub_label})\n\n{sub_text}")
+        recovered_md = "\n\n---\n\n".join(recovered_sections)
+
+        recovered_msg_id: Optional[int] = None
+        merged_metadata["interrupted"] = True
+        merged_metadata["interrupted_reason"] = "server_restart"
+        merged_metadata["recovered_message"] = bool(should_recover_msg)
+
+        existing_output = (rec.get("output_response") or "").strip()
+        final_output_response = recovered_md if (should_recover_msg or not existing_output) else existing_output
+
+        finalize_run_record(
+            run_id=run_id,
+            # Preserve the original turn start timestamp so Audit ledger chronological sorting stays accurate
+            timestamp=rec["timestamp"],
+            ended_at=ended_at,
+            status="interrupted",
+            source=rec.get("source") or "chat",
+            thread_id=raw_thread_id or "unspecified",
+            agent_name=rec.get("agent_name") or "nexus",
+            domain=rec.get("domain"),
+            confidence=rec.get("confidence"),
+            reasoning=rec.get("reasoning"),
+            input_query=rec.get("input_query") or "",
+            output_response=final_output_response,
+            model_tier=model_tier,
+            model_name=model_name,
+            input_tokens=total_in,
+            output_tokens=total_out,
+            cached_tokens=total_cached,
+            reasoning_tokens=total_reasoning,
+            cost_usd=total_cost,
+            cache_savings_usd=total_savings,
+            latency_seconds=latency_seconds,
+            tool_calls=rec.get("tool_calls") or [],
+            subagents_count=len(subagents_list),
+            trace_events=events_list,
+            metadata=merged_metadata,
+        )
+
+        if should_recover_msg and conv_id:
+            recovered_msg_id = log_message(
+                role="assistant",
+                content=recovered_md,
+                agent=rec.get("agent_name") or "nexus",
+                domain=rec.get("domain"),
+                confidence=rec.get("confidence"),
+                conversation_id=conv_id,
+                model_tier=model_tier,
+                model_name=model_name,
+                cost_usd=round(total_cost, 4) if total_cost else None,
+                run_id=run_id,
+                persist_conversation_model=False,
+            )
+
+        reconciled.append({
+            "run_id": run_id,
+            "conversation_id": conv_id,
+            "recovered_message_id": recovered_msg_id,
+            "trace_events_count": len(events_list),
+            "subagents_count": len(subagents_list),
+            "cost_usd": total_cost,
+        })
+
+    return reconciled
 
 
 def list_runs(limit: int = 50, agent: Optional[str] = None) -> list[dict[str, Any]]:

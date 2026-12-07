@@ -7,7 +7,8 @@ import subprocess
 from nexus.core.hitl_queue import (
     get_pending_transactions,
     get_transaction,
-    update_transaction_status,
+    reject_transaction,
+    get_hitl_outcomes,
     add_transaction,
     commit_transaction,
     rollback_transaction,
@@ -55,11 +56,32 @@ class TransactionResponse(BaseModel):
     agent_id: Optional[str] = None
     agent_role: Optional[str] = None
     destination_file: Optional[str] = None
+    rejection_reason: Optional[str] = None
+    resolved_at: Optional[str] = None
+
+# Optional request payload for POST /api/hitl/{tx_id}/reject so reviewers can attach feedback for the agent.
+class RejectTransactionRequest(BaseModel):
+    reason: Optional[str] = None
 
 @router.get("/pending", response_model=List[TransactionResponse])
 async def get_pending():
     """Fetch all pending HITL transactions."""
     return get_pending_transactions()
+
+@router.get("/outcomes")
+async def list_outcomes(
+    conversation_id: Optional[str] = None,
+    status: Optional[str] = None,
+    only_undelivered: bool = False,
+    limit: int = 20,
+):
+    """Query HITL review outcomes (declared before `/{tx_id}` so `/outcomes` does not match as an integer ID)."""
+    return get_hitl_outcomes(
+        conversation_id=conversation_id,
+        status=status,
+        only_undelivered=only_undelivered,
+        limit=limit,
+    )
 
 @router.get("/revisions/recent")
 async def recent_revisions(limit: int = 20):
@@ -121,17 +143,13 @@ async def rebase_tx(tx_id: int):
     return {"status": "success", **result}
 
 @router.post("/{tx_id}/reject")
-async def reject_tx(tx_id: int):
-    """Reject a transaction."""
-    tx = get_transaction(tx_id)
-    if not tx:
-        raise HTTPException(status_code=404, detail="Transaction not found")
-    
-    if tx['status'] != 'pending':
-        raise HTTPException(status_code=400, detail="Transaction is not pending")
-
-    update_transaction_status(tx_id, "rejected")
-    return {"status": "success", "message": "Transaction rejected"}
+async def reject_tx(tx_id: int, body: Optional[RejectTransactionRequest] = None):
+    """Reject a pending transaction with an optional plain-English reason surfaced to the agent."""
+    try:
+        result = reject_transaction(tx_id, reason=body.reason if body else None)
+    except HitlCommitError as err:
+        _raise_http_for(err)
+    return {"status": "success", "message": "Transaction rejected", **result}
 
 class MockTransactionRequest(BaseModel):
     agent_name: str

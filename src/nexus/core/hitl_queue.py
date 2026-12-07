@@ -16,7 +16,7 @@ from collections import defaultdict
 from contextvars import ContextVar, Token
 from pathlib import Path
 from datetime import datetime
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Sequence
 
 # DB_PATH: Resolves to `src/nexus/hitl.db`, the SQLite ledger for Two-Phase Commit (HITL) file mutations
 DB_PATH = Path(__file__).resolve().parent.parent / "hitl.db"
@@ -159,12 +159,20 @@ def init_db():
             destination_file TEXT
         )
     ''')
-    # Idempotent schema migration: add provenance and destination_file columns to existing hitl.db files
+    # Idempotent schema migration: add provenance, destination_file, rejection_reason, and resolved_at columns
     cursor.execute("PRAGMA table_info(transactions)")
     existing_cols = {row["name"] for row in cursor.fetchall()}
-    for col_name in ("conversation_id", "thread_id", "agent_id", "agent_role", "destination_file"):
+    for col_name, col_type in (
+        ("conversation_id", "TEXT"),
+        ("thread_id", "TEXT"),
+        ("agent_id", "TEXT"),
+        ("agent_role", "TEXT"),
+        ("destination_file", "TEXT"),
+        ("rejection_reason", "TEXT"),
+        ("resolved_at", "TIMESTAMP"),
+    ):
         if col_name not in existing_cols:
-            cursor.execute(f"ALTER TABLE transactions ADD COLUMN {col_name} TEXT")
+            cursor.execute(f"ALTER TABLE transactions ADD COLUMN {col_name} {col_type}")
 
     # revisions: Pre-commit snapshot ledger enabling one-click rollback of approved transactions.
     #   prior_content NULL      -> file did not exist before approval (rollback deletes it)
@@ -190,6 +198,42 @@ def init_db():
     for col_name in ("destination_file",):
         if col_name not in existing_rev_cols:
             cursor.execute(f"ALTER TABLE revisions ADD COLUMN {col_name} TEXT")
+
+    # hitl_outcomes: Asynchronous HITL lifecycle event ledger feeding review outcomes back to originating agents.
+    #   outcome           -> 'approved' | 'rejected' | 'rolled_back' | 'rebased' | 'stale_base' | 'rebase_conflict'
+    #   delivered_at      -> NULL while unread; stamped once the originating conversation persists a turn consuming it
+    #   delivered_run_id  -> links delivery to `runs.run_id` so Stop/Revert can reopen notices if that turn is undone
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS hitl_outcomes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tx_id INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            target_file TEXT NOT NULL,
+            destination_file TEXT,
+            conversation_id TEXT,
+            thread_id TEXT,
+            agent_id TEXT,
+            agent_role TEXT,
+            detail TEXT,
+            forced INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            delivered_at TIMESTAMP,
+            delivered_run_id TEXT
+        )
+    ''')
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_conv_undelivered "
+        "ON hitl_outcomes (conversation_id, delivered_at, id)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_delivered_run "
+        "ON hitl_outcomes (delivered_run_id)"
+    )
+    cursor.execute(
+        "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_tx_id "
+        "ON hitl_outcomes (tx_id, id DESC)"
+    )
     conn.commit()
     conn.close()
 
@@ -430,6 +474,260 @@ def update_transaction_status(tx_id: int, status: str):
     conn.close()
 
 
+# ── HITL Outcome Ledger & Asynchronous Agent Notice Helpers ───────────────────
+
+
+# Signature: `(tx: Dict[str, Any]) -> Optional[str]` extracts the parent conversation UUID from a transaction row.
+def _resolve_root_conversation_id(tx: Dict[str, Any]) -> Optional[str]:
+    """Resolve the owning root conversation ID so subagent tickets route notices back to the parent chat."""
+    raw_conv = (tx.get("conversation_id") or "").strip()
+    if raw_conv:
+        return raw_conv
+    # Subagent threads use `<conv_id>:subagent-<n>`; split on `:` to recover the parent conversation ID.
+    raw_thread = (tx.get("thread_id") or "").strip()
+    if raw_thread:
+        return raw_thread.split(":", 1)[0] or None
+    return None
+
+
+# Signature: `(tx: Dict[str, Any], outcome: str, *, detail: Optional[str] = None, forced: bool = False, conn: Optional[sqlite3.Connection] = None) -> int`
+# Keyword-only `*` params prevent positional mixups across `detail`, `forced`, and optional shared SQLite `conn`.
+def record_hitl_outcome(
+    tx: Dict[str, Any],
+    outcome: str,
+    *,
+    detail: Optional[str] = None,
+    forced: bool = False,
+    conn: Optional[sqlite3.Connection] = None,
+) -> int:
+    """Append an HITL lifecycle outcome row (`approved`, `rejected`, `rolled_back`, `rebased`, `stale_base`, `rebase_conflict`).
+
+    When `conn` is supplied, inserts inside the caller's open SQLite transaction without committing or closing
+    so commit/rollback state transitions and outcome logging remain atomic and deadlock-free.
+    """
+    tx_id = int(tx["tx_id"] if "tx_id" in tx and "id" not in tx else tx["id"])
+    action_type = str(tx.get("action_type") or "modify")
+    target_file = str(tx.get("target_file") or "")
+    dest_file = tx.get("destination_file")
+    conv_id = _resolve_root_conversation_id(tx)
+    thread_id = tx.get("thread_id")
+    agent_id = tx.get("agent_id")
+    agent_role = tx.get("agent_role") or tx.get("agent_name")
+    clean_detail = (detail or "").strip() or None
+    forced_int = 1 if forced else 0
+
+    def _insert(active_conn: sqlite3.Connection) -> int:
+        cur = active_conn.cursor()
+        cur.execute(
+            '''
+            INSERT INTO hitl_outcomes (
+                tx_id, outcome, action_type, target_file, destination_file,
+                conversation_id, thread_id, agent_id, agent_role, detail, forced
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ''',
+            (
+                tx_id,
+                outcome,
+                action_type,
+                target_file,
+                dest_file,
+                conv_id,
+                thread_id,
+                agent_id,
+                agent_role,
+                clean_detail,
+                forced_int,
+            ),
+        )
+        return int(cur.lastrowid)
+
+    if conn is not None:
+        return _insert(conn)
+
+    local_conn = get_db_connection()
+    try:
+        row_id = _insert(local_conn)
+        local_conn.commit()
+        return row_id
+    except Exception:
+        local_conn.rollback()
+        raise
+    finally:
+        local_conn.close()
+
+
+# Signature: `(tx_id: int, reason: Optional[str] = None) -> Dict[str, Any]` atomically rejects a pending card and logs the outcome.
+def reject_transaction(tx_id: int, reason: Optional[str] = None) -> Dict[str, Any]:
+    """Mark a pending transaction `'rejected'`, save optional `rejection_reason`, and queue an HITL outcome notice."""
+    tx = _require_pending(tx_id)
+    clean_reason = (reason or "").strip() or None
+
+    conn = get_db_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            '''
+            UPDATE transactions
+            SET status = 'rejected', rejection_reason = ?, resolved_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            ''',
+            (clean_reason, tx_id),
+        )
+        record_hitl_outcome(tx, "rejected", detail=clean_reason, conn=conn)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+    return {
+        "tx_id": tx_id,
+        "target_file": tx["target_file"],
+        "destination_file": tx.get("destination_file"),
+        "reason": clean_reason,
+    }
+
+
+def get_undelivered_hitl_outcomes(conversation_id: str, limit: int = 25) -> List[Dict[str, Any]]:
+    """Return chronological (`id ASC`) undelivered HITL outcomes scoped to `conversation_id`."""
+    clean_conv = (conversation_id or "").strip()
+    if not clean_conv:
+        return []
+    safe_limit = max(1, min(int(limit), 100))
+    conn = get_db_connection()
+    try:
+        rows = conn.execute(
+            '''
+            SELECT * FROM hitl_outcomes
+            WHERE conversation_id = ? AND delivered_at IS NULL
+            ORDER BY id ASC
+            LIMIT ?
+            ''',
+            (clean_conv, safe_limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def mark_hitl_outcomes_delivered(outcome_ids: Sequence[int], run_id: Optional[str] = None) -> int:
+    """Stamp `delivered_at` and `delivered_run_id` on undelivered outcomes once an agent turn persists."""
+    clean_ids = [int(oid) for oid in outcome_ids if oid is not None]
+    if not clean_ids:
+        return 0
+    placeholders = ",".join("?" for _ in clean_ids)
+    conn = get_db_connection()
+    try:
+        cursor = conn.execute(
+            f'''
+            UPDATE hitl_outcomes
+            SET delivered_at = CURRENT_TIMESTAMP, delivered_run_id = ?
+            WHERE delivered_at IS NULL AND id IN ({placeholders})
+            ''',
+            (run_id, *clean_ids),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0)
+    finally:
+        conn.close()
+
+
+def reopen_hitl_outcomes_for_runs(run_ids: Sequence[str]) -> int:
+    """Clear delivery markers for outcomes consumed by reverted runs so the next turn still receives them."""
+    clean_runs = [str(rid).strip() for rid in run_ids if rid and str(rid).strip()]
+    if not clean_runs:
+        return 0
+    placeholders = ",".join("?" for _ in clean_runs)
+    conn = get_db_connection()
+    try:
+        cursor = conn.execute(
+            f'''
+            UPDATE hitl_outcomes
+            SET delivered_at = NULL, delivered_run_id = NULL
+            WHERE delivered_run_id IN ({placeholders})
+            ''',
+            tuple(clean_runs),
+        )
+        conn.commit()
+        return int(cursor.rowcount or 0)
+    finally:
+        conn.close()
+
+
+def get_hitl_outcomes(
+    conversation_id: Optional[str] = None,
+    status: Optional[str] = None,
+    only_undelivered: bool = False,
+    limit: int = 20,
+) -> List[Dict[str, Any]]:
+    """Query HITL lifecycle outcomes joined with current `transactions.status`, ordered newest-first."""
+    safe_limit = max(1, min(int(limit), 100))
+    clauses: List[str] = []
+    params: List[Any] = []
+
+    if conversation_id and conversation_id.strip():
+        clauses.append("o.conversation_id = ?")
+        params.append(conversation_id.strip())
+    if status and status.strip():
+        clauses.append("LOWER(o.outcome) = ?")
+        params.append(status.strip().lower())
+    if only_undelivered:
+        clauses.append("o.delivered_at IS NULL")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(safe_limit)
+
+    conn = get_db_connection()
+    try:
+        rows = conn.execute(
+            f'''
+            SELECT o.*, t.status AS tx_status
+            FROM hitl_outcomes o
+            LEFT JOIN transactions t ON t.id = o.tx_id
+            {where_sql}
+            ORDER BY o.id DESC
+            LIMIT ?
+            ''',
+            tuple(params),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def format_hitl_outcomes_notice(outcomes: Sequence[Dict[str, Any]], *, max_items: int = 25) -> str:
+    """Render a compact, plain-text `[HITL Outcomes Since Last Turn]` notice block for turn-start prompt injection."""
+    items = list(outcomes)[:max(1, int(max_items))]
+    if not items:
+        return ""
+
+    lines: List[str] = ["[HITL Outcomes Since Last Turn]"]
+    for item in items:
+        tx_id = item.get("tx_id")
+        outcome = str(item.get("outcome") or "unknown").upper()
+        action = str(item.get("action_type") or "modify")
+        target = str(item.get("target_file") or "")
+        dest = item.get("destination_file")
+        path_label = f"`{target}` -> `{dest}`" if dest else f"`{target}`"
+        forced_tag = " (forced)" if item.get("forced") else ""
+        detail = (item.get("detail") or "").strip()
+        # Keep individual detail clauses concise so bulk reviews never bloat the turn prompt
+        if detail and len(detail) > 280:
+            detail = detail[:277].rstrip() + "..."
+        detail_suffix = f" — {detail}" if detail else ""
+        lines.append(f"- Ticket #{tx_id} [{outcome}{forced_tag}] ({action}) {path_label}{detail_suffix}")
+
+    if len(outcomes) > len(items):
+        lines.append(f"- ... and {len(outcomes) - len(items)} more outcome(s). Call `get_hitl_outcomes` to inspect all.")
+
+    lines.append(
+        "Note: Only APPROVED changes landed on disk. Do not assume REJECTED, ROLLED_BACK, STALE_BASE, or REBASE_CONFLICT edits took effect; respect any rejection reasons above."
+    )
+    return "\n".join(lines)
+
+
 def cancel_pending_transactions_for_conversation(conversation_id: str) -> List[int]:
     """Cancels all staged pending transactions for a conversation thread.
     
@@ -642,8 +940,11 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                 reason = "the note was already deleted or moved after this deletion was staged"
             else:
                 reason = "the note was edited on disk after deletion was staged"
-            raise StaleBaseError(f"Stale base for Transaction #{tx_id}: {reason}.", current)
+            err_msg = f"Stale base for Transaction #{tx_id}: {reason}."
+            record_hitl_outcome(tx, "stale_base", detail=err_msg)
+            raise StaleBaseError(err_msg, current)
 
+        is_forced = bool(force and is_stale)
         conn = get_db_connection()
         try:
             cursor = conn.cursor()
@@ -657,7 +958,17 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
             revision_id = cursor.lastrowid
             if path.exists():
                 path.unlink()
-            cursor.execute("UPDATE transactions SET status = 'approved' WHERE id = ?", (tx_id,))
+            cursor.execute(
+                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (tx_id,),
+            )
+            record_hitl_outcome(
+                tx,
+                "approved",
+                detail="Deletion approved and applied to disk." if not is_forced else "Deletion force-approved over disk drift.",
+                forced=is_forced,
+                conn=conn,
+            )
             conn.commit()
         except Exception:
             conn.rollback()
@@ -665,7 +976,7 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
         finally:
             conn.close()
 
-        return {"revision_id": revision_id, "target_file": tx["target_file"], "forced": bool(force and is_stale)}
+        return {"revision_id": revision_id, "target_file": tx["target_file"], "forced": is_forced}
 
     elif action_type in ("move", "move_file"):
         src_path = _resolve_commit_path(tx["target_file"], root)
@@ -681,14 +992,15 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                 reason = "the source note was deleted or moved after this move was staged"
             else:
                 reason = "the source note was edited on disk after this move was staged"
-            raise StaleBaseError(f"Stale base for Transaction #{tx_id}: {reason}.", src_current)
+            err_msg = f"Stale base for Transaction #{tx_id}: {reason}."
+            record_hitl_outcome(tx, "stale_base", detail=err_msg)
+            raise StaleBaseError(err_msg, src_current)
 
         dst_current = _read_disk(dst_path)
         if dst_current is not None and not force:
-            raise StaleBaseError(
-                f"Stale base for Transaction #{tx_id}: a note now exists at destination '{dest_target}'.",
-                dst_current,
-            )
+            err_msg = f"Stale base for Transaction #{tx_id}: a note now exists at destination '{dest_target}'."
+            record_hitl_outcome(tx, "stale_base", detail=err_msg)
+            raise StaleBaseError(err_msg, dst_current)
 
         # Check if source is a binary file (e.g. PDF, images, audio)
         is_binary = False
@@ -699,6 +1011,7 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
             except UnicodeDecodeError:
                 is_binary = True
 
+        is_forced = bool(force and (is_src_stale or dst_current is not None))
         conn = get_db_connection()
         try:
             cursor = conn.cursor()
@@ -727,7 +1040,17 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                 if src_path.exists() and src_path.resolve() != dst_path.resolve():
                     src_path.unlink()
 
-            cursor.execute("UPDATE transactions SET status = 'approved' WHERE id = ?", (tx_id,))
+            cursor.execute(
+                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (tx_id,),
+            )
+            record_hitl_outcome(
+                tx,
+                "approved",
+                detail="Move approved and applied on disk." if not is_forced else "Move force-approved over disk drift.",
+                forced=is_forced,
+                conn=conn,
+            )
             conn.commit()
         except Exception:
             conn.rollback()
@@ -739,7 +1062,7 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
             "revision_id": revision_id,
             "target_file": tx["target_file"],
             "destination_file": dest_target,
-            "forced": bool(force and (is_src_stale or dst_current is not None)),
+            "forced": is_forced,
         }
 
     else:
@@ -755,8 +1078,11 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                 reason = "a note was created at this path after this edit was staged"
             else:
                 reason = "the note was edited on disk after this edit was staged"
-            raise StaleBaseError(f"Stale base for Transaction #{tx_id}: {reason}.", current)
+            err_msg = f"Stale base for Transaction #{tx_id}: {reason}."
+            record_hitl_outcome(tx, "stale_base", detail=err_msg)
+            raise StaleBaseError(err_msg, current)
 
+        is_forced = bool(force and is_stale)
         conn = get_db_connection()
         try:
             cursor = conn.cursor()
@@ -771,7 +1097,17 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
             revision_id = cursor.lastrowid
             # Phase 3: Mutate disk atomically, then flip status and commit the ledger in one SQLite transaction
             _atomic_write(path, tx["proposed_content"])
-            cursor.execute("UPDATE transactions SET status = 'approved' WHERE id = ?", (tx_id,))
+            cursor.execute(
+                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (tx_id,),
+            )
+            record_hitl_outcome(
+                tx,
+                "approved",
+                detail="Approved and written to disk." if not is_forced else "Force-approved over disk drift.",
+                forced=is_forced,
+                conn=conn,
+            )
             conn.commit()
         except Exception:
             # conn.rollback(): Discards the uncommitted snapshot row if the disk write (or status update) failed
@@ -780,7 +1116,7 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
         finally:
             conn.close()
 
-        return {"revision_id": revision_id, "target_file": tx["target_file"], "forced": bool(force and is_stale)}
+        return {"revision_id": revision_id, "target_file": tx["target_file"], "forced": is_forced}
 
 
 def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str, Any]:
@@ -811,6 +1147,12 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
 
         tx = get_transaction(tx_id)
         action_type = tx.get("action_type") if tx else None
+        outcome_tx = tx or {
+            "tx_id": rev["tx_id"],
+            "action_type": action_type or "modify",
+            "target_file": rev["target_file"],
+            "destination_file": rev.get("destination_file"),
+        }
 
         # Case 1: Rollback atomic file move
         if action_type in ("move", "move_file") or rev.get("destination_file") is not None:
@@ -821,17 +1163,17 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
             current_dst = _read_disk(dst_path)
             drifted_dst = not _content_matches(current_dst, rev["applied_content"])
             if drifted_dst and not force:
-                raise StaleBaseError(
-                    f"Cannot roll back Transaction #{tx_id}: destination note changed after approval.",
-                    current_dst,
-                )
+                err_msg = f"Cannot roll back Transaction #{tx_id}: destination note changed after approval."
+                record_hitl_outcome(outcome_tx, "stale_base", detail=err_msg, conn=conn)
+                conn.commit()
+                raise StaleBaseError(err_msg, current_dst)
 
             current_src = _read_disk(src_path)
             if current_src is not None and not force:
-                raise StaleBaseError(
-                    f"Cannot roll back Transaction #{tx_id}: a note now exists at original source path '{rev['target_file']}'.",
-                    current_src,
-                )
+                err_msg = f"Cannot roll back Transaction #{tx_id}: a note now exists at original source path '{rev['target_file']}'."
+                record_hitl_outcome(outcome_tx, "stale_base", detail=err_msg, conn=conn)
+                conn.commit()
+                raise StaleBaseError(err_msg, current_src)
 
             # Detect if destination is a binary file
             is_binary = False
@@ -853,6 +1195,7 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
                 if orig_ctime_ns is not None:
                     _set_windows_creation_time_ns(src_path, orig_ctime_ns)
 
+            is_forced = bool(force and (drifted_dst or current_src is not None))
             cursor.execute(
                 '''
                 UPDATE revisions
@@ -861,13 +1204,23 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
                 ''',
                 (current_dst if drifted_dst else None, rev["id"]),
             )
-            cursor.execute("UPDATE transactions SET status = 'rolled_back' WHERE id = ?", (tx_id,))
+            cursor.execute(
+                "UPDATE transactions SET status = 'rolled_back', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (tx_id,),
+            )
+            record_hitl_outcome(
+                outcome_tx,
+                "rolled_back",
+                detail="Move rolled back; note restored to original source path.",
+                forced=is_forced,
+                conn=conn,
+            )
             conn.commit()
             return {
                 "revision_id": rev["id"],
                 "target_file": rev["target_file"],
                 "destination_file": dst_dest,
-                "forced": bool(force and (drifted_dst or current_src is not None)),
+                "forced": is_forced,
             }
 
         # Case 2: Rollback file deletion (restores deleted note from prior_content)
@@ -877,13 +1230,14 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
             # For deletion, current is expected to be None (absent from disk)
             drifted = current is not None
             if drifted and not force:
-                raise StaleBaseError(
-                    f"Cannot roll back Transaction #{tx_id}: a note was created at this path after deletion.",
-                    current,
-                )
+                err_msg = f"Cannot roll back Transaction #{tx_id}: a note was created at this path after deletion."
+                record_hitl_outcome(outcome_tx, "stale_base", detail=err_msg, conn=conn)
+                conn.commit()
+                raise StaleBaseError(err_msg, current)
 
             _atomic_write(path, rev["prior_content"] or "")
 
+            is_forced = bool(force and drifted)
             cursor.execute(
                 '''
                 UPDATE revisions
@@ -892,9 +1246,19 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
                 ''',
                 (current if drifted else None, rev["id"]),
             )
-            cursor.execute("UPDATE transactions SET status = 'rolled_back' WHERE id = ?", (tx_id,))
+            cursor.execute(
+                "UPDATE transactions SET status = 'rolled_back', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (tx_id,),
+            )
+            record_hitl_outcome(
+                outcome_tx,
+                "rolled_back",
+                detail="Deletion rolled back; deleted note restored from snapshot.",
+                forced=is_forced,
+                conn=conn,
+            )
             conn.commit()
-            return {"revision_id": rev["id"], "target_file": rev["target_file"], "forced": bool(force and drifted)}
+            return {"revision_id": rev["id"], "target_file": rev["target_file"], "forced": is_forced}
 
         # Case 3: Standard modify / create rollback
         else:
@@ -902,11 +1266,13 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
             current = _read_disk(path)
             drifted = not _content_matches(current, rev["applied_content"])
             if drifted and not force:
-                raise StaleBaseError(
+                err_msg = (
                     f"Cannot roll back Transaction #{tx_id}: the note changed after approval "
-                    f"(rolling back would erase those newer edits).",
-                    current,
+                    f"(rolling back would erase those newer edits)."
                 )
+                record_hitl_outcome(outcome_tx, "stale_base", detail=err_msg, conn=conn)
+                conn.commit()
+                raise StaleBaseError(err_msg, current)
 
             # Restore: NULL prior_content means the approval created the file, so undo = delete it
             if rev["prior_content"] is None:
@@ -915,6 +1281,7 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
             else:
                 _atomic_write(path, rev["prior_content"])
 
+            is_forced = bool(force and drifted)
             cursor.execute(
                 '''
                 UPDATE revisions
@@ -923,9 +1290,19 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
                 ''',
                 (current if drifted else None, rev["id"]),
             )
-            cursor.execute("UPDATE transactions SET status = 'rolled_back' WHERE id = ?", (tx_id,))
+            cursor.execute(
+                "UPDATE transactions SET status = 'rolled_back', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (tx_id,),
+            )
+            record_hitl_outcome(
+                outcome_tx,
+                "rolled_back",
+                detail="Previously approved change was rolled back to prior snapshot.",
+                forced=is_forced,
+                conn=conn,
+            )
             conn.commit()
-            return {"revision_id": rev["id"], "target_file": rev["target_file"], "forced": bool(force and drifted)}
+            return {"revision_id": rev["id"], "target_file": rev["target_file"], "forced": is_forced}
     finally:
         conn.close()
 
@@ -999,7 +1376,10 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
         if _content_matches(current, tx["original_content"]):
             return {"rebased": False, "message": "Already based on current disk content"}
         if current is None:
-            raise MergeConflictError("The note no longer exists on disk; reject this edit or force-approve.")
+            err_msg = "The note no longer exists on disk; reject this edit or force-approve."
+            record_hitl_outcome(tx, "rebase_conflict", detail=err_msg)
+            raise MergeConflictError(err_msg)
+        rebase_msg = "Rebased deletion baseline onto current disk content"
         conn = get_db_connection()
         try:
             conn.execute(
@@ -1014,10 +1394,11 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
                     tx_id,
                 ),
             )
+            record_hitl_outcome(tx, "rebased", detail=rebase_msg, conn=conn)
             conn.commit()
         finally:
             conn.close()
-        return {"rebased": True, "message": "Rebased deletion baseline onto current disk content"}
+        return {"rebased": True, "message": rebase_msg}
 
     path = _resolve_commit_path(tx["target_file"], root)
     current = _read_disk(path)
@@ -1025,9 +1406,13 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
     if _content_matches(current, tx["original_content"]):
         return {"rebased": False, "message": "Already based on current disk content"}
     if current is None:
-        raise MergeConflictError("The note no longer exists on disk; reject this edit or force-approve to recreate it.")
+        err_msg = "The note no longer exists on disk; reject this edit or force-approve to recreate it."
+        record_hitl_outcome(tx, "rebase_conflict", detail=err_msg)
+        raise MergeConflictError(err_msg)
     if tx["original_content"] is None:
-        raise MergeConflictError("A note now exists at this path; the staged 'create' cannot be merged into it.")
+        err_msg = "A note now exists at this path; the staged 'create' cannot be merged into it."
+        record_hitl_outcome(tx, "rebase_conflict", detail=err_msg)
+        raise MergeConflictError(err_msg)
 
     # Normalize EOLs first so CRLF-vs-LF differences never surface as phantom line conflicts
     merged = three_way_merge(
@@ -1036,10 +1421,11 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
         _normalize_eol(tx["proposed_content"]),
     )
     if merged is None:
-        raise MergeConflictError(
-            "Your edits and the agent's edits touch the same lines; reject and re-run the agent, or force-approve."
-        )
+        err_msg = "Your edits and the agent's edits touch the same lines; reject and re-run the agent, or force-approve."
+        record_hitl_outcome(tx, "rebase_conflict", detail=err_msg)
+        raise MergeConflictError(err_msg)
 
+    rebase_msg = "Rebased onto current disk content"
     conn = get_db_connection()
     try:
         conn.execute(
@@ -1055,10 +1441,11 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
                 tx_id,
             ),
         )
+        record_hitl_outcome(tx, "rebased", detail=rebase_msg, conn=conn)
         conn.commit()
     finally:
         conn.close()
-    return {"rebased": True, "message": "Rebased onto current disk content"}
+    return {"rebased": True, "message": rebase_msg}
 
 
 def get_recent_revisions(limit: int = 20) -> List[Dict[str, Any]]:

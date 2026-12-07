@@ -86,7 +86,7 @@ _Systemic foundations for mental clarity, resilience, long-term vision, and dail
 
 
 ## 2.3. Psych
-- **[[Therapy Intake Summary]]**
+- **[[CBT Achievements List]]:** Living record of verified accomplishments for wake and lunch CBT reviews.
 - **Profiles & Core Architecture:**
 	- **[[Profile & Maintenance - Job Search & Cognitive Load]]:** Master framework for ego-syntonic depression (BA + CBT thought records), OCD covert loops, ADHD stimulant calibration, and domestic boundaries.
 	- **[[Profile & Maintenance - Neuro-Sensory Conflict]]:** OCD developmental cascade, approach-avoidance dynamics, sensory regulation, and clinical status.
@@ -372,6 +372,7 @@ _The Content Log & Reference_
 	- **[[Concept - Cognitive Impedance Matching & AI System Coupling]]**
 	- **[[Concept - Unified Content-Addressed State and Telemetry in Agent Systems]]:** Stateless graph execution over canonical SQLite thread state, SHA-256 deduplicated context manifests, and reference-counted telemetry GC.
 	- **[[Concept - Long-Horizon Conversation Compaction & Context Hygiene]]:** Balancing KV prompt-cache integrity against context rot across turn-boundary tool-result elision (`C4`), non-destructive checkpoint compaction, and thread rollover handoffs.
+	- **[[Concept - Vault Change Provenance & Diff Summarization]]:** Three-phase change tracking uniting `mtime` + `hitl.db` provenance, bounded `git_inspector` diffs, filtered `ultralow` digest subagents, and long-term civilian SQLite CDC (`nexus.db`).
 #### Agent Tool Use & Integration (The "Hands")
 - **[[Function Calling & Structured Outputs]]:** The foundational bridge between LLMs and code execution (JSON schema enforcement).
 - **[[Concept - Decision Models]]:** Non-autoregressive closed-set evaluation, low-latency intent routing, and agent control planes.

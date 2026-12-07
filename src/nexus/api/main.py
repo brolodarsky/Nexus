@@ -13,6 +13,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from nexus.api.routers import agents, browser, chat_branches, hitl, tools, vault
 from nexus.api.security import HostValidationMiddleware, get_or_create_api_token, verify_api_token
 from nexus.core.config import warn_if_langsmith_enabled
+from nexus.core.logger import logger
+from nexus.core.run_logger import reconcile_interrupted_runs
 from nexus.shared_tools.telegram_bridge import (
     get_telegram_bridge_status,
     start_telegram_poller,
@@ -27,6 +29,17 @@ async def lifespan(app: FastAPI):
     # Ensure `.secrets/api_token` exists before serving authenticated requests and warn if LangSmith is opted in
     get_or_create_api_token()
     warn_if_langsmith_enabled()
+    # Reconcile any orphaned `status='running'` runs left behind by a prior server reload/crash
+    try:
+        reconciled = reconcile_interrupted_runs()
+        if reconciled:
+            recovered_count = sum(1 for item in reconciled if item.get("recovered_message_id") is not None)
+            logger.info(
+                f"Reconciled {len(reconciled)} interrupted run(s) on startup "
+                f"({recovered_count} stranded chat turn(s) recovered)."
+            )
+    except Exception as exc:
+        logger.warning(f"Failed to reconcile interrupted runs on startup: {exc}")
     await start_telegram_poller()
     try:
         yield

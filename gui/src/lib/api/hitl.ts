@@ -21,6 +21,28 @@ export interface Transaction {
   thread_id?: string | null;       // LangGraph checkpointer or subagent thread ID (e.g. "<conv_id>:subagent-1")
   agent_id?: string | null;        // Machine identifier of the executing agent ("nexus" | "subagent-1")
   agent_role?: string | null;      // Human-readable role ("Commander (strong)" | "Subagent #1 (low)")
+  rejection_reason?: string | null; // Optional human feedback attached when rejecting the card
+  resolved_at?: string | null;      // ISO-8601 UTC timestamp when approved, rejected, or rolled back
+}
+
+// Asynchronous HITL lifecycle event row recorded in `hitl_outcomes` for agent feedback
+export interface HitlOutcome {
+  id: number;                      // Primary key in hitl_outcomes
+  tx_id: number;                   // Foreign transaction ID in transactions
+  outcome: string;                 // "approved" | "rejected" | "rolled_back" | "rebased" | "stale_base" | "rebase_conflict"
+  action_type: string;             // Action type ("modify" | "create" | "move" | "delete")
+  target_file: string;             // Vault-relative target path (or source path for moves)
+  destination_file?: string | null;
+  conversation_id?: string | null;
+  thread_id?: string | null;
+  agent_id?: string | null;
+  agent_role?: string | null;
+  detail?: string | null;          // Optional rejection reason or conflict/commit summary
+  forced: number;                  // 1 if force-overridden over disk drift, else 0
+  created_at: string;
+  delivered_at?: string | null;    // NULL until an agent turn consumes and persists this notice
+  delivered_run_id?: string | null;
+  tx_status?: string | null;       // Current joined status from transactions
 }
 
 // Structured 409 body returned when approve/rollback/rebase hits a commit-integrity conflict
@@ -74,9 +96,35 @@ export async function approveHitl(id: number, force = false): Promise<HitlCommit
   return apiFetch<HitlCommitResult>(`/api/hitl/${id}/approve${force ? "?force=true" : ""}`, { method: "POST" });
 }
 
-// Discards a pending transaction without applying changes to disk
-export async function rejectHitl(id: number): Promise<{ status: string; message: string }> {
-  return apiFetch<{ status: string; message: string }>(`/api/hitl/${id}/reject`, { method: "POST" });
+// Discards a pending transaction without applying changes to disk, optionally recording a rejection reason for the agent
+export async function rejectHitl(
+  id: number,
+  reason?: string,
+): Promise<{ status: string; message: string; reason?: string | null }> {
+  const trimmed = reason?.trim();
+  return apiFetch<{ status: string; message: string; reason?: string | null }>(
+    `/api/hitl/${id}/reject`,
+    trimmed
+      ? { method: "POST", body: JSON.stringify({ reason: trimmed }) }
+      : { method: "POST" },
+  );
+}
+
+// Queries recent HITL lifecycle outcomes (approved, rejected, rolled_back, rebased, stale_base, rebase_conflict)
+export async function getHitlOutcomes(params?: {
+  conversation_id?: string;
+  status?: string;
+  only_undelivered?: boolean;
+  limit?: number;
+}): Promise<HitlOutcome[]> {
+  // URLSearchParams: Safely encodes optional query parameters without trailing `?` when empty
+  const search = new URLSearchParams();
+  if (params?.conversation_id) search.set("conversation_id", params.conversation_id);
+  if (params?.status) search.set("status", params.status);
+  if (params?.only_undelivered) search.set("only_undelivered", "true");
+  if (params?.limit !== undefined) search.set("limit", String(params.limit));
+  const qs = search.toString();
+  return apiFetch<HitlOutcome[]>(`/api/hitl/outcomes${qs ? `?${qs}` : ""}`);
 }
 
 // Restores an approved note to its pre-approval snapshot (409 if edited since approval unless force=true)

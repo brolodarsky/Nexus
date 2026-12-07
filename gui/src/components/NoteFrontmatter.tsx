@@ -33,6 +33,62 @@ export interface NoteFrontmatterProps {
   className?: string;                         // Optional extra CSS classes for layout adjustment
 }
 
+// SplitNoteFrontmatterResult: Result object returned by `splitNoteFrontmatter()`
+// - cleanContent: full note text with any leading UTF-8 BOM or agent-tool wrapper headers removed
+// - frontmatterRaw: extracted YAML block between top-level `---` fences (or `null` when absent)
+// - markdownBody: note body following the closing `---` fence (or full `cleanContent` when no frontmatter exists)
+export interface SplitNoteFrontmatterResult {
+  cleanContent: string;
+  frontmatterRaw: string | null;
+  markdownBody: string;
+}
+
+/**
+ * splitNoteFrontmatter — Normalizes a Vault note string and extracts its top-level YAML frontmatter.
+ *
+ * Why this exists:
+ * 1. Strips leading UTF-8 BOM (`\uFEFF`) so `---` fences match cleanly at character 0.
+ * 2. Defensively strips agent-tool headers (`--- File: ... ---` and immediately following
+ *    `[Description: ...]` / `[Context: ...]` banner lines) ONLY when `--- File:` is present,
+ *    never touching legitimate note bodies that start with `[Description:...` on their own.
+ * 3. Extracts YAML frontmatter delimited by `---` fences (including closing `---` at EOF).
+ */
+export function splitNoteFrontmatter(rawContent: string): SplitNoteFrontmatterResult {
+  if (!rawContent) {
+    return { cleanContent: "", frontmatterRaw: null, markdownBody: "" };
+  }
+
+  // Strip leading UTF-8 BOM if present on disk
+  let cleanContent = rawContent.replace(/^\uFEFF/, "");
+
+  // Only strip `[Description: ...]` / `[Context: ...]` tool banners when preceded by a `--- File: ... ---` header
+  const fileHeaderMatch = cleanContent.match(/^---\s*File:[^\n]*---\r?\n/i);
+  if (fileHeaderMatch) {
+    cleanContent = cleanContent.slice(fileHeaderMatch[0].length);
+    const toolBannerRe = /^\[(?:Description|Context):[^\n]*\]\r?\n/;
+    while (toolBannerRe.test(cleanContent)) {
+      cleanContent = cleanContent.replace(toolBannerRe, "");
+    }
+    cleanContent = cleanContent.replace(/^(?:\r?\n)+/, "");
+  }
+
+  // Match YAML frontmatter block (`--- ... ---`), allowing optional trailing horizontal whitespace and EOF
+  const fmMatch = cleanContent.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
+  if (fmMatch) {
+    return {
+      cleanContent,
+      frontmatterRaw: fmMatch[1],
+      markdownBody: cleanContent.slice(fmMatch[0].length),
+    };
+  }
+
+  return {
+    cleanContent,
+    frontmatterRaw: null,
+    markdownBody: cleanContent,
+  };
+}
+
 /**
  * parseYamlFrontmatter — Deterministic zero-dependency parser for Obsidian YAML frontmatter.
  * Handles strings, numbers, booleans, inline flow arrays (`[a, b]`), indented block lists (`- item`),
@@ -54,14 +110,14 @@ export function parseYamlFrontmatter(raw: string): ParsedFrontmatter {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
 
-    // Case 1: Indented bullet item under a parent list key (e.g. `  - "Rule 1"`)
-    const listMatch = line.match(/^\s+-\s*(.*)$/);
+    // Case 1: Bullet item under a parent list key (supports both 0-indent `- item` and indented `  - "Rule 1"`)
+    const listMatch = line.match(/^\s*-(?:\s+(.*)|[ \t]*)$/);
     if (listMatch && currentKey) {
       if (!currentList) {
         currentList = [];
         result[currentKey] = currentList;
       }
-      let val = listMatch[1].trim();
+      let val = (listMatch[1] ?? "").trim();
       // Strip outer enclosing double or single quotes
       if (
         (val.startsWith('"') && val.endsWith('"')) ||

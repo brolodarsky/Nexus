@@ -56,7 +56,13 @@ const { getListItemCopyPrefix, serializeFragmentToPlainText } = mod.exports;
 
 // Lightweight DOM node stubs matching the subset of DOM APIs used by the helpers
 function makeText(value) {
-  return { nodeType: 3, nodeValue: value, childNodes: [] };
+  return { nodeType: 3, nodeValue: value, childNodes: [], previousSibling: null };
+}
+
+function linkSiblings(nodes) {
+  for (let i = 0; i < nodes.length; i++) {
+    nodes[i].previousSibling = i > 0 ? nodes[i - 1] : null;
+  }
 }
 
 function makeEl(tagName, { attrs = {}, dataset = {}, classes = [], start, type, checked, children = [] } = {}) {
@@ -72,6 +78,7 @@ function makeEl(tagName, { attrs = {}, dataset = {}, classes = [], start, type, 
     childNodes: [],
     children: [],
     parentElement: null,
+    previousSibling: null,
     get textContent() {
       return el.childNodes.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join("");
     },
@@ -95,10 +102,12 @@ function makeEl(tagName, { attrs = {}, dataset = {}, classes = [], start, type, 
       el.children.push(child);
     }
   }
+  linkSiblings(el.childNodes);
   return el;
 }
 
 function makeFragment(children) {
+  linkSiblings(children);
   return {
     nodeType: 11,
     childNodes: children,
@@ -203,6 +212,23 @@ const fragTasks = makeFragment([
 assert.strictEqual(
   serializeFragmentToPlainText(fragTasks),
   "- [ ] Todo\n- [x] Done"
+);
+
+// 5. `<br />` followed by mdast-util-to-hast's formatting "\n" text node must serialize as a single newline
+const fragBrNewline = makeFragment([
+  makeEl("ol", {
+    children: [
+      makeEl("li", {
+        dataset: { copyPrefix: "1. " },
+        children: [makeText("Line A"), makeEl("br"), makeText("\nLine B")],
+      }),
+    ],
+  }),
+]);
+
+assert.strictEqual(
+  serializeFragmentToPlainText(fragBrNewline),
+  "1. Line A\nLine B"
 );
 
 console.log("test_markdown_list_copy.js: all assertions passed.");
