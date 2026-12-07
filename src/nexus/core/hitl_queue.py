@@ -1,4 +1,5 @@
 import ctypes
+from contextlib import contextmanager
 import sqlite3
 import json
 # difflib: Stdlib sequence differ; SequenceMatcher yields line-level edit opcodes used by the 3-way rebase merge
@@ -124,118 +125,129 @@ def _normalize_target_file(target_file: str) -> str:
     return clean
 
 
+# @contextmanager: turns a generator into a `with`-statement resource guard that commits cleanly,
+# rolls back uncommitted transactions on exceptions, and always closes the SQLite handle on exit.
+@contextmanager
 def get_db_connection():
-    """Opens a SQLite connection to `hitl.db` with dictionary row access and WAL concurrency mode.
+    """Yield a WAL-configured SQLite connection to `hitl.db`, committing on clean exit and always closing.
 
     Write-Ahead Logging (WAL) ensures concurrent agent tool calls staging proposals do not block
-    human review queries in the Control Panel or background approval checks.
+    human review queries in the Control Panel or background approval checks, while deterministic
+    `finally: conn.close()` prevents open file handles from leaking across raised errors on Windows.
     """
     # timeout=30.0: Waits up to 30 seconds for pending transactions or snapshot rollbacks to settle
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=30000;")
     conn.row_factory = sqlite3.Row
-    return conn
+    try:
+        yield conn
+        if conn.in_transaction:
+            conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS transactions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            agent_name TEXT NOT NULL,
-            action_type TEXT NOT NULL,
-            target_file TEXT NOT NULL,
-            original_content TEXT,
-            proposed_content TEXT NOT NULL,
-            reasoning TEXT,
-            status TEXT DEFAULT 'pending',
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            conversation_id TEXT,
-            thread_id TEXT,
-            agent_id TEXT,
-            agent_role TEXT,
-            destination_file TEXT
-        )
-    ''')
-    # Idempotent schema migration: add provenance, destination_file, rejection_reason, and resolved_at columns
-    cursor.execute("PRAGMA table_info(transactions)")
-    existing_cols = {row["name"] for row in cursor.fetchall()}
-    for col_name, col_type in (
-        ("conversation_id", "TEXT"),
-        ("thread_id", "TEXT"),
-        ("agent_id", "TEXT"),
-        ("agent_role", "TEXT"),
-        ("destination_file", "TEXT"),
-        ("rejection_reason", "TEXT"),
-        ("resolved_at", "TIMESTAMP"),
-    ):
-        if col_name not in existing_cols:
-            cursor.execute(f"ALTER TABLE transactions ADD COLUMN {col_name} {col_type}")
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_name TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                target_file TEXT NOT NULL,
+                original_content TEXT,
+                proposed_content TEXT NOT NULL,
+                reasoning TEXT,
+                status TEXT DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                conversation_id TEXT,
+                thread_id TEXT,
+                agent_id TEXT,
+                agent_role TEXT,
+                destination_file TEXT
+            )
+        ''')
+        # Idempotent schema migration: add provenance, destination_file, rejection_reason, and resolved_at columns
+        cursor.execute("PRAGMA table_info(transactions)")
+        existing_cols = {row["name"] for row in cursor.fetchall()}
+        for col_name, col_type in (
+            ("conversation_id", "TEXT"),
+            ("thread_id", "TEXT"),
+            ("agent_id", "TEXT"),
+            ("agent_role", "TEXT"),
+            ("destination_file", "TEXT"),
+            ("rejection_reason", "TEXT"),
+            ("resolved_at", "TIMESTAMP"),
+        ):
+            if col_name not in existing_cols:
+                cursor.execute(f"ALTER TABLE transactions ADD COLUMN {col_name} {col_type}")
 
-    # revisions: Pre-commit snapshot ledger enabling one-click rollback of approved transactions.
-    #   prior_content NULL      -> file did not exist before approval (rollback deletes it)
-    #   applied_content         -> exact text written on approval (rollback refuses if disk drifted, unless forced)
-    #   overwritten_content     -> text clobbered by a *forced* rollback, kept so even that action is recoverable
-    #   destination_file        -> target destination path for atomic file move transactions
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS revisions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tx_id INTEGER NOT NULL,
-            target_file TEXT NOT NULL,
-            prior_content TEXT,
-            applied_content TEXT NOT NULL,
-            rolled_back INTEGER DEFAULT 0,
-            overwritten_content TEXT,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            rolled_back_at TIMESTAMP,
-            destination_file TEXT
-        )
-    ''')
-    cursor.execute("PRAGMA table_info(revisions)")
-    existing_rev_cols = {row["name"] for row in cursor.fetchall()}
-    for col_name in ("destination_file",):
-        if col_name not in existing_rev_cols:
-            cursor.execute(f"ALTER TABLE revisions ADD COLUMN {col_name} TEXT")
+        # revisions: Pre-commit snapshot ledger enabling one-click rollback of approved transactions.
+        #   prior_content NULL      -> file did not exist before approval (rollback deletes it)
+        #   applied_content         -> exact text written on approval (rollback refuses if disk drifted, unless forced)
+        #   overwritten_content     -> text clobbered by a *forced* rollback, kept so even that action is recoverable
+        #   destination_file        -> target destination path for atomic file move transactions
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tx_id INTEGER NOT NULL,
+                target_file TEXT NOT NULL,
+                prior_content TEXT,
+                applied_content TEXT NOT NULL,
+                rolled_back INTEGER DEFAULT 0,
+                overwritten_content TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                rolled_back_at TIMESTAMP,
+                destination_file TEXT
+            )
+        ''')
+        cursor.execute("PRAGMA table_info(revisions)")
+        existing_rev_cols = {row["name"] for row in cursor.fetchall()}
+        for col_name in ("destination_file",):
+            if col_name not in existing_rev_cols:
+                cursor.execute(f"ALTER TABLE revisions ADD COLUMN {col_name} TEXT")
 
-    # hitl_outcomes: Asynchronous HITL lifecycle event ledger feeding review outcomes back to originating agents.
-    #   outcome           -> 'approved' | 'rejected' | 'rolled_back' | 'rebased' | 'stale_base' | 'rebase_conflict'
-    #   delivered_at      -> NULL while unread; stamped once the originating conversation persists a turn consuming it
-    #   delivered_run_id  -> links delivery to `runs.run_id` so Stop/Revert can reopen notices if that turn is undone
-    cursor.execute('''
-        CREATE TABLE IF NOT EXISTS hitl_outcomes (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            tx_id INTEGER NOT NULL,
-            outcome TEXT NOT NULL,
-            action_type TEXT NOT NULL,
-            target_file TEXT NOT NULL,
-            destination_file TEXT,
-            conversation_id TEXT,
-            thread_id TEXT,
-            agent_id TEXT,
-            agent_role TEXT,
-            detail TEXT,
-            forced INTEGER DEFAULT 0,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            delivered_at TIMESTAMP,
-            delivered_run_id TEXT
+        # hitl_outcomes: Asynchronous HITL lifecycle event ledger feeding review outcomes back to originating agents.
+        #   outcome           -> 'approved' | 'rejected' | 'rolled_back' | 'rebased' | 'stale_base' | 'rebase_conflict'
+        #   delivered_at      -> NULL while unread; stamped once the originating conversation persists a turn consuming it
+        #   delivered_run_id  -> links delivery to `runs.run_id` so Stop/Revert can reopen notices if that turn is undone
+        cursor.execute('''
+            CREATE TABLE IF NOT EXISTS hitl_outcomes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tx_id INTEGER NOT NULL,
+                outcome TEXT NOT NULL,
+                action_type TEXT NOT NULL,
+                target_file TEXT NOT NULL,
+                destination_file TEXT,
+                conversation_id TEXT,
+                thread_id TEXT,
+                agent_id TEXT,
+                agent_role TEXT,
+                detail TEXT,
+                forced INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                delivered_at TIMESTAMP,
+                delivered_run_id TEXT
+            )
+        ''')
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_conv_undelivered "
+            "ON hitl_outcomes (conversation_id, delivered_at, id)"
         )
-    ''')
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_conv_undelivered "
-        "ON hitl_outcomes (conversation_id, delivered_at, id)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_delivered_run "
-        "ON hitl_outcomes (delivered_run_id)"
-    )
-    cursor.execute(
-        "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_tx_id "
-        "ON hitl_outcomes (tx_id, id DESC)"
-    )
-    conn.commit()
-    conn.close()
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_delivered_run "
+            "ON hitl_outcomes (delivered_run_id)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_tx_id "
+            "ON hitl_outcomes (tx_id, id DESC)"
+        )
 
 
 def get_pending_for_file(target_file: str) -> Optional[Dict[str, Any]]:
@@ -249,41 +261,40 @@ def get_pending_for_file(target_file: str) -> Optional[Dict[str, Any]]:
     creating conflicting duplicate transactions for the same note.
     """
     norm_target = _normalize_target_file(target_file)
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        '''
-        SELECT * FROM transactions
-        WHERE status = 'pending' AND (
-            REPLACE(target_file, '\\', '/') = ?
-            OR (destination_file IS NOT NULL AND REPLACE(destination_file, '\\', '/') = ?)
-        )
-        ORDER BY id DESC
-        LIMIT 1
-        ''',
-        (norm_target, norm_target),
-    )
-    row = cursor.fetchone()
-    if row is None and "/" not in (target_file or "").strip().replace("\\", "/").lstrip("/"):
-        # Fallback: match unique filename suffix (e.g., `read_file("Plan.md")` or newly staged Event note)
-        basename = (target_file or "").strip()
-        if not basename.endswith(".md") and "." not in basename:
-            basename += ".md"
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
         cursor.execute(
             '''
             SELECT * FROM transactions
             WHERE status = 'pending' AND (
-                REPLACE(target_file, '\\', '/') LIKE ?
-                OR (destination_file IS NOT NULL AND REPLACE(destination_file, '\\', '/') LIKE ?)
+                REPLACE(target_file, '\\', '/') = ?
+                OR (destination_file IS NOT NULL AND REPLACE(destination_file, '\\', '/') = ?)
             )
             ORDER BY id DESC
             LIMIT 1
             ''',
-            (f"%/{basename}", f"%/{basename}"),
+            (norm_target, norm_target),
         )
         row = cursor.fetchone()
-    conn.close()
-    return dict(row) if row else None
+        if row is None and "/" not in (target_file or "").strip().replace("\\", "/").lstrip("/"):
+            # Fallback: match unique filename suffix (e.g., `read_file("Plan.md")` or newly staged Event note)
+            basename = (target_file or "").strip()
+            if not basename.endswith(".md") and "." not in basename:
+                basename += ".md"
+            cursor.execute(
+                '''
+                SELECT * FROM transactions
+                WHERE status = 'pending' AND (
+                    REPLACE(target_file, '\\', '/') LIKE ?
+                    OR (destination_file IS NOT NULL AND REPLACE(destination_file, '\\', '/') LIKE ?)
+                )
+                ORDER BY id DESC
+                LIMIT 1
+                ''',
+                (f"%/{basename}", f"%/{basename}"),
+            )
+            row = cursor.fetchone()
+        return dict(row) if row else None
 
 
 def _merge_reasoning(existing_reasoning: Optional[str], new_reasoning: Optional[str]) -> str:
@@ -338,140 +349,130 @@ def add_transaction(
     norm_target = _normalize_target_file(target_file)
     norm_dest = _normalize_target_file(destination_file) if destination_file else None
     with get_file_mutation_lock(norm_target):
-        conn = get_db_connection()
-        cursor = conn.cursor()
-
-        cursor.execute(
-            '''
-            SELECT * FROM transactions
-            WHERE status = 'pending' AND REPLACE(target_file, '\\', '/') = ?
-            ORDER BY id ASC
-            ''',
-            (norm_target,),
-        )
-        existing_rows = [dict(r) for r in cursor.fetchall()]
-
-        if existing_rows:
-            oldest = existing_rows[0]
-            newest = existing_rows[-1]
-            tx_id = int(newest["id"])
-
-            # Explicit move or delete takes precedence; otherwise preserve earliest pending 'create'
-            if action_type in ("delete", "delete_file", "move", "move_file"):
-                baseline_action = action_type
-            elif oldest["action_type"] == "create":
-                baseline_action = "create"
-            else:
-                baseline_action = action_type
-            baseline_original = oldest["original_content"] if oldest["original_content"] is not None else original_content
-
-            combined_reasoning = oldest.get("reasoning") or ""
-            for row in existing_rows[1:]:
-                combined_reasoning = _merge_reasoning(combined_reasoning, row.get("reasoning"))
-            combined_reasoning = _merge_reasoning(combined_reasoning, reasoning)
-
-            merged_convo_id = eff_convo_id or newest.get("conversation_id") or oldest.get("conversation_id")
-            merged_thread_id = eff_thread_id or newest.get("thread_id") or oldest.get("thread_id")
-            merged_agent_id = eff_agent_id or newest.get("agent_id") or oldest.get("agent_id")
-            merged_agent_role = eff_agent_role or newest.get("agent_role") or oldest.get("agent_role")
-            merged_dest = norm_dest or newest.get("destination_file")
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
 
             cursor.execute(
                 '''
-                UPDATE transactions
-                SET agent_name = ?,
-                    action_type = ?,
-                    target_file = ?,
-                    original_content = ?,
-                    proposed_content = ?,
-                    reasoning = ?,
-                    conversation_id = ?,
-                    thread_id = ?,
-                    agent_id = ?,
-                    agent_role = ?,
-                    destination_file = ?,
-                    created_at = CURRENT_TIMESTAMP
-                WHERE id = ?
+                SELECT * FROM transactions
+                WHERE status = 'pending' AND REPLACE(target_file, '\\', '/') = ?
+                ORDER BY id ASC
+                ''',
+                (norm_target,),
+            )
+            existing_rows = [dict(r) for r in cursor.fetchall()]
+
+            if existing_rows:
+                oldest = existing_rows[0]
+                newest = existing_rows[-1]
+                tx_id = int(newest["id"])
+
+                # Explicit move or delete takes precedence; otherwise preserve earliest pending 'create'
+                if action_type in ("delete", "delete_file", "move", "move_file"):
+                    baseline_action = action_type
+                elif oldest["action_type"] == "create":
+                    baseline_action = "create"
+                else:
+                    baseline_action = action_type
+                baseline_original = oldest["original_content"] if oldest["original_content"] is not None else original_content
+
+                combined_reasoning = oldest.get("reasoning") or ""
+                for row in existing_rows[1:]:
+                    combined_reasoning = _merge_reasoning(combined_reasoning, row.get("reasoning"))
+                combined_reasoning = _merge_reasoning(combined_reasoning, reasoning)
+
+                merged_convo_id = eff_convo_id or newest.get("conversation_id") or oldest.get("conversation_id")
+                merged_thread_id = eff_thread_id or newest.get("thread_id") or oldest.get("thread_id")
+                merged_agent_id = eff_agent_id or newest.get("agent_id") or oldest.get("agent_id")
+                merged_agent_role = eff_agent_role or newest.get("agent_role") or oldest.get("agent_role")
+                merged_dest = norm_dest or newest.get("destination_file")
+
+                cursor.execute(
+                    '''
+                    UPDATE transactions
+                    SET agent_name = ?,
+                        action_type = ?,
+                        target_file = ?,
+                        original_content = ?,
+                        proposed_content = ?,
+                        reasoning = ?,
+                        conversation_id = ?,
+                        thread_id = ?,
+                        agent_id = ?,
+                        agent_role = ?,
+                        destination_file = ?,
+                        created_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    ''',
+                    (
+                        eff_agent_name,
+                        baseline_action,
+                        norm_target,
+                        baseline_original,
+                        proposed_content,
+                        combined_reasoning,
+                        merged_convo_id,
+                        merged_thread_id,
+                        merged_agent_id,
+                        merged_agent_role,
+                        merged_dest,
+                        tx_id,
+                    ),
+                )
+
+                if len(existing_rows) > 1:
+                    older_ids = [int(r["id"]) for r in existing_rows[:-1]]
+                    placeholders = ",".join("?" for _ in older_ids)
+                    cursor.execute(
+                        f"UPDATE transactions SET status = 'superseded' WHERE id IN ({placeholders})",
+                        older_ids,
+                    )
+
+                conn.commit()
+                return tx_id
+
+            cursor.execute(
+                '''
+                INSERT INTO transactions
+                (agent_name, action_type, target_file, original_content, proposed_content, reasoning, status,
+                 conversation_id, thread_id, agent_id, agent_role, destination_file)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
                 ''',
                 (
                     eff_agent_name,
-                    baseline_action,
+                    action_type,
                     norm_target,
-                    baseline_original,
+                    original_content,
                     proposed_content,
-                    combined_reasoning,
-                    merged_convo_id,
-                    merged_thread_id,
-                    merged_agent_id,
-                    merged_agent_role,
-                    merged_dest,
-                    tx_id,
+                    reasoning,
+                    eff_convo_id,
+                    eff_thread_id,
+                    eff_agent_id,
+                    eff_agent_role,
+                    norm_dest,
                 ),
             )
-
-            if len(existing_rows) > 1:
-                older_ids = [int(r["id"]) for r in existing_rows[:-1]]
-                placeholders = ",".join("?" for _ in older_ids)
-                cursor.execute(
-                    f"UPDATE transactions SET status = 'superseded' WHERE id IN ({placeholders})",
-                    older_ids,
-                )
-
+            tx_id = cursor.lastrowid
             conn.commit()
-            conn.close()
             return tx_id
-
-        cursor.execute(
-            '''
-            INSERT INTO transactions
-            (agent_name, action_type, target_file, original_content, proposed_content, reasoning, status,
-             conversation_id, thread_id, agent_id, agent_role, destination_file)
-            VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
-            ''',
-            (
-                eff_agent_name,
-                action_type,
-                norm_target,
-                original_content,
-                proposed_content,
-                reasoning,
-                eff_convo_id,
-                eff_thread_id,
-                eff_agent_id,
-                eff_agent_role,
-                norm_dest,
-            ),
-        )
-        tx_id = cursor.lastrowid
-        conn.commit()
-        conn.close()
-        return tx_id
 
 
 def get_pending_transactions() -> List[Dict[str, Any]]:
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM transactions WHERE status = "pending" ORDER BY created_at DESC')
-    rows = cursor.fetchall()
-    conn.close()
-    return [dict(row) for row in rows]
+    with get_db_connection() as conn:
+        rows = conn.execute("SELECT * FROM transactions WHERE status = 'pending' ORDER BY created_at DESC").fetchall()
+        return [dict(row) for row in rows]
 
 
 def get_transaction(tx_id: int) -> Optional[Dict[str, Any]]:
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT * FROM transactions WHERE id = ?', (tx_id,))
-    row = cursor.fetchone()
-    conn.close()
-    return dict(row) if row else None
+    with get_db_connection() as conn:
+        row = conn.execute('SELECT * FROM transactions WHERE id = ?', (tx_id,)).fetchone()
+        return dict(row) if row else None
 
 
 def update_transaction_status(tx_id: int, status: str):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('UPDATE transactions SET status = ? WHERE id = ?', (status, tx_id))
-    conn.commit()
-    conn.close()
+    with get_db_connection() as conn:
+        conn.execute('UPDATE transactions SET status = ? WHERE id = ?', (status, tx_id))
+        conn.commit()
 
 
 # ── HITL Outcome Ledger & Asynchronous Agent Notice Helpers ───────────────────
@@ -545,16 +546,10 @@ def record_hitl_outcome(
     if conn is not None:
         return _insert(conn)
 
-    local_conn = get_db_connection()
-    try:
+    with get_db_connection() as local_conn:
         row_id = _insert(local_conn)
         local_conn.commit()
         return row_id
-    except Exception:
-        local_conn.rollback()
-        raise
-    finally:
-        local_conn.close()
 
 
 # Signature: `(tx_id: int, reason: Optional[str] = None) -> Dict[str, Any]` atomically rejects a pending card and logs the outcome.
@@ -563,8 +558,7 @@ def reject_transaction(tx_id: int, reason: Optional[str] = None) -> Dict[str, An
     tx = _require_pending(tx_id)
     clean_reason = (reason or "").strip() or None
 
-    conn = get_db_connection()
-    try:
+    with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
             '''
@@ -576,11 +570,6 @@ def reject_transaction(tx_id: int, reason: Optional[str] = None) -> Dict[str, An
         )
         record_hitl_outcome(tx, "rejected", detail=clean_reason, conn=conn)
         conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
 
     return {
         "tx_id": tx_id,
@@ -596,8 +585,7 @@ def get_undelivered_hitl_outcomes(conversation_id: str, limit: int = 25) -> List
     if not clean_conv:
         return []
     safe_limit = max(1, min(int(limit), 100))
-    conn = get_db_connection()
-    try:
+    with get_db_connection() as conn:
         rows = conn.execute(
             '''
             SELECT * FROM hitl_outcomes
@@ -608,8 +596,6 @@ def get_undelivered_hitl_outcomes(conversation_id: str, limit: int = 25) -> List
             (clean_conv, safe_limit),
         ).fetchall()
         return [dict(r) for r in rows]
-    finally:
-        conn.close()
 
 
 def mark_hitl_outcomes_delivered(outcome_ids: Sequence[int], run_id: Optional[str] = None) -> int:
@@ -618,8 +604,7 @@ def mark_hitl_outcomes_delivered(outcome_ids: Sequence[int], run_id: Optional[st
     if not clean_ids:
         return 0
     placeholders = ",".join("?" for _ in clean_ids)
-    conn = get_db_connection()
-    try:
+    with get_db_connection() as conn:
         cursor = conn.execute(
             f'''
             UPDATE hitl_outcomes
@@ -630,8 +615,6 @@ def mark_hitl_outcomes_delivered(outcome_ids: Sequence[int], run_id: Optional[st
         )
         conn.commit()
         return int(cursor.rowcount or 0)
-    finally:
-        conn.close()
 
 
 def reopen_hitl_outcomes_for_runs(run_ids: Sequence[str]) -> int:
@@ -640,8 +623,7 @@ def reopen_hitl_outcomes_for_runs(run_ids: Sequence[str]) -> int:
     if not clean_runs:
         return 0
     placeholders = ",".join("?" for _ in clean_runs)
-    conn = get_db_connection()
-    try:
+    with get_db_connection() as conn:
         cursor = conn.execute(
             f'''
             UPDATE hitl_outcomes
@@ -652,8 +634,6 @@ def reopen_hitl_outcomes_for_runs(run_ids: Sequence[str]) -> int:
         )
         conn.commit()
         return int(cursor.rowcount or 0)
-    finally:
-        conn.close()
 
 
 def get_hitl_outcomes(
@@ -679,8 +659,7 @@ def get_hitl_outcomes(
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     params.append(safe_limit)
 
-    conn = get_db_connection()
-    try:
+    with get_db_connection() as conn:
         rows = conn.execute(
             f'''
             SELECT o.*, t.status AS tx_status
@@ -693,8 +672,6 @@ def get_hitl_outcomes(
             tuple(params),
         ).fetchall()
         return [dict(r) for r in rows]
-    finally:
-        conn.close()
 
 
 def format_hitl_outcomes_notice(outcomes: Sequence[Dict[str, Any]], *, max_items: int = 25) -> str:
@@ -729,10 +706,10 @@ def format_hitl_outcomes_notice(outcomes: Sequence[Dict[str, Any]], *, max_items
 
 
 def cancel_pending_transactions_for_conversation(conversation_id: str) -> List[int]:
-    """Cancels all staged pending transactions for a conversation thread.
+    """Cancels all staged pending transactions for a conversation thread (including its `:subagent-*` children).
     
-    Used by Stop & Revert to guarantee that no unapproved file mutations (edits, creations,
-    moves, or deletions) proposed during the aborted or reverted turn remain in the HITL review queue.
+    Used by Stop & Revert and conversation deletion to guarantee that no unapproved file mutations
+    (edits, creations, moves, or deletions) remain in the HITL review queue.
     
     Parameters:
       conversation_id: Unique UUID of the active conversation thread.
@@ -740,30 +717,156 @@ def cancel_pending_transactions_for_conversation(conversation_id: str) -> List[i
     Returns:
       List of transaction IDs whose status was transitioned from 'pending' to 'cancelled'.
     """
-    if not conversation_id:
+    clean_conv = (conversation_id or "").strip()
+    if not clean_conv:
         return []
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    # Match on either conversation_id or thread_id columns
-    cursor.execute(
-        """
-        SELECT id FROM transactions
-        WHERE (conversation_id = ? OR thread_id = ?) AND status = 'pending'
-        ORDER BY id ASC
-        """,
-        (conversation_id, conversation_id),
-    )
-    tx_ids = [row["id"] for row in cursor.fetchall()]
-    if tx_ids:
-        placeholders = ",".join("?" for _ in tx_ids)
+    subagent_prefix = f"{clean_conv}:%"
+    with get_db_connection() as conn:
+        cursor = conn.cursor()
+        # Match direct conversation_id, exact thread_id, or child subagent thread_id (`<conv_id>:subagent-*`).
         cursor.execute(
-            f"UPDATE transactions SET status = 'cancelled' WHERE id IN ({placeholders})",
-            tx_ids,
+            """
+            SELECT id FROM transactions
+            WHERE (conversation_id = ? OR thread_id = ? OR thread_id LIKE ?) AND status = 'pending'
+            ORDER BY id ASC
+            """,
+            (clean_conv, clean_conv, subagent_prefix),
+        )
+        tx_ids = [row["id"] for row in cursor.fetchall()]
+        if tx_ids:
+            placeholders = ",".join("?" for _ in tx_ids)
+            cursor.execute(
+                f"UPDATE transactions SET status = 'cancelled', resolved_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
+                tx_ids,
+            )
+            conn.commit()
+        return tx_ids
+
+
+def cleanup_hitl_for_conversation(conversation_id: str) -> Dict[str, int]:
+    """Cancel pending HITL tickets and purge undelivered outcome notices when a conversation is deleted."""
+    clean_conv = (conversation_id or "").strip()
+    if not clean_conv:
+        return {"cancelled_tx_count": 0, "deleted_undelivered_outcomes": 0}
+
+    cancelled_ids = cancel_pending_transactions_for_conversation(clean_conv)
+    subagent_prefix = f"{clean_conv}:%"
+    with get_db_connection() as conn:
+        cursor = conn.execute(
+            """
+            DELETE FROM hitl_outcomes
+            WHERE (conversation_id = ? OR thread_id = ? OR thread_id LIKE ?)
+              AND delivered_at IS NULL
+            """,
+            (clean_conv, clean_conv, subagent_prefix),
         )
         conn.commit()
-    conn.close()
-    return tx_ids
+        deleted_outcomes = int(cursor.rowcount or 0)
+
+    return {
+        "cancelled_tx_count": len(cancelled_ids),
+        "deleted_undelivered_outcomes": deleted_outcomes,
+    }
+
+
+def prune_hitl_history(
+    retention_days: Optional[int] = None,
+    *,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """Prune resolved `hitl_outcomes`, `revisions`, and `transactions` older than `retention_days`.
+
+    Preserves all `'pending'` transactions (regardless of age) and any resolved transaction that
+    still has an unpruned `revisions` snapshot row. Setting `retention_days <= 0` disables pruning.
+    """
+    if retention_days is None:
+        from nexus.core.config import EngineSettings
+
+        days = int(EngineSettings().nexus_hitl_retention_days)
+    else:
+        days = int(retention_days)
+
+    if days <= 0:
+        return {
+            "retention_days": days,
+            "deleted_outcomes": 0,
+            "deleted_revisions": 0,
+            "deleted_transactions": 0,
+            "dry_run": bool(dry_run),
+        }
+
+    # SQLite `datetime('now', '-N days')` matches `CURRENT_TIMESTAMP` UTC `'YYYY-MM-DD HH:MM:SS'` strings lexicographically.
+    modifier = f"-{days} days"
+    with get_db_connection() as conn:
+        if dry_run:
+            del_outcomes = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM hitl_outcomes WHERE COALESCE(delivered_at, created_at) < datetime('now', ?)",
+                    (modifier,),
+                ).fetchone()[0]
+            )
+            del_revisions = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM revisions
+                    WHERE COALESCE(rolled_back_at, created_at) < datetime('now', ?)
+                      AND tx_id NOT IN (SELECT id FROM transactions WHERE status = 'pending')
+                    """,
+                    (modifier,),
+                ).fetchone()[0]
+            )
+            del_transactions = int(
+                conn.execute(
+                    """
+                    SELECT COUNT(*) FROM transactions
+                    WHERE status != 'pending'
+                      AND COALESCE(resolved_at, created_at) < datetime('now', ?)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM revisions r
+                          WHERE r.tx_id = transactions.id
+                            AND COALESCE(r.rolled_back_at, r.created_at) >= datetime('now', ?)
+                      )
+                    """,
+                    (modifier, modifier),
+                ).fetchone()[0]
+            )
+        else:
+            cur_out = conn.execute(
+                "DELETE FROM hitl_outcomes WHERE COALESCE(delivered_at, created_at) < datetime('now', ?)",
+                (modifier,),
+            )
+            del_outcomes = int(cur_out.rowcount or 0)
+
+            cur_rev = conn.execute(
+                """
+                DELETE FROM revisions
+                WHERE COALESCE(rolled_back_at, created_at) < datetime('now', ?)
+                  AND tx_id NOT IN (SELECT id FROM transactions WHERE status = 'pending')
+                """,
+                (modifier,),
+            )
+            del_revisions = int(cur_rev.rowcount or 0)
+
+            cur_tx = conn.execute(
+                """
+                DELETE FROM transactions
+                WHERE status != 'pending'
+                  AND COALESCE(resolved_at, created_at) < datetime('now', ?)
+                  AND NOT EXISTS (SELECT 1 FROM revisions r WHERE r.tx_id = transactions.id)
+                """,
+                (modifier,),
+            )
+            del_transactions = int(cur_tx.rowcount or 0)
+            conn.commit()
+
+    return {
+        "retention_days": days,
+        "deleted_outcomes": del_outcomes,
+        "deleted_revisions": del_revisions,
+        "deleted_transactions": del_transactions,
+        "dry_run": bool(dry_run),
+    }
 
 
 # ── Commit Integrity: Stale-Base Detection, Snapshots, Rollback & Rebase ─────
@@ -945,8 +1048,7 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
             raise StaleBaseError(err_msg, current)
 
         is_forced = bool(force and is_stale)
-        conn = get_db_connection()
-        try:
+        with get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 '''
@@ -970,11 +1072,6 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                 conn=conn,
             )
             conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
         return {"revision_id": revision_id, "target_file": tx["target_file"], "forced": is_forced}
 
@@ -1012,8 +1109,7 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                 is_binary = True
 
         is_forced = bool(force and (is_src_stale or dst_current is not None))
-        conn = get_db_connection()
-        try:
+        with get_db_connection() as conn:
             cursor = conn.cursor()
             cursor.execute(
                 '''
@@ -1052,11 +1148,6 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                 conn=conn,
             )
             conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
         return {
             "revision_id": revision_id,
@@ -1083,8 +1174,7 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
             raise StaleBaseError(err_msg, current)
 
         is_forced = bool(force and is_stale)
-        conn = get_db_connection()
-        try:
+        with get_db_connection() as conn:
             cursor = conn.cursor()
             # Phase 2: Stage the snapshot row (uncommitted) BEFORE touching disk, so a write failure rolls both back
             cursor.execute(
@@ -1109,12 +1199,6 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                 conn=conn,
             )
             conn.commit()
-        except Exception:
-            # conn.rollback(): Discards the uncommitted snapshot row if the disk write (or status update) failed
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
         return {"revision_id": revision_id, "target_file": tx["target_file"], "forced": is_forced}
 
@@ -1126,8 +1210,7 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
     newer edits. With `force=True` the newer text is overwritten but preserved in `overwritten_content`.
     Correctly reverses file moves and deletions atomically.
     """
-    conn = get_db_connection()
-    try:
+    with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
             '''
@@ -1165,6 +1248,7 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
             if drifted_dst and not force:
                 err_msg = f"Cannot roll back Transaction #{tx_id}: destination note changed after approval."
                 record_hitl_outcome(outcome_tx, "stale_base", detail=err_msg, conn=conn)
+                # Commit the `stale_base` outcome row before raising so `@contextmanager` does not roll it back.
                 conn.commit()
                 raise StaleBaseError(err_msg, current_dst)
 
@@ -1303,8 +1387,6 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
             )
             conn.commit()
             return {"revision_id": rev["id"], "target_file": rev["target_file"], "forced": is_forced}
-    finally:
-        conn.close()
 
 
 def three_way_merge(base: str, ours: str, theirs: str) -> Optional[str]:
@@ -1380,8 +1462,7 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
             record_hitl_outcome(tx, "rebase_conflict", detail=err_msg)
             raise MergeConflictError(err_msg)
         rebase_msg = "Rebased deletion baseline onto current disk content"
-        conn = get_db_connection()
-        try:
+        with get_db_connection() as conn:
             conn.execute(
                 '''
                 UPDATE transactions
@@ -1396,8 +1477,6 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
             )
             record_hitl_outcome(tx, "rebased", detail=rebase_msg, conn=conn)
             conn.commit()
-        finally:
-            conn.close()
         return {"rebased": True, "message": rebase_msg}
 
     path = _resolve_commit_path(tx["target_file"], root)
@@ -1426,8 +1505,7 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
         raise MergeConflictError(err_msg)
 
     rebase_msg = "Rebased onto current disk content"
-    conn = get_db_connection()
-    try:
+    with get_db_connection() as conn:
         conn.execute(
             '''
             UPDATE transactions
@@ -1443,31 +1521,47 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
         )
         record_hitl_outcome(tx, "rebased", detail=rebase_msg, conn=conn)
         conn.commit()
-    finally:
-        conn.close()
     return {"rebased": True, "message": rebase_msg}
 
 
 def get_recent_revisions(limit: int = 20) -> List[Dict[str, Any]]:
     """Lists recently applied revisions (newest first) with lightweight metadata for the GUI's Undo list."""
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute(
-        '''
-        SELECT r.id, r.tx_id, r.target_file, r.destination_file, r.rolled_back, r.created_at, r.rolled_back_at,
-               t.agent_name, t.action_type, t.reasoning,
-               t.conversation_id, t.thread_id, t.agent_id, t.agent_role
-        FROM revisions r
-        JOIN transactions t ON t.id = r.tx_id
-        ORDER BY r.id DESC
-        LIMIT ?
-        ''',
-        (limit,),
-    )
-    rows = cursor.fetchall()
-    conn.close()
-    return [dict(row) for row in rows]
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            '''
+            SELECT r.id, r.tx_id, r.target_file, r.destination_file, r.rolled_back, r.created_at, r.rolled_back_at,
+                   t.agent_name, t.action_type, t.reasoning,
+                   t.conversation_id, t.thread_id, t.agent_id, t.agent_role
+            FROM revisions r
+            JOIN transactions t ON t.id = r.tx_id
+            ORDER BY r.id DESC
+            LIMIT ?
+            ''',
+            (limit,),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
 
 # Initialize DB on import
 init_db()
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    """CLI entrypoint for `hitl.db` maintenance (`python -m nexus.core.hitl_queue --prune [--days N] [--dry-run]`)."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Manage Nexus HITL SQLite ledger retention.")
+    parser.add_argument("--prune", action="store_true", help="Prune resolved transactions, revisions, and outcomes past retention.")
+    parser.add_argument("--days", type=int, default=None, help="Override `NEXUS_HITL_RETENTION_DAYS` retention window.")
+    parser.add_argument("--dry-run", action="store_true", help="Report counts without deleting rows.")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.prune:
+        stats = prune_hitl_history(retention_days=args.days, dry_run=args.dry_run)
+        print(json.dumps(stats, indent=2))
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

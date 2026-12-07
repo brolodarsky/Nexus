@@ -341,3 +341,134 @@ def test_hitl_api_reject_reason_and_outcomes_route(isolated_env: Path, monkeypat
     tx_detail = client.get(f"/api/hitl/{tx_b}").json()
     assert tx_detail["rejection_reason"] == "Too verbose"
     assert tx_detail["resolved_at"] is not None
+
+
+# ── Context Manager Hygiene, Delete Cleanup & Retention Pruning (Roadmap #10) ─
+
+
+def test_hitl_db_context_manager_rollback_and_stale_rollback_outcome(isolated_env: Path) -> None:
+    """Verify `get_db_connection()` rolls back uncommitted writes on exception and preserves `stale_base` outcomes."""
+    root = isolated_env
+    _write(root, "Ctx.md", "v1\n")
+    tx_id = _stage("Ctx.md", "v1\n", "v2\n", conversation_id="conv-ctx")
+
+    # 1. Uncommitted insert inside `with get_db_connection()` rolls back when an error is raised
+    with pytest.raises(RuntimeError, match="boom"):
+        with hq.get_db_connection() as conn:
+            conn.execute(
+                "INSERT INTO hitl_outcomes (tx_id, outcome, action_type, target_file) VALUES (?, 'approved', 'modify', 'Vault/Ctx.md')",
+                (tx_id,),
+            )
+            raise RuntimeError("boom")
+    assert hq.get_hitl_outcomes(conversation_id="conv-ctx") == []
+
+    # 2. Stale rollback commits its `stale_base` outcome before raising `StaleBaseError`
+    hq.commit_transaction(tx_id, root)
+    _write(root, "Ctx.md", "v2\nhuman edit\n")
+    with pytest.raises(hq.StaleBaseError):
+        hq.rollback_transaction(tx_id, root)
+    stale_rows = hq.get_hitl_outcomes(conversation_id="conv-ctx", status="stale_base")
+    assert len(stale_rows) == 1
+    assert stale_rows[0]["tx_id"] == tx_id
+
+
+def test_delete_conversation_cleans_up_pending_hitl_and_undelivered_outcomes(isolated_env: Path) -> None:
+    """Deleting a conversation cancels pending cards (including subagents) and purges undelivered outcomes."""
+    root = isolated_env
+    conv_id = chats_db.create_conversation(title="Delete Cleanup Thread")
+    other_conv = chats_db.create_conversation(title="Unrelated Thread")
+
+    _write(root, "Approved.md", "a\n")
+    _write(root, "PendingMain.md", "b\n")
+    _write(root, "PendingSub.md", "c\n")
+    _write(root, "Other.md", "d\n")
+
+    tx_approved = _stage("Approved.md", "a\n", "a2\n", conversation_id=conv_id)
+    hq.commit_transaction(tx_approved, root)  # Creates undelivered outcome for conv_id
+
+    tx_pending_main = _stage("PendingMain.md", "b\n", "b2\n", conversation_id=conv_id)
+    tx_pending_sub = _stage(
+        "PendingSub.md",
+        "c\n",
+        "c2\n",
+        conversation_id=None,
+        thread_id=f"{conv_id}:subagent-1",
+    )
+    tx_other = _stage("Other.md", "d\n", "d2\n", conversation_id=other_conv)
+    hq.reject_transaction(tx_other, reason="Keep unrelated")
+
+    chats_db.delete_conversation(conv_id)
+
+    assert hq.get_transaction(tx_approved)["status"] == "approved"
+    main_row = hq.get_transaction(tx_pending_main)
+    sub_row = hq.get_transaction(tx_pending_sub)
+    assert main_row["status"] == "cancelled"
+    assert main_row["resolved_at"] is not None
+    assert sub_row["status"] == "cancelled"
+    assert sub_row["resolved_at"] is not None
+    assert hq.get_undelivered_hitl_outcomes(conv_id) == []
+
+    # Unrelated conversation's pending/outcomes stay untouched
+    assert hq.get_transaction(tx_other)["status"] == "rejected"
+    assert len(hq.get_undelivered_hitl_outcomes(other_conv)) == 1
+
+
+def test_prune_hitl_history_respects_retention_and_preserves_pending(isolated_env: Path) -> None:
+    """`prune_hitl_history()` removes expired resolved rows while keeping pending tickets and recent rows."""
+    root = isolated_env
+    _write(root, "OldApproved.md", "1\n")
+    _write(root, "OldRejected.md", "2\n")
+    _write(root, "OldPending.md", "3\n")
+    _write(root, "RecentApproved.md", "4\n")
+
+    tx_old_app = _stage("OldApproved.md", "1\n", "1b\n", conversation_id="conv-prune")
+    hq.commit_transaction(tx_old_app, root)
+    tx_old_rej = _stage("OldRejected.md", "2\n", "2b\n", conversation_id="conv-prune")
+    hq.reject_transaction(tx_old_rej, reason="Expired")
+    tx_old_pend = _stage("OldPending.md", "3\n", "3b\n", conversation_id="conv-prune")
+    tx_recent = _stage("RecentApproved.md", "4\n", "4b\n", conversation_id="conv-prune")
+    hq.commit_transaction(tx_recent, root)
+
+    # Backdate the 3 "old" tickets, their revisions, and outcomes to 120 days ago
+    old_ts_sql = "datetime('now', '-120 days')"
+    with hq.get_db_connection() as conn:
+        for tid in (tx_old_app, tx_old_rej, tx_old_pend):
+            conn.execute(
+                f"UPDATE transactions SET created_at = {old_ts_sql}, resolved_at = CASE WHEN status = 'pending' THEN NULL ELSE {old_ts_sql} END WHERE id = ?",
+                (tid,),
+            )
+            conn.execute(f"UPDATE revisions SET created_at = {old_ts_sql} WHERE tx_id = ?", (tid,))
+            conn.execute(
+                f"UPDATE hitl_outcomes SET created_at = {old_ts_sql}, delivered_at = CASE WHEN tx_id = ? THEN {old_ts_sql} ELSE NULL END WHERE tx_id = ?",
+                (tx_old_app, tid),
+            )
+        conn.commit()
+
+    # Retention disabled when <= 0
+    disabled = hq.prune_hitl_history(retention_days=0)
+    assert disabled["deleted_outcomes"] == 0
+    assert disabled["deleted_revisions"] == 0
+    assert disabled["deleted_transactions"] == 0
+
+    # Dry run reports exact counts without deleting anything
+    dry = hq.prune_hitl_history(retention_days=90, dry_run=True)
+    assert dry["dry_run"] is True
+    assert dry["deleted_outcomes"] == 2
+    assert dry["deleted_revisions"] == 1
+    assert dry["deleted_transactions"] == 2
+    assert hq.get_transaction(tx_old_app) is not None
+
+    # Live prune deletes expired resolved rows + expired outcomes (delivered and abandoned), keeping pending + recent
+    pruned = hq.prune_hitl_history(retention_days=90)
+    assert pruned["dry_run"] is False
+    assert pruned["deleted_outcomes"] == 2
+    assert pruned["deleted_revisions"] == 1
+    assert pruned["deleted_transactions"] == 2
+
+    assert hq.get_transaction(tx_old_app) is None
+    assert hq.get_transaction(tx_old_rej) is None
+    assert hq.get_transaction(tx_old_pend)["status"] == "pending"
+    assert hq.get_transaction(tx_recent)["status"] == "approved"
+    assert len(hq.get_recent_revisions(limit=10)) == 1
+    assert len(hq.get_hitl_outcomes(conversation_id="conv-prune")) == 1
+

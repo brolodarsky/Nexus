@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from nexus.api.routers import agents, browser, chat_branches, hitl, tools, vault
 from nexus.api.security import HostValidationMiddleware, get_or_create_api_token, verify_api_token
 from nexus.core.config import warn_if_langsmith_enabled
+from nexus.core.hitl_queue import prune_hitl_history
 from nexus.core.logger import logger
 from nexus.core.run_logger import reconcile_interrupted_runs
 from nexus.shared_tools.telegram_bridge import (
@@ -40,6 +41,22 @@ async def lifespan(app: FastAPI):
             )
     except Exception as exc:
         logger.warning(f"Failed to reconcile interrupted runs on startup: {exc}")
+    # Prune resolved HITL transactions, revisions, and outcomes past `nexus_hitl_retention_days`
+    try:
+        prune_stats = prune_hitl_history()
+        total_pruned = (
+            prune_stats["deleted_outcomes"]
+            + prune_stats["deleted_revisions"]
+            + prune_stats["deleted_transactions"]
+        )
+        if total_pruned > 0:
+            logger.info(
+                f"Pruned {total_pruned} expired HITL row(s) older than {prune_stats['retention_days']}d "
+                f"(outcomes={prune_stats['deleted_outcomes']}, revisions={prune_stats['deleted_revisions']}, "
+                f"transactions={prune_stats['deleted_transactions']})."
+            )
+    except Exception as exc:
+        logger.warning(f"Failed to prune expired HITL history on startup: {exc}")
     await start_telegram_poller()
     try:
         yield

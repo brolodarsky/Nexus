@@ -556,20 +556,17 @@ def _generate_mobile_conversation_title(
 def get_pending_hitl_for_conversation(conversation_id: str) -> list[dict[str, Any]]:
     """Query `hitl.db` for pending file modifications staged under `conversation_id`."""
     try:
-        conn = get_hitl_conn()
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            SELECT id, action_type, target_file, destination_file
-            FROM transactions
-            WHERE conversation_id = ? AND status = 'pending'
-            ORDER BY id ASC
-            """,
-            (conversation_id,),
-        )
-        rows = [dict(r) for r in cursor.fetchall()]
-        conn.close()
-        return rows
+        with get_hitl_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, action_type, target_file, destination_file
+                FROM transactions
+                WHERE conversation_id = ? AND status = 'pending'
+                ORDER BY id ASC
+                """,
+                (conversation_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
     except Exception as exc:
         logger.warning(f"Failed querying HITL transactions for {conversation_id}: {exc}")
         return []

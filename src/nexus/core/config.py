@@ -74,6 +74,9 @@ class EngineSettings(BaseSettings):
     # from flooding the active context window; overridden in `.env` via `NEXUS_READ_FILE_DEFAULT_MAX_LINES` / `..._MAX_CHARS`).
     nexus_read_file_default_max_lines: int = 250
     nexus_read_file_default_max_chars: int = 14_000
+    # Retention window (days) for pruning resolved `transactions`, `revisions`, and `hitl_outcomes` in `hitl.db`.
+    # Pending transactions are never pruned; setting `<= 0` disables automatic retention pruning.
+    nexus_hitl_retention_days: int = 90
     tavily_api_key: Optional[str] = None
     
     # Gmail: auth lives in .secrets/token_gmail*.json (see shared_tools/gmail_engine.py); supports multiple accounts.

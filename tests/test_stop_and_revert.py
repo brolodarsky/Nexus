@@ -179,12 +179,11 @@ def test_cancel_pending_transactions_for_conversation(temp_conv):
     assert tx2 not in pending_after
 
     # Verify their status is now 'cancelled' in hitl.db
-    conn = get_db_connection()
-    rows = conn.execute(
-        "SELECT id, status FROM transactions WHERE id IN (?, ?)",
-        (tx1, tx2),
-    ).fetchall()
-    conn.close()
+    with get_db_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, status FROM transactions WHERE id IN (?, ?)",
+            (tx1, tx2),
+        ).fetchall()
     for row in rows:
         assert row["status"] == "cancelled"
 

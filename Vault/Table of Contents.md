@@ -395,6 +395,7 @@ _The Content Log & Reference_
 	- **[[Concept - Google Antigravity]]:** IDE-native agentic coding assistant by Google DeepMind.
 #### Governance, Safety, & Evaluation
 - **Enterprise Governance:** Managing autonomous boundaries, strict tool bounding, and Human-in-the-Loop (HITL) checkpoints.
+	- **[[Concept - Agentic Human-in-the-Loop (HITL)]]:** Asynchronous Stage-and-Continue Two-Phase Commit, cumulative overlay stacking, stale-base 3-way rebase, snapshot rollback, and asynchronous agent outcome feedback.
 - **Benchmarking:** SWE-bench (software engineering mastery), WebArena (browser automation).
 - **Safety:** Defending against adversarial payloads, prompt injections, and infinite resource loops.
 - **[[Concept - Agentic Harm Ladder & Runtime Safety Governance]]:** Action Harm Ladder taxonomy, CaMeL information-flow control, and deterministic runtime guardrails.

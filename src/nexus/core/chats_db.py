@@ -1536,6 +1536,10 @@ def delete_conversation(conversation_id: str):
     from nexus.core.instruction_guard import clear_seen_instructions
 
     clear_seen_instructions(conversation_id)
+    # Cancel pending HITL cards and purge undelivered HITL notices tied to the deleted thread.
+    from nexus.core.hitl_queue import cleanup_hitl_for_conversation
+
+    cleanup_hitl_for_conversation(conversation_id)
 
 
 # `*` enforces keyword-only optional guards so legacy positional callers `update_conversation_title(id, title)` remain compatible
