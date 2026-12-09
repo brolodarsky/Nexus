@@ -4,7 +4,7 @@ Render a markdown document (resume, cover letter, etc.) into a clean .docx file.
 Usage:
     python tools/resume_engine/render_docx.py [path/to/document.md]
 
-If no path is given, defaults to Resume - Master.md.
+If no path is given, defaults to Resume - Technical.md.
 Outputs: <basename>.docx alongside the source file + a copy to ~/Downloads.
 """
 
@@ -30,14 +30,16 @@ FONT_SIZE_H3 = Pt(11)
 FONT_SIZE_H4 = Pt(10)
 FONT_SIZE_BODY = Pt(10)
 
-COLOR_H2 = RGBColor(0x34, 0x98, 0xDB)  # accent blue
+COLOR_H2 = RGBColor(0x2B, 0x7B, 0xBA)  # slate accent blue matching style.css --accent
 
-MARGIN_TOP = Inches(0.25)
-MARGIN_BOTTOM = Inches(0.25)
+# Match @page { margin: 0.45in 0.5in; } in style.css for PDF/DOCX layout parity
+MARGIN_TOP = Inches(0.45)
+MARGIN_BOTTOM = Inches(0.45)
 MARGIN_LEFT = Inches(0.5)
 MARGIN_RIGHT = Inches(0.5)
+DEFAULT_LINE_SPACING = 1.15
 
-DEFAULT_SOURCE = Path(__file__).resolve().parents[4] / "Vault" / "3. Operations" / "3.1. Career Strategy & Revenue" / "3.1.3. Professional Portfolio & Evidence" / "Resumes" / "Resume - Master.md"
+DEFAULT_SOURCE = Path(__file__).resolve().parents[4] / "Vault" / "3. Operations" / "3.1. Career Strategy & Revenue" / "3.1.3. Professional Portfolio & Evidence" / "Resumes" / "Resume - Technical.md"
 
 
 # ---------------------------------------------------------------------------
@@ -53,8 +55,8 @@ def _set_run_font(run, size=FONT_SIZE_BODY, bold=False, italic=False, color=None
         run.font.color.rgb = color
 
 
-def _set_paragraph_spacing(paragraph, before=Pt(0), after=Pt(0), line_spacing=1.0):
-    """Set spacing for a paragraph."""
+def _set_paragraph_spacing(paragraph, before=Pt(0), after=Pt(0), line_spacing=DEFAULT_LINE_SPACING):
+    """Set before/after point spacing and line-height multiplier for a Word paragraph."""
     pf = paragraph.paragraph_format
     pf.space_before = before
     pf.space_after = after
@@ -79,8 +81,8 @@ def _add_hyperlink(paragraph, url, text, font_size=FONT_SIZE_BODY):
     sz = paragraph._element.makeelement(qn("w:sz"), {qn("w:val"): str(int(font_size.pt * 2))})
     rPr.append(sz)
 
-    # Blue + underline
-    color_elem = paragraph._element.makeelement(qn("w:color"), {qn("w:val"): "3498DB"})
+    # Slate blue + single underline matching style.css link treatment
+    color_elem = paragraph._element.makeelement(qn("w:color"), {qn("w:val"): "1F5F8B"})
     rPr.append(color_elem)
     u_elem = paragraph._element.makeelement(qn("w:u"), {qn("w:val"): "single"})
     rPr.append(u_elem)
@@ -142,7 +144,7 @@ def _add_h2_bottom_border(paragraph):
         qn("w:val"): "single",
         qn("w:sz"): "4",
         qn("w:space"): "1",
-        qn("w:color"): "3498DB",
+        qn("w:color"): "2B7BBA",
     })
     pBdr.append(bottom)
     pPr.append(pBdr)
@@ -178,8 +180,8 @@ def render_docx(source_path=None):
 
     # Strip YAML frontmatter
     md = re.sub(r'^---.*?---\r?\n', '', md, count=1, flags=re.DOTALL)
-    # Strip Obsidian navigation links ("Back to:" lines with wiki-links)
-    md = re.sub(r'^Back to:.*\r?\n?', '', md, count=1, flags=re.MULTILINE)
+    # Strip Obsidian navigation links ("Back to:" or bolded "**Back to:**" / "**Related:**" lines)
+    md = re.sub(r'^\*{0,2}(?:Back to|Related):\*{0,2}.*\r?\n?', '', md, count=1, flags=re.MULTILINE)
     lines = md.strip().splitlines()
 
     # Derive output name from source filename
@@ -204,7 +206,7 @@ def render_docx(source_path=None):
     style.font.size = FONT_SIZE_BODY
     style.paragraph_format.space_before = Pt(0)
     style.paragraph_format.space_after = Pt(0)
-    style.paragraph_format.line_spacing = 1.0
+    style.paragraph_format.line_spacing = DEFAULT_LINE_SPACING
 
     # Process lines
     for line in lines:
@@ -222,26 +224,26 @@ def render_docx(source_path=None):
             if level == 1:
                 p = doc.add_paragraph()
                 p.alignment = WD_ALIGN_PARAGRAPH.LEFT
-                _set_paragraph_spacing(p, before=Pt(0), after=Pt(0))
+                _set_paragraph_spacing(p, before=Pt(0), after=Pt(1), line_spacing=1.1)
                 _add_formatted_text(p, content, font_size=FONT_SIZE_H1, base_bold=True)
                 continue
 
             if level == 2:
                 p = doc.add_paragraph()
-                _set_paragraph_spacing(p, before=Pt(6), after=Pt(2))
+                _set_paragraph_spacing(p, before=Pt(7), after=Pt(2.5), line_spacing=1.15)
                 _add_formatted_text(p, content, font_size=FONT_SIZE_H2, base_bold=True)
                 _add_h2_bottom_border(p)
                 continue
 
             if level == 3:
                 p = doc.add_paragraph()
-                _set_paragraph_spacing(p, before=Pt(3), after=Pt(1))
+                _set_paragraph_spacing(p, before=Pt(4.5), after=Pt(1.5), line_spacing=1.15)
                 _add_formatted_text(p, content, font_size=FONT_SIZE_H3, base_bold=True)
                 continue
 
             if level == 4:
                 p = doc.add_paragraph()
-                _set_paragraph_spacing(p, before=Pt(2), after=Pt(1))
+                _set_paragraph_spacing(p, before=Pt(3), after=Pt(1), line_spacing=1.15)
                 _add_formatted_text(p, content, font_size=FONT_SIZE_H4, base_bold=False)
                 continue
 
@@ -249,13 +251,13 @@ def render_docx(source_path=None):
         bullet = _parse_bullet(line)
         if bullet:
             p = doc.add_paragraph(style="List Bullet")
-            _set_paragraph_spacing(p, before=Pt(0), after=Pt(1), line_spacing=1.0)
+            _set_paragraph_spacing(p, before=Pt(0), after=Pt(2), line_spacing=DEFAULT_LINE_SPACING)
             _add_formatted_text(p, bullet, font_size=FONT_SIZE_BODY)
             continue
 
-        # Regular paragraph (e.g., contact info line)
+        # Regular paragraph (e.g., contact info line or project subtitle)
         p = doc.add_paragraph()
-        _set_paragraph_spacing(p, before=Pt(0), after=Pt(1))
+        _set_paragraph_spacing(p, before=Pt(0), after=Pt(2.5), line_spacing=DEFAULT_LINE_SPACING)
         _add_formatted_text(p, line, font_size=FONT_SIZE_BODY)
 
     # Save outputs

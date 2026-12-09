@@ -1,114 +1,133 @@
+/* ---------------------------------------------------------------------------
+ * style.css — Print & headless Chromium stylesheet for Nexus Resume Engine.
+ * Targets semantic HTML emitted directly by marked.parse() from Markdown notes.
+ * --------------------------------------------------------------------------- */
+
 :root {
     --primary: #2c3e50;
-    --accent: #3498db;
-    --text: #333;
-    --light-text: #7f8c8d;
-    --bg: #fff;
-    --sidebar-bg: #f8f9fa;
+    --accent: #2b7bba;
+    --link: #1f5f8b;
+    --text: #222222;
+    --muted-text: #4a5568;
+    --bg: #ffffff;
 }
 
+/* Physical print box geometry: US Letter (8.5in x 11in) with 0.45in top/bottom
+ * and 0.5in left/right margins (7.5in readable column width, ~95-105 chars/line). */
 @page {
-    margin: 0.3in;
+    margin: 0.45in 0.5in;
     size: letter;
 }
 
 body {
-    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
     color: var(--text);
-    line-height: 1;
+    /* 1.24 line-height prevents descender/ascender collisions across wrapped lines */
+    line-height: 1.24;
     background: var(--bg);
     margin: 0;
     padding: 0;
-    font-size: 0.8rem;
+    font-size: 0.81rem;
+}
+
+/* Styled links replace raw browser #0000EE blue with subtle offset underlines */
+a {
+    color: var(--link);
+    text-decoration: underline;
+    text-decoration-color: rgba(43, 123, 186, 0.5);
+    text-underline-offset: 2px;
 }
 
 h1 {
-    font-size: 1.35rem;
+    font-size: 1.4rem;
     color: var(--primary);
     margin-top: 0;
-    margin-bottom: 0.15rem;
+    margin-bottom: 0.14rem;
     text-transform: uppercase;
-    letter-spacing: 1px;
+    letter-spacing: 0.8px;
+    line-height: 1.15;
+}
+
+/* Adjacent-sibling combinator (+): targets only the contact bar <p> directly after <h1> */
+h1 + p {
+    font-size: 0.79rem;
+    color: var(--muted-text);
+    margin-top: 0;
+    margin-bottom: 0.45rem;
+    line-height: 1.25;
 }
 
 h2 {
-    font-size: 0.95rem;
+    font-size: 0.92rem;
     color: var(--accent);
-    border-bottom: 2px solid var(--accent);
-    padding-bottom: 0.15rem;
+    border-bottom: 1.5px solid var(--accent);
+    padding-bottom: 0.12rem;
     margin-top: 0.65rem;
-    margin-bottom: 0.4rem;
+    margin-bottom: 0.35rem;
     text-transform: uppercase;
-    letter-spacing: 1px;
+    letter-spacing: 0.8px;
+    line-height: 1.2;
 }
 
 h3 {
-    font-size: 0.88rem;
-    margin-top: 0.5rem;
-    margin-bottom: 0.1rem;
+    font-size: 0.85rem;
+    margin-top: 0.48rem;
+    margin-bottom: 0.12rem;
     color: var(--primary);
+    font-weight: 600;
+    line-height: 1.25;
+}
+
+/* Italicized role titles (*Role Title*) inside <h3> experience headers */
+h3 em {
+    font-weight: 500;
+    color: #374151;
+}
+
+/* One-line project overview subtitle <p> immediately following an <h3> header */
+h3 + p {
+    margin-top: 0.05rem;
+    margin-bottom: 0.24rem;
+    color: var(--muted-text);
+    line-height: 1.22;
 }
 
 h4 {
-    font-size: 0.8rem;
+    font-size: 0.82rem;
     margin-top: 0.35rem;
-    margin-bottom: 0.05rem;
+    margin-bottom: 0.08rem;
     font-weight: 600;
+    color: var(--primary);
+    line-height: 1.24;
+}
+
+/* Coursework line <p> directly following an <h4> university degree header */
+h4 + p {
+    margin-top: 0.04rem;
+    margin-bottom: 0.28rem;
+    font-size: 0.79rem;
+    color: var(--muted-text);
+    line-height: 1.22;
 }
 
 p,
 ul {
-    margin-top: 0.2rem;
-    margin-bottom: 0.5rem;
+    margin-top: 0.15rem;
+    margin-bottom: 0.4rem;
 }
 
 ul {
-    padding-left: 1.2rem;
+    padding-left: 1.15rem;
 }
 
 li {
-    margin-bottom: 0.2rem;
-}
-
-.header {
-    text-align: center;
-    margin-bottom: 0.8rem;
-}
-
-.contact-info {
-    font-size: 0.9rem;
-    color: var(--light-text);
-}
-
-.date-location {
-    float: right;
-    font-size: 0.9rem;
-    color: var(--light-text);
-    font-style: italic;
-}
-
-.job-title {
-    font-style: italic;
-    color: var(--light-text);
-    margin-bottom: 0.5rem;
-}
-
-.skills-list {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.5rem;
-}
-
-.skill-tag {
-    background: var(--sidebar-bg);
-    padding: 0.2rem 0.6rem;
-    border-radius: 4px;
-    font-size: 0.85rem;
-    border: 1px solid #ddd;
+    margin-bottom: 0.22rem;
+    line-height: 1.24;
 }
 
 @media print {
     body {
+        /* Preserve exact brand colors and border accents when printing to PDF */
         -webkit-print-color-adjust: exact;
         print-color-adjust: exact;
     }

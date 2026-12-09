@@ -31,11 +31,14 @@ function findRenderableFiles() {
 // ---------------------------------------------------------------------------
 // Page Budget & Geometry Constants
 // Standard Letter size at 96 DPI: 8.5" x 11" = 816px x 1056px
-// CSS @page margin: 0.3in = ~29px each side
-// Usable content height per Letter page: 1056 - (2 * 29) = 998px
+// CSS @page margin: 0.45in top/bottom (~43px each), 0.5in left/right (48px each)
+// Usable content width: 816 - (2 * 48) = 720px
+// Usable content height per Letter page: 1056 - (2 * 43) = 970px
 // ---------------------------------------------------------------------------
-const PAGE_HEIGHT_PX = 998;
-const PAGE_MARGIN_PX = 29;
+const PAGE_HEIGHT_PX = 970;
+const PAGE_MARGIN_X_PX = 48;
+const PAGE_MARGIN_Y_PX = 43;
+const APPROX_BULLET_HEIGHT_PX = 46;
 
 // ---------------------------------------------------------------------------
 // Render a single markdown file to PDF and return page geometry metrics
@@ -47,8 +50,8 @@ async function renderToPdf(mdPath, browser) {
     // Remove YAML frontmatter
     const contentWithoutFrontmatter = markdownContent.replace(/^---[\s\S]*?---\r?\n/, '');
 
-    // Remove Obsidian navigation links ("Back to:" lines with wiki-links)
-    const contentClean = contentWithoutFrontmatter.replace(/^Back to:.*\r?\n?/m, '');
+    // Remove Obsidian navigation links ("Back to:" or "**Back to:**" / "**Related:**" lines)
+    const contentClean = contentWithoutFrontmatter.replace(/^\*{0,2}(?:Back to|Related):\*{0,2}.*\r?\n?/m, '');
 
     // Derive output filenames from source markdown stem
     const baseName = path.basename(mdPath, '.md');
@@ -79,9 +82,9 @@ async function renderToPdf(mdPath, browser) {
 
     const page = await browser.newPage();
 
-    // Set viewport width to usable print area (Letter width minus horizontal margins)
-    const usableWidth = 816 - (2 * PAGE_MARGIN_PX);
-    await page.setViewportSize({ width: usableWidth, height: 1056 });
+    // Set viewport width to usable print area (Letter width minus horizontal 0.5in margins)
+    const usableWidth = 816 - (2 * PAGE_MARGIN_X_PX);
+    await page.setViewportSize({ width: usableWidth, height: 1056 - (2 * PAGE_MARGIN_Y_PX) });
 
     await page.setContent(fullHtml, { waitUntil: 'networkidle' });
 
@@ -101,12 +104,14 @@ async function renderToPdf(mdPath, browser) {
     const lastPageUsed = contentHeight - ((totalPages - 1) * PAGE_HEIGHT_PX);
     const lastPageFillPct = Math.round((lastPageUsed / PAGE_HEIGHT_PX) * 100);
     const roomRemainingPx = (totalPages * PAGE_HEIGHT_PX) - contentHeight;
-    // 1 bullet point ≈ 45px at 0.8rem body text + margins
-    const approxBulletsRemaining = Math.floor(roomRemainingPx / 45);
+    // 1 bullet point ≈ 46px at 0.81rem body text with 1.24 line-height + 0.22rem bottom margin
+    const approxBulletsRemaining = Math.floor(roomRemainingPx / APPROX_BULLET_HEIGHT_PX);
 
+    // Calibrated page-fill bands: <85% leaves noticeable bottom whitespace ('ROOM'),
+    // while 85%-95% provides balanced single-page visual density ('GOOD FIT').
     let verdict;
-    if (lastPageFillPct < 60) verdict = 'UNDERFILL';
-    else if (lastPageFillPct <= 80) verdict = 'ROOM';
+    if (lastPageFillPct < 65) verdict = 'UNDERFILL';
+    else if (lastPageFillPct <= 84) verdict = 'ROOM';
     else if (lastPageFillPct <= 95) verdict = 'GOOD FIT';
     else if (lastPageFillPct <= 100) verdict = 'TIGHT FIT';
     else verdict = 'OVERFLOW';
@@ -197,7 +202,7 @@ async function main() {
             if (m.approxBulletsRemaining > 0) {
                 console.log(`     Room: ~${m.approxBulletsRemaining} bullet points remaining (~${m.roomRemainingPx}px)`);
             } else if (m.lastPageFillPct > 100) {
-                console.log(`     Over by ~${Math.abs(m.roomRemainingPx)}px — trim ~${Math.ceil(Math.abs(m.roomRemainingPx) / 45)} bullet points`);
+                console.log(`     Over by ~${Math.abs(m.roomRemainingPx)}px — trim ~${Math.ceil(Math.abs(m.roomRemainingPx) / APPROX_BULLET_HEIGHT_PX)} bullet points`);
             }
         }
         console.log('  ' + '─'.repeat(60));
