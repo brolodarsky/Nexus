@@ -529,6 +529,37 @@ def test_spawn_conversation_target_section_and_broken_path_lint_pass(
     assert len(clean_convs) == 1
     seeded_parent_conv["created_ids"].append(clean_convs[0]["id"])
 
+    # 3. Verify `target_section` snapshots cap deep Archive/ trees (`max_depth=2`) and bulk folders (`max_files_per_dir=15`)
+    deep_archive = career_dir / "Archive" / "2025"
+    deep_archive.mkdir(parents=True)
+    (deep_archive / "Retired Mission.md").write_text("# Old", encoding="utf-8")
+    nested_sub_archive = career_dir / "3.1.3. Portfolio" / "Archive" / "2025"
+    nested_sub_archive.mkdir(parents=True)
+    (nested_sub_archive / "Old Cover Letter.md").write_text("# Old CL", encoding="utf-8")
+    saved_listings = career_dir / "Saved Job Listings"
+    saved_listings.mkdir(parents=True)
+    for idx in range(1, 21):
+        (saved_listings / f"2026-12-{idx:02d} - Co{idx:02d} - Role.md").write_text("# JD", encoding="utf-8")
+
+    capped = spawn_seeded_conversation(
+        title="Job Sprint — Capped Snapshot",
+        context_brief="Hydrate [[Job Hunt War Room]].",
+        parent_conversation_id=parent_id,
+        nest_under_parent=True,
+        target_section="3. Operations/3.1. Career Strategy & Revenue",
+    )
+    seeded_parent_conv["created_ids"].append(capped["conversation_id"])
+    capped_brief = get_chat_history(capped["conversation_id"])[0]["content"]
+    # Depth-2 folders omit depth-3 files (`Retired Mission.md`) and collapse depth-3 child dirs inline (`Archive/ [2025]`)
+    assert "2025/" in capped_brief
+    assert "Retired Mission.md" not in capped_brief
+    assert "Archive/ [2025]" in capped_brief
+    assert "Old Cover Letter.md" not in capped_brief
+    # Bulk `Saved Job Listings/` omits the 5 earliest entries and preserves the 15 most recent ISO-dated entries
+    assert "... (+5 earlier files; call get_directory_structure to list all)" in capped_brief
+    assert "2026-12-01 - Co01 - Role.md" not in capped_brief
+    assert "2026-12-20 - Co20 - Role.md" in capped_brief
+
 
 def test_branch_and_merge_preserve_remembered_model(client):
     """Verify fork, tangent, and nested seeded branches inherit last_model_* and merge preserves parent's model."""

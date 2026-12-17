@@ -19,11 +19,13 @@ from pathlib import Path
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Sequence
 
+from nexus.core.trace import resolve_thread_run_id
+
 # DB_PATH: Resolves to `src/nexus/hitl.db`, the SQLite ledger for Two-Phase Commit (HITL) file mutations
 DB_PATH = Path(__file__).resolve().parent.parent / "hitl.db"
 
 # _hitl_execution_context: Holds the active turn/subagent provenance (`conversation_id`, `thread_id`,
-# `agent_id`, `agent_role`) so `modify_file` and `create_file` automatically record full lineage in `hitl.db`.
+# `agent_id`, `agent_role`, `run_id`) so `modify_file` and `create_file` automatically record full lineage in `hitl.db`.
 _hitl_execution_context: ContextVar[Optional[Dict[str, Optional[str]]]] = ContextVar(
     "hitl_execution_context",
     default=None,
@@ -35,8 +37,9 @@ def set_hitl_execution_context(
     thread_id: Optional[str] = None,
     agent_id: Optional[str] = None,
     agent_role: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> Token:
-    """Sets or updates the execution provenance (`conversation_id`, `thread_id`, `agent_id`, `agent_role`) in the current `ContextVar`.
+    """Sets or updates the execution provenance (`conversation_id`, `thread_id`, `agent_id`, `agent_role`, `run_id`) in the current `ContextVar`.
 
     Returns:
         Token: A contextvars reset token that callers (e.g. `spawn_subagent`) can pass to `reset_hitl_execution_context(token)`
@@ -51,6 +54,8 @@ def set_hitl_execution_context(
         current["agent_id"] = agent_id
     if agent_role is not None:
         current["agent_role"] = agent_role
+    if run_id is not None:
+        current["run_id"] = run_id
     return _hitl_execution_context.set(current)
 
 
@@ -60,7 +65,7 @@ def reset_hitl_execution_context(token: Token) -> None:
 
 
 def get_hitl_execution_context() -> Dict[str, Optional[str]]:
-    """Returns a copy of the active HITL execution provenance (`conversation_id`, `thread_id`, `agent_id`, `agent_role`)."""
+    """Returns a copy of the active HITL execution provenance (`conversation_id`, `thread_id`, `agent_id`, `agent_role`, `run_id`)."""
     return dict(_hitl_execution_context.get() or {})
 
 # _file_mutation_locks: Per-target-file mutexes ensuring concurrent tool calls serialize their
@@ -170,10 +175,11 @@ def init_db():
                 thread_id TEXT,
                 agent_id TEXT,
                 agent_role TEXT,
-                destination_file TEXT
+                destination_file TEXT,
+                run_id TEXT
             )
         ''')
-        # Idempotent schema migration: add provenance, destination_file, rejection_reason, and resolved_at columns
+        # Idempotent schema migration: add provenance, destination_file, rejection_reason, resolved_at, and run_id columns
         cursor.execute("PRAGMA table_info(transactions)")
         existing_cols = {row["name"] for row in cursor.fetchall()}
         for col_name, col_type in (
@@ -184,6 +190,7 @@ def init_db():
             ("destination_file", "TEXT"),
             ("rejection_reason", "TEXT"),
             ("resolved_at", "TIMESTAMP"),
+            ("run_id", "TEXT"),
         ):
             if col_name not in existing_cols:
                 cursor.execute(f"ALTER TABLE transactions ADD COLUMN {col_name} {col_type}")
@@ -229,6 +236,7 @@ def init_db():
                 thread_id TEXT,
                 agent_id TEXT,
                 agent_role TEXT,
+                run_id TEXT,
                 detail TEXT,
                 forced INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -236,6 +244,12 @@ def init_db():
                 delivered_run_id TEXT
             )
         ''')
+        # Idempotent migration for existing `hitl_outcomes` tables missing `run_id`
+        cursor.execute("PRAGMA table_info(hitl_outcomes)")
+        existing_outcome_cols = {row["name"] for row in cursor.fetchall()}
+        for col_name, col_type in (("run_id", "TEXT"),):
+            if col_name not in existing_outcome_cols:
+                cursor.execute(f"ALTER TABLE hitl_outcomes ADD COLUMN {col_name} {col_type}")
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_hitl_outcomes_conv_undelivered "
             "ON hitl_outcomes (conversation_id, delivered_at, id)"
@@ -324,11 +338,12 @@ def add_transaction(
     agent_id: Optional[str] = None,
     agent_role: Optional[str] = None,
     destination_file: Optional[str] = None,
+    run_id: Optional[str] = None,
 ) -> int:
     """Inserts a pending HITL transaction or coalesces in-place if `target_file` already has a pending edit.
 
-    Automatically enriches the row with `conversation_id`, `thread_id`, `agent_id`, and `agent_role` from
-    `get_hitl_execution_context()` when not explicitly supplied by the caller.
+    Automatically enriches the row with `conversation_id`, `thread_id`, `agent_id`, `agent_role`, and `run_id` from
+    `get_hitl_execution_context()` (or `resolve_thread_run_id()`) when not explicitly supplied by the caller.
     Supports atomic file moves (`action_type="move"` / `"move_file"`) by storing `destination_file`,
     and file deletions (`action_type="delete"` / `"delete_file"`).
 
@@ -343,8 +358,17 @@ def add_transaction(
     eff_convo_id = conversation_id if conversation_id is not None else ctx.get("conversation_id")
     eff_thread_id = thread_id if thread_id is not None else ctx.get("thread_id")
     eff_agent_id = agent_id if agent_id is not None else (ctx.get("agent_id") or ("nexus" if agent_name in ("nexus_agent", "nexus", "NexusAgent") else agent_name))
-    eff_agent_role = agent_role if agent_role is not None else (ctx.get("agent_role") or ("Commander" if agent_name in ("nexus_agent", "nexus", "NexusAgent") else agent_name))
+    eff_agent_role = agent_role if agent_role is not None else (ctx.get("agent_role") or ("Head Agent" if agent_name in ("nexus_agent", "nexus", "NexusAgent") else agent_name))
     eff_agent_name = ctx.get("agent_role") or agent_role or agent_name
+    eff_run_id = (
+        run_id
+        if run_id is not None
+        else (
+            ctx.get("run_id")
+            or resolve_thread_run_id(eff_thread_id)
+            or resolve_thread_run_id(eff_convo_id)
+        )
+    )
 
     norm_target = _normalize_target_file(target_file)
     norm_dest = _normalize_target_file(destination_file) if destination_file else None
@@ -386,6 +410,7 @@ def add_transaction(
                 merged_agent_id = eff_agent_id or newest.get("agent_id") or oldest.get("agent_id")
                 merged_agent_role = eff_agent_role or newest.get("agent_role") or oldest.get("agent_role")
                 merged_dest = norm_dest or newest.get("destination_file")
+                merged_run_id = eff_run_id or newest.get("run_id") or oldest.get("run_id")
 
                 cursor.execute(
                     '''
@@ -401,6 +426,7 @@ def add_transaction(
                         agent_id = ?,
                         agent_role = ?,
                         destination_file = ?,
+                        run_id = ?,
                         created_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     ''',
@@ -416,6 +442,7 @@ def add_transaction(
                         merged_agent_id,
                         merged_agent_role,
                         merged_dest,
+                        merged_run_id,
                         tx_id,
                     ),
                 )
@@ -435,8 +462,8 @@ def add_transaction(
                 '''
                 INSERT INTO transactions
                 (agent_name, action_type, target_file, original_content, proposed_content, reasoning, status,
-                 conversation_id, thread_id, agent_id, agent_role, destination_file)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
+                 conversation_id, thread_id, agent_id, agent_role, destination_file, run_id)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
                 ''',
                 (
                     eff_agent_name,
@@ -450,6 +477,7 @@ def add_transaction(
                     eff_agent_id,
                     eff_agent_role,
                     norm_dest,
+                    eff_run_id,
                 ),
             )
             tx_id = cursor.lastrowid
@@ -459,7 +487,11 @@ def add_transaction(
 
 def get_pending_transactions() -> List[Dict[str, Any]]:
     with get_db_connection() as conn:
-        rows = conn.execute("SELECT * FROM transactions WHERE status = 'pending' ORDER BY created_at DESC").fetchall()
+        # Order oldest-first (FIFO) so reviewers walk through queued edits chronologically;
+        # `id ASC` breaks ties deterministically when multiple edits stage within the same 1-second SQLite timestamp.
+        rows = conn.execute(
+            "SELECT * FROM transactions WHERE status = 'pending' ORDER BY created_at ASC, id ASC"
+        ).fetchall()
         return [dict(row) for row in rows]
 
 
@@ -514,6 +546,7 @@ def record_hitl_outcome(
     thread_id = tx.get("thread_id")
     agent_id = tx.get("agent_id")
     agent_role = tx.get("agent_role") or tx.get("agent_name")
+    run_id = tx.get("run_id")
     clean_detail = (detail or "").strip() or None
     forced_int = 1 if forced else 0
 
@@ -523,9 +556,9 @@ def record_hitl_outcome(
             '''
             INSERT INTO hitl_outcomes (
                 tx_id, outcome, action_type, target_file, destination_file,
-                conversation_id, thread_id, agent_id, agent_role, detail, forced
+                conversation_id, thread_id, agent_id, agent_role, run_id, detail, forced
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ''',
             (
                 tx_id,
@@ -537,6 +570,7 @@ def record_hitl_outcome(
                 thread_id,
                 agent_id,
                 agent_role,
+                run_id,
                 clean_detail,
                 forced_int,
             ),
@@ -1531,7 +1565,7 @@ def get_recent_revisions(limit: int = 20) -> List[Dict[str, Any]]:
             '''
             SELECT r.id, r.tx_id, r.target_file, r.destination_file, r.rolled_back, r.created_at, r.rolled_back_at,
                    t.agent_name, t.action_type, t.reasoning,
-                   t.conversation_id, t.thread_id, t.agent_id, t.agent_role
+                   t.conversation_id, t.thread_id, t.agent_id, t.agent_role, t.run_id
             FROM revisions r
             JOIN transactions t ON t.id = r.tx_id
             ORDER BY r.id DESC

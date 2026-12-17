@@ -41,8 +41,13 @@ def test_engine_settings_timeout_and_retries_defaults(monkeypatch: pytest.Monkey
     """Verify EngineSettings per-tier timeout/retry defaults, medium primary tier, and .env overrides."""
     settings = EngineSettings()
     assert settings.nexus_primary_tier == "medium"
+    assert settings.gemini_model_ultra == "gemini-4-carbon"
     assert settings.gemini_model_strong == "gemini-4-neon"
     assert settings.gemini_model_medium == "gemini-4-hydrogen"
+    assert settings.gemini_model_low == "gemini-3.5-flash-lite"
+    assert settings.anthropic_model_ultra == "claude-fable-5-2"
+    assert settings.openai_model_ultra == "gpt-6-astra"
+    assert settings.openai_model_low == "gpt-6-luna"
     assert settings.nexus_allow_strong_subagents is False
     assert settings.ai_timeout_strong == 180
     assert settings.ai_max_retries_strong == 1
@@ -66,6 +71,10 @@ def test_get_chat_model_applies_timeout_and_retries(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-xyz")
     monkeypatch.delenv("AI_REQUEST_TIMEOUT", raising=False)
     monkeypatch.delenv("AI_MAX_RETRIES", raising=False)
+
+    ultra_gemini = get_chat_model(tier="ultra")
+    assert getattr(ultra_gemini, "timeout", None) == 180
+    assert getattr(ultra_gemini, "max_retries", None) == 1
 
     strong_gemini = get_chat_model(tier="strong")
     assert getattr(strong_gemini, "timeout", None) == 180
@@ -143,9 +152,11 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
     assert catalog["default_tier"] == "medium"
     assert catalog["default_model"] == "gemini-4-hydrogen"
     assert [m["label"] for m in catalog["models"]] == [
+        "Gemini 4 Carbon",
         "Gemini 4 Neon",
         "Gemini 4 Hydrogen",
-        "Gemini 3.8 Flash",
+        "Gemini 3.5 Flash-Lite",
+        "Claude Fable 5.2",
         "Claude Opus 5.5",
         "Claude Sonnet 5.5",
         "Claude Haiku 5.5",
@@ -161,6 +172,12 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
         assert entry["pricing"]["output_per_m"] > 0
         assert entry["pricing"]["cached_per_m"] > 0
 
+    ultra_entry = next(m for m in catalog["models"] if m["id"] == "ultra")
+    assert ultra_entry["model_name"] == "gemini-4-carbon"
+    assert ultra_entry["short_label"] == "Carbon"
+    assert ultra_entry["pricing"]["summary"] == "$4 / $20"
+    assert ultra_entry["pricing"]["note"] is None
+
     strong_entry = next(m for m in catalog["models"] if m["id"] == "strong")
     assert strong_entry["model_name"] == "gemini-4-neon"
     assert strong_entry["short_label"] == "Neon"
@@ -174,9 +191,19 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
     assert hydrogen_entry["pricing"]["summary"] == "$1.50 / $7.50"
 
     low_entry = next(m for m in catalog["models"] if m["id"] == "low")
-    assert low_entry["model_name"] == "gemini-3.8-flash"
-    assert low_entry["pricing"]["summary"] == "$0.75 / $3.75"
+    assert low_entry["model_name"] == "gemini-3.5-flash-lite"
+    assert low_entry["short_label"] == "Flash-Lite"
+    assert low_entry["pricing"]["summary"] == "$0.30 / $2.50"
+    assert low_entry["pricing"]["note"] is None
 
+    assert any(
+        m["id"] == "claude-fable-5-2"
+        and m["tier"] == "ultra"
+        and m["provider"] == "anthropic"
+        and m["short_label"] == "Fable 5.2"
+        and m["pricing"]["summary"] == "$8 / $40"
+        for m in catalog["models"]
+    )
     assert any(
         m["id"] == "claude-opus-5-5"
         and m["tier"] == "strong"
@@ -201,6 +228,21 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
         for m in catalog["models"]
     )
 
+    ultra_cfg = resolve_model_config("ultra")
+    assert ultra_cfg["tier"] == "ultra"
+    assert ultra_cfg["provider"] == "gemini"
+    assert ultra_cfg["model_name"] == "gemini-4-carbon"
+
+    carbon_cfg = resolve_model_config("gemini-4-carbon")
+    assert carbon_cfg["tier"] == "ultra"
+    assert carbon_cfg["provider"] == "gemini"
+    assert carbon_cfg["model_name"] == "gemini-4-carbon"
+
+    carbon_alias_cfg = resolve_model_config("carbon")
+    assert carbon_alias_cfg["tier"] == "ultra"
+    assert carbon_alias_cfg["provider"] == "gemini"
+    assert carbon_alias_cfg["model_name"] == "gemini-4-carbon"
+
     strong_cfg = resolve_model_config("strong")
     assert strong_cfg["tier"] == "strong"
     assert strong_cfg["provider"] == "gemini"
@@ -218,7 +260,7 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
 
     low_cfg = resolve_model_config("low")
     assert low_cfg["tier"] == "low"
-    assert low_cfg["model_name"] == "gemini-3.8-flash"
+    assert low_cfg["model_name"] == "gemini-3.5-flash-lite"
 
     med_cfg = resolve_model_config("medium")
     assert med_cfg["tier"] == "medium"
@@ -232,6 +274,26 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
     hydrogen_alias_cfg = resolve_model_config("hydrogen")
     assert hydrogen_alias_cfg["tier"] == "medium"
     assert hydrogen_alias_cfg["provider"] == "gemini"
+
+    fable_cfg = resolve_model_config("claude-fable-5-2")
+    assert fable_cfg["tier"] == "ultra"
+    assert fable_cfg["provider"] == "anthropic"
+    assert fable_cfg["model_name"] == "claude-fable-5-2"
+
+    fable_dot_cfg = resolve_model_config("claude-fable-5.2")
+    assert fable_dot_cfg["tier"] == "ultra"
+    assert fable_dot_cfg["provider"] == "anthropic"
+    assert fable_dot_cfg["model_name"] == "claude-fable-5-2"
+
+    astra_cfg = resolve_model_config("gpt-6-astra")
+    assert astra_cfg["tier"] == "ultra"
+    assert astra_cfg["provider"] == "openai"
+    assert astra_cfg["model_name"] == "gpt-6-astra"
+
+    luna_cfg = resolve_model_config("gpt-6-luna")
+    assert luna_cfg["tier"] == "low"
+    assert luna_cfg["provider"] == "openai"
+    assert luna_cfg["model_name"] == "gpt-6-luna"
 
     opus_cfg = resolve_model_config("claude-opus-5-5")
     assert opus_cfg["tier"] == "strong"
@@ -694,8 +756,12 @@ def test_infer_message_provider_metadata_and_structural_markers() -> None:
     assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model_provider": "openai"})) == "openai"
 
     # Model-name fallback without model_provider
+    assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model_name": "gemini-4-carbon"})) == "gemini"
     assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model_name": "gemini-4-hydrogen"})) == "gemini"
+    assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model": "claude-fable-5-2"})) == "anthropic"
     assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model": "claude-opus-5-5"})) == "anthropic"
+    assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model_name": "gpt-6-astra"})) == "openai"
+    assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model_name": "gpt-6-luna"})) == "openai"
     assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model_name": "gpt-5.6-sol"})) == "openai"
 
     # Structural marker fallback without response_metadata
@@ -961,14 +1027,14 @@ def test_run_nexus_agent_with_trace_invalid_signature_diagnostic_message(monkeyp
     """Verify run_nexus_agent_with_trace returns an actionable diagnostic when INVALID_THOUGHT_SIGNATURE bubbles out."""
     mock_graph = MagicMock()
     mock_graph.invoke.side_effect = Exception(
-        "Error calling model 'gemini-3.8-flash' (INVALID_ARGUMENT): 400 INVALID_ARGUMENT. "
+        "Error calling model 'gemini-3.5-flash-lite' (INVALID_ARGUMENT): 400 INVALID_ARGUMENT. "
         "{'error': {'message': 'Invalid thought signature.', 'details': [{'reason': 'INVALID_THOUGHT_SIGNATURE'}]}}"
     )
     monkeypatch.setattr("nexus.agent.api.nexus_graph", mock_graph)
 
     res = run_nexus_agent_with_trace(query="Test query", thread_id="test_sig_thread", model_tier="low")
     assert "INVALID_THOUGHT_SIGNATURE" in res["response"]
-    assert "gemini-3.8-flash" in res["response"]
+    assert "gemini-3.5-flash-lite" in res["response"]
     assert "reasoning signature mismatch" in res["response"]
     assert res["confidence"] == 0.0
 
@@ -986,8 +1052,8 @@ def test_get_chat_model_enables_thinking_for_gemini_and_anthropic(monkeypatch: p
     gem_disabled = get_chat_model(tier="low", include_thoughts=False)
     assert getattr(gem_disabled, "include_thoughts", None) is False
 
-    # Anthropic 5.5 models enable summarized adaptive thinking and 16384 max_tokens floor without temperature
-    for claude_model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
+    # Anthropic 5.x models enable summarized adaptive thinking and 16384 max_tokens floor without temperature
+    for claude_model in ("claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"):
         ant_llm = get_chat_model(tier=claude_model)
         assert getattr(ant_llm, "thinking", None) == {"type": "adaptive", "display": "summarized"}
         assert getattr(ant_llm, "max_tokens", None) == 16384
@@ -1117,7 +1183,7 @@ def test_invoke_llm_with_resilience_thinking_unsupported_self_heals() -> None:
 
 
 def test_spawn_subagent_clamps_strong_tier_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify spawn_subagent clamps model_tier='strong' -> 'low' unless NEXUS_ALLOW_STRONG_SUBAGENTS=true."""
+    """Verify spawn_subagent clamps model_tier='strong' and 'ultra' -> 'low' unless NEXUS_ALLOW_STRONG_SUBAGENTS=true."""
     from nexus.agent.subagent import spawn_subagent
     import nexus.core.config as config_mod
 
@@ -1141,12 +1207,16 @@ def test_spawn_subagent_clamps_strong_tier_by_default(monkeypatch: pytest.Monkey
 
     out_clamped = spawn_subagent.invoke({"task_prompt": "Inspect logs", "model_tier": "strong"})
     assert out_clamped == "Clamped synthesis"
-    assert recorded_tiers == ["low"]
+    out_ultra_clamped = spawn_subagent.invoke({"task_prompt": "Inspect deep logs", "model_tier": "ultra"})
+    assert out_ultra_clamped == "Clamped synthesis"
+    assert recorded_tiers == ["low", "low"]
 
     monkeypatch.setenv("NEXUS_ALLOW_STRONG_SUBAGENTS", "true")
     out_allowed = spawn_subagent.invoke({"task_prompt": "Deep synthesis", "model_tier": "strong"})
     assert out_allowed == "Clamped synthesis"
-    assert recorded_tiers == ["low", "strong"]
+    out_ultra_allowed = spawn_subagent.invoke({"task_prompt": "Ultra synthesis", "model_tier": "ultra"})
+    assert out_ultra_allowed == "Clamped synthesis"
+    assert recorded_tiers == ["low", "low", "strong", "ultra"]
 
 
 def test_langsmith_opt_in_and_startup_warning(monkeypatch: pytest.MonkeyPatch) -> None:

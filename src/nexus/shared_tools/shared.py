@@ -924,26 +924,54 @@ def modify_file(
     section_heading: Optional[str] = None,
     section_mode: Optional[Literal["append", "replace"]] = None,
 ) -> str:
-    """Surgically patch a Vault note via single `target`/`replacement`, multi-hunk `edits`, or `section_heading`.
+    """Surgically patch a Vault note via ONE mutually exclusive mode: `target`/`replacement`, `edits`, or `section_heading`.
 
-    Rejects ambiguous duplicate matches; stacks onto pending HITL edits; verifies `[[Wiki-Links]]` and `{{cache:<key>}}`.
+    Rejects mixed modes & ambiguous matches; stacks onto pending HITL edits; verifies `[[Wiki-Links]]` and `{{cache:<key>}}`.
 
     Args:
         file_path: Vault-relative path or unique filename.
-        target: Unique contiguous text block to replace (omit when using `edits` or `section_heading`).
-        replacement: Replacement text (or appended/section body when `section_heading` is set; supports `{{cache:<key>}}`).
+        target: Unique contiguous text block to replace (mutually exclusive with `edits` and `section_heading`).
+        replacement: Replacement text (or appended / FULL section body when `section_heading` is set; supports `{{cache:<key>}}`).
         reasoning: Concise justification for HITL review.
-        edits: Optional list of `{"target": "...", "replacement": "..."}` dicts applied atomically in one turn.
-        section_heading: Optional heading or `'# Parent > ## Child'` path for zero-echo section edits.
-        section_mode: `'append'` (default when `section_heading` is set) or `'replace'`.
+        edits: Optional list of `{"target": "...", "replacement": "..."}` dicts applied atomically (mutually exclusive with `target`, `replacement`, `section_heading`).
+        section_heading: Optional heading or `'# Parent > ## Child'` path for zero-echo section edits (mutually exclusive with `target` and `edits`; never pass as scoping metadata for `target`).
+        section_mode: Only with `section_heading`: `'append'` (default; appends to section end) or `'replace'` (overwrites ENTIRE section body).
     """
     from nexus.core.hitl_queue import add_transaction, get_file_mutation_lock, get_pending_for_file
     from nexus.shared_tools.vault_reader import apply_markdown_section_edit, resolve_vault_note_path
 
+    # Treat whitespace-only optional strings and empty `edits=[]` as unset so serialized empty defaults do not false-positive.
     has_section = bool(section_heading and section_heading.strip())
+    has_section_mode = bool(section_mode and section_mode.strip())
     has_batch = bool(edits)
+    has_target = bool(target)
+    has_replacement = bool(replacement)
 
-    if not has_section and not has_batch and not target:
+    # Reject mixed edit modes up front before file resolution or HITL locking; otherwise `if has_section:` silently
+    # discards `target`/`edits` and `section_mode='replace'` overwrites the entire section body (incident #2147 / run 5e8ba4b5).
+    if has_section_mode and not has_section:
+        return "Error: `section_mode` can only be used together with `section_heading` in `modify_file`."
+
+    if has_section and has_target:
+        return (
+            "Error: Cannot combine `section_heading` with `target` in `modify_file` — they are mutually exclusive edit modes. "
+            "For a surgical replacement inside a section, omit `section_heading` and `section_mode` and pass only `target` + `replacement`. "
+            "To append to or rewrite an entire section, omit `target` and pass `section_heading` + `section_mode` (`'append'` or `'replace'`) + `replacement`."
+        )
+
+    if has_section and has_batch:
+        return (
+            "Error: Cannot combine `section_heading` with `edits` in `modify_file` — they are mutually exclusive edit modes. "
+            "Use either `edits` for multi-hunk replacements or `section_heading` + `replacement` for a section-level edit."
+        )
+
+    if has_batch and (has_target or has_replacement):
+        return (
+            "Error: Cannot combine `edits` with top-level `target` or `replacement` in `modify_file` — "
+            "pass all hunks inside `edits=[{\"target\": ..., \"replacement\": ...}]`."
+        )
+
+    if not has_section and not has_batch and not has_target:
         return (
             "Error: `target` cannot be empty in `modify_file` (unless `edits` or `section_heading` is provided). "
             "Read the file first and pass a unique text block to replace, or use `create_file` for new files."
@@ -1502,6 +1530,7 @@ _FETCH_EMAILS_AUTO_BODY_CAP = 20
 # - summary: optional lightweight metadata dict from `list_messages()` used for graceful error fallback.
 # - service_cache: per-call cache mapping `account -> Gmail Resource` to avoid rebuilding Discovery clients.
 # - gmail_engine_mod: imported `nexus.shared_tools.gmail_engine` module reference.
+# - save_attachments: when True, stages raw attachments and non-pixel inline photos under `logs/email_attachments/<id>/`.
 # - Returns: structured dict with full body (up to `_BODY_CHAR_LIMIT`), non-text metadata, and `cache://email/<id>` key.
 def _hydrate_email_message_entry(
     msg_id: str,
@@ -1509,8 +1538,9 @@ def _hydrate_email_message_entry(
     summary: Optional[Dict[str, Any]],
     service_cache: dict[str, object],
     gmail_engine_mod: Any,
+    save_attachments: bool = False,
 ) -> Dict[str, Any]:
-    """Fetch, cache verbatim (`cache://email/<id>`), and format one full email entry with graceful fallback."""
+    """Fetch, cache verbatim (`cache://email/<id>` + attachment text), and format one full email entry."""
     last_exc: Optional[Exception] = None
     msg: Optional[Dict[str, Any]] = None
     resolved_acc = candidate_accounts[0] if candidate_accounts else "default"
@@ -1519,7 +1549,16 @@ def _hydrate_email_message_entry(
         try:
             if acc not in service_cache:
                 service_cache[acc] = gmail_engine_mod.get_gmail_service(account=acc)
-            msg = gmail_engine_mod.get_message(msg_id, account=acc, service=service_cache[acc])
+            # Only pass `save_attachments_dir` when explicitly requested so 3-arg test stubs remain compatible
+            if save_attachments:
+                msg = gmail_engine_mod.get_message(
+                    msg_id,
+                    account=acc,
+                    service=service_cache[acc],
+                    save_attachments_dir=gmail_engine_mod.ATTACHMENT_CACHE_DIR,
+                )
+            else:
+                msg = gmail_engine_mod.get_message(msg_id, account=acc, service=service_cache[acc])
             resolved_acc = acc
             break
         except Exception as exc:
@@ -1548,57 +1587,106 @@ def _hydrate_email_message_entry(
         return fallback_entry
 
     full_body = str(msg.get("body") or "")
-    attachments = msg.get("attachments") or []
+    raw_attachments = msg.get("attachments") or []
     inline_media = msg.get("inline_media") or []
     non_text_notice = str(msg.get("non_text_notice") or "").strip()
     effective_acc = msg.get("account", resolved_acc)
     to_header = str(msg.get("to") or "").strip()
     cc_header = str(msg.get("cc") or "").strip()
 
+    # Build sanitized attachment metadata list (replacing raw unbounded `extracted_text` with bounded preview + `cache://`)
+    sanitized_attachments: List[Any] = []
+    extracted_doc_sections: List[str] = []
     cache_key: Optional[str] = None
     try:
         from nexus.core.conversation_cache import get_active_conversation_id, put_capture
 
         convo_id = get_active_conversation_id()
-        recipient_lines = ""
-        if to_header:
-            recipient_lines += f"- **To:** {to_header}\n"
-        if cc_header:
-            recipient_lines += f"- **Cc:** {cc_header}\n"
-
-        attachment_lines = ""
-        if attachments:
-            att_summary = ", ".join(
-                f"{a['filename']} ({a['mime_type']}, {a['size']})"
-                if isinstance(a, dict)
-                else str(a)
-                for a in attachments
-            )
-            attachment_lines += f"- **Attachments:** {att_summary}\n"
-        if non_text_notice:
-            attachment_lines += f"- **Non-Text Notice:** {non_text_notice}\n"
-
-        email_doc = (
-            f"# {msg.get('subject') or '(No Subject)'}\n"
-            f"- **From:** {msg.get('sender') or ''}\n"
-            f"{recipient_lines}"
-            f"- **Date:** {msg.get('date') or ''}\n"
-            f"- **Account:** {effective_acc}\n"
-            f"- **Message ID:** {msg['id']}\n"
-            f"- **Thread ID:** {msg.get('thread_id') or ''}\n"
-            f"{attachment_lines}\n"
-            f"{full_body}"
-        )
-        cache_key = put_capture(
-            conversation_id=convo_id,
-            source_type="email",
-            title=str(msg.get("subject") or f"Email {msg['id']}"),
-            content=email_doc,
-            source_url=None,
-            cache_key=f"cache://email/{msg['id']}",
-        )
     except Exception:
-        cache_key = None
+        convo_id = None
+        put_capture = None  # type: ignore[assignment]
+
+    for att_idx, att in enumerate(raw_attachments, start=1):
+        if not isinstance(att, dict):
+            sanitized_attachments.append(att)
+            continue
+
+        att_copy = {k: v for k, v in att.items() if k != "extracted_text"}
+        extracted_text = str(att.get("extracted_text") or "").strip()
+        if extracted_text:
+            att_cache_key: Optional[str] = None
+            if convo_id and put_capture is not None:
+                try:
+                    att_cache_key = put_capture(
+                        conversation_id=convo_id,
+                        source_type="email_attachment",
+                        title=f"{att.get('filename', 'attachment')} ({msg.get('subject') or msg['id']})",
+                        content=extracted_text,
+                        source_url=att.get("saved_path"),
+                        cache_key=f"cache://email/{msg['id']}/att/{att_idx}",
+                    )
+                except Exception:
+                    att_cache_key = None
+
+            att_copy["extracted_chars"] = len(extracted_text)
+            att_copy["text_preview"] = extracted_text[:1500]
+            if att_cache_key:
+                att_copy["cache_key"] = att_cache_key
+
+            section_meta = []
+            if att_cache_key:
+                section_meta.append(f"cache: {att_cache_key}")
+            if att.get("saved_path"):
+                section_meta.append(f"saved: {att['saved_path']}")
+            meta_suffix = f" ({', '.join(section_meta)})" if section_meta else ""
+            extracted_doc_sections.append(
+                f"## Attachment {att_idx}: {att.get('filename', '(unnamed)')}{meta_suffix}\n\n{extracted_text[:4000]}"
+            )
+        sanitized_attachments.append(att_copy)
+
+    if convo_id and put_capture is not None:
+        try:
+            recipient_lines = ""
+            if to_header:
+                recipient_lines += f"- **To:** {to_header}\n"
+            if cc_header:
+                recipient_lines += f"- **Cc:** {cc_header}\n"
+
+            attachment_lines = ""
+            if sanitized_attachments:
+                att_summary = ", ".join(
+                    f"{a['filename']} ({a['mime_type']}, {a['size']})"
+                    if isinstance(a, dict)
+                    else str(a)
+                    for a in sanitized_attachments
+                )
+                attachment_lines += f"- **Attachments:** {att_summary}\n"
+            if non_text_notice:
+                attachment_lines += f"- **Non-Text Notice:** {non_text_notice}\n"
+
+            extracted_append = ("\n\n" + "\n\n".join(extracted_doc_sections)) if extracted_doc_sections else ""
+            email_doc = (
+                f"# {msg.get('subject') or '(No Subject)'}\n"
+                f"- **From:** {msg.get('sender') or ''}\n"
+                f"{recipient_lines}"
+                f"- **Date:** {msg.get('date') or ''}\n"
+                f"- **Account:** {effective_acc}\n"
+                f"- **Message ID:** {msg['id']}\n"
+                f"- **Thread ID:** {msg.get('thread_id') or ''}\n"
+                f"{attachment_lines}\n"
+                f"{full_body}"
+                f"{extracted_append}"
+            )
+            cache_key = put_capture(
+                conversation_id=convo_id,
+                source_type="email",
+                title=str(msg.get("subject") or f"Email {msg['id']}"),
+                content=email_doc,
+                source_url=None,
+                cache_key=f"cache://email/{msg['id']}",
+            )
+        except Exception:
+            cache_key = None
 
     email_entry: Dict[str, Any] = {
         "id": msg["id"],
@@ -1615,8 +1703,8 @@ def _hydrate_email_message_entry(
         email_entry["to"] = to_header
     if cc_header:
         email_entry["cc"] = cc_header
-    if attachments:
-        email_entry["attachments"] = attachments
+    if sanitized_attachments:
+        email_entry["attachments"] = sanitized_attachments
     if inline_media:
         email_entry["inline_media"] = inline_media
     if non_text_notice:
@@ -1633,6 +1721,7 @@ def _hydrate_email_message_entry(
 # - account: str = "all" targets all configured Gmail accounts or a single concrete alias/email.
 # - include_body: bool = False returns lightweight metadata + snippet by default (two-phase scan-then-hydrate); True hydrates up to 20 bodies immediately.
 # - message_ids: Optional[List[str]] = None batch-hydrates full bodies (plus cache://email/<id> & non-text notices) for exact selected Gmail IDs.
+# - save_attachments: bool = False saves raw attachments/inline photos to `logs/email_attachments/<id>/` when hydrating.
 @tool
 def fetch_emails(
     count: int = 10,
@@ -1641,6 +1730,7 @@ def fetch_emails(
     account: str = "all",
     include_body: bool = False,
     message_ids: Optional[List[str]] = None,
+    save_attachments: bool = False,
 ) -> str:
     """Two-phase Gmail search and selective body hydration across connected accounts.
 
@@ -1654,6 +1744,7 @@ def fetch_emails(
         account: `'all'` (default), `'default'`, or specific account alias/email.
         include_body: Set True to hydrate up to 20 full bodies immediately (default: False).
         message_ids: Exact Gmail IDs to batch-hydrate full bodies and `cache://email/<id>` captures.
+        save_attachments: Save raw attachments/inline photos to logs/email_attachments/<id>/ (default: False).
     """
     from nexus.shared_tools import gmail_engine
 
@@ -1686,6 +1777,7 @@ def fetch_emails(
                     summary=None,
                     service_cache=service_cache,
                     gmail_engine_mod=gmail_engine,
+                    save_attachments=save_attachments,
                 )
                 for mid in deduped_ids
             ]
@@ -1750,6 +1842,7 @@ def fetch_emails(
                     summary=s,
                     service_cache=service_cache,
                     gmail_engine_mod=gmail_engine,
+                    save_attachments=save_attachments,
                 )
             )
         return json.dumps(emails, ensure_ascii=False)
@@ -1913,6 +2006,35 @@ def create_email_draft(
 
 
 @tool
+def send_self_email(
+    subject: str,
+    body: str,
+    render_markdown: bool = True,
+    account: str = "default",
+) -> str:
+    """Send a digest email strictly to Bill's primary self Gmail address (never third-party recipients).
+
+    Args:
+        subject: Email subject line.
+        body: Markdown (or plain-text) email body; converted to styled HTML tables/links when `render_markdown=True`.
+        render_markdown: Convert Markdown body to multipart HTML + plain text (default: True).
+        account: Primary self mailbox alias (default: `"default"`; secondary accounts are rejected).
+    """
+    from nexus.shared_tools import gmail_engine
+
+    try:
+        res = gmail_engine.send_self_email(
+            subject=subject,
+            body=body,
+            account=account,
+            render_markdown=render_markdown,
+        )
+        return json.dumps(res, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"error": f"send_self_email failed: {exc}"})
+
+
+@tool
 def get_calendar_schedule(days_ahead: int = 1, days_back: int = 0) -> str:
     """Fetch Google Calendar events for today, past days (`days_back`), or upcoming days (`days_ahead`).
 
@@ -1924,8 +2046,9 @@ def get_calendar_schedule(days_ahead: int = 1, days_back: int = 0) -> str:
     from nexus.shared_tools.calendar_engine import format_events_as_markdown, list_events
 
     now_local = datetime.now().astimezone()
-    start_dt = datetime.combine(now_local.date() - timedelta(days=max(0, days_back)), time.min).astimezone()
-    end_offset = max(-days_back, days_ahead - 1)
+    safe_days_back = max(0, days_back)
+    start_dt = datetime.combine(now_local.date() - timedelta(days=safe_days_back), time.min).astimezone()
+    end_offset = max(-safe_days_back, days_ahead - 1)
     end_dt = datetime.combine(now_local.date() + timedelta(days=end_offset), time.max).astimezone()
 
     # Execute Google Calendar API query within defensive try/except wrapper
@@ -1947,6 +2070,8 @@ def create_calendar_event(
     end_iso: str,
     description: str = "",
     location: str = "",
+    label: str = "",
+    reminders: Optional[List[str]] = None,
 ) -> str:
     """Create a Google Calendar event.
 
@@ -1956,8 +2081,10 @@ def create_calendar_event(
         end_iso: RFC3339 datetime or `'YYYY-MM-DD'` date.
         description: Optional event description.
         location: Optional location or meeting link.
+        label: Optional Google Calendar event label name (e.g., 'Priority', 'Work', 'Life-Ops', 'Fitness', 'Routine') or label UUID. Leave empty for default calendar color (social/leisure).
+        reminders: Optional custom alerts overriding calendar defaults (max 5), e.g. ["10m", "email:1d"] (popup default; accepts m/h/d/w or "popup:N"/"email:N", [] or ["none"] to mute). Omit for calendar defaults.
     """
-    from nexus.shared_tools.calendar_engine import create_event
+    from nexus.shared_tools.calendar_engine import create_event, format_reminders_summary
 
     # Call calendar creation service with defensive error handling
     try:
@@ -1967,10 +2094,18 @@ def create_calendar_event(
             end_iso=end_iso,
             description=description,
             location=location,
+            label=label,
+            reminders=reminders,
         )
         if res.get("status") == "error":
             return f"❌ Failed to create calendar event '{summary}': {res.get('error')}"
-        return f"✅ Event created: '{res.get('summary')}' (ID: {res.get('id')}) from {res.get('start')} to {res.get('end')}."
+        label_tag = f" [{res.get('label')}]" if res.get("label") else ""
+        reminder_tag = ""
+        if reminders is not None:
+            reminder_summary = format_reminders_summary(res.get("reminders"), include_default=True)
+            if reminder_summary:
+                reminder_tag = f" [Reminders: {reminder_summary}]"
+        return f"✅ Event created:{label_tag} '{res.get('summary')}' (ID: {res.get('id')}) from {res.get('start')} to {res.get('end')}.{reminder_tag}"
     except Exception as exc:
         return f"❌ Failed to create calendar event '{summary}': {exc}"
 
@@ -1983,6 +2118,8 @@ def update_calendar_event(
     end_iso: str = "",
     description: str = "",
     location: str = "",
+    label: str = "",
+    reminders: Optional[List[str]] = None,
 ) -> str:
     """Update an existing Google Calendar event by `event_id` (from `get_calendar_schedule`).
 
@@ -1993,8 +2130,10 @@ def update_calendar_event(
         end_iso: Optional updated RFC3339 end time.
         description: Optional updated description.
         location: Optional updated location.
+        label: Optional Google Calendar event label name (e.g., 'Priority', 'Work', 'Life-Ops', 'Fitness', 'Routine') or label UUID. Leave empty to keep existing label.
+        reminders: Optional custom alerts (max 5), e.g. ["15m", "email:1d"], [] or ["none"] to mute, ["default"] to restore defaults. Omit to keep existing.
     """
-    from nexus.shared_tools.calendar_engine import update_event
+    from nexus.shared_tools.calendar_engine import format_reminders_summary, update_event
 
     # Defensively intercept HttpError (e.g. 404 Not Found) so invalid event IDs emit actionable strings rather than crashing the turn
     try:
@@ -2005,10 +2144,18 @@ def update_calendar_event(
             end_iso=end_iso or None,
             description=description or None,
             location=location or None,
+            label=label or None,
+            reminders=reminders,
         )
         if res.get("status") == "error":
             return f"❌ Failed to update calendar event '{event_id}': {res.get('error')}. Verify event ID with get_calendar_schedule()."
-        return f"✅ Event updated: '{res.get('summary')}' (ID: {res.get('id')})."
+        label_tag = f" [{res.get('label')}]" if res.get("label") else ""
+        reminder_tag = ""
+        if reminders is not None:
+            reminder_summary = format_reminders_summary(res.get("reminders"), include_default=True)
+            if reminder_summary:
+                reminder_tag = f" [Reminders: {reminder_summary}]"
+        return f"✅ Event updated:{label_tag} '{res.get('summary')}' (ID: {res.get('id')}).{reminder_tag}"
     except Exception as exc:
         return f"❌ Failed to update calendar event '{event_id}': {exc}"
 
@@ -2076,52 +2223,102 @@ def search_web(
 # - group_name: Optional case-insensitive Chrome Tab Group title filter (e.g. "Jobs")
 # - query: Optional substring filter matching tab title, URL, or group name
 # - active_only: When True, returns only the currently focused tab in each Chrome window
+# - profile: Optional Chrome profile label or `profile_id` filter (when omitted, lists all connected profiles)
 @tool
 def list_browser_tabs(
     group_name: Optional[str] = None,
     query: Optional[str] = None,
     active_only: bool = False,
+    profile: Optional[str] = None,
 ) -> str:
-    """List open Chrome tabs and Chrome Tab Groups (`tab_id`, title, URL, group) read-only.
+    """List open Chrome tabs and Chrome Tab Groups (`tab_id`, profile, title, URL, group) read-only.
 
     Args:
         group_name: Optional Chrome Tab Group title filter.
         query: Optional substring filter across title, URL, or group.
         active_only: Set True for only the focused tab (default: False).
+        profile: Optional Chrome profile label or `profile_id` filter (lists all connected profiles when omitted).
     """
     from nexus.shared_tools.browser_bridge import format_tabs_as_markdown, list_tabs
 
-    result = list_tabs(group_name=group_name, query=query, active_only=active_only)
+    extra_kwargs: Dict[str, Any] = {}
+    if isinstance(profile, str) and profile.strip():
+        extra_kwargs["profile"] = profile.strip()
+    result = list_tabs(group_name=group_name, query=query, active_only=active_only, **extra_kwargs)
     return format_tabs_as_markdown(result)
 
 
 # Signature breakdown for read_browser_tabs:
-# - tab_ids: Optional list of integer Chrome tab IDs (from `list_browser_tabs`) to extract
+# - tab_ids: Optional list of integer Chrome tab IDs (from `list_browser_tabs` / `open_browser_tabs`) to extract in parallel
 # - group_name: Optional Chrome Tab Group title to extract all tabs from
 # - query: Optional substring filter on tab title or URL
 # - active_only: Set True to read only the currently focused Chrome tab
-# - max_chars: Maximum Markdown character budget per tab (default 15,000)
-# - include_refs: Set True when inspecting a form to stamp `ref=f0_1` handles for `fill_browser_form`
+# - max_chars: Maximum Markdown character budget per tab (default 35,000)
+# - include_refs: Set True to stamp `ref=f0_1` handles on form controls, non-submit buttons, and safe `<form method="get">` filter submits
+# - navigate_url: Optional HTTP(S) URL to navigate a single target tab to before reading
+# - scroll_direction: Optional viewport/SPA container scroll direction (`up`, `down`, `top`, `bottom`)
+# - scroll_passes: Number of scroll passes (0-10) before extraction
+# - click_ref: Optional non-submit or safe `<form method="get">` filter `ref` handle from `include_refs=True` to click before reading
+# - save_media: Set True to save visible thread image/video/audio attachments locally
+# - selector: Optional CSS selector scoping DOM extraction to matching elements
+# - text_filter: Optional case-insensitive Markdown heading or text slice filter applied before truncation
+# - profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` or fans out when omitted)
 @tool
 def read_browser_tabs(
     tab_ids: Optional[List[int]] = None,
     group_name: Optional[str] = None,
     query: Optional[str] = None,
     active_only: bool = False,
-    max_chars: int = 15000,
+    max_chars: int = 35000,
     include_refs: bool = False,
+    navigate_url: Optional[str] = None,
+    scroll_direction: Optional[str] = None,
+    scroll_passes: int = 0,
+    click_ref: Optional[str] = None,
+    save_media: bool = False,
+    selector: Optional[str] = None,
+    text_filter: Optional[str] = None,
+    profile: Optional[str] = None,
 ) -> str:
-    """Extract Markdown from live authenticated Chrome tabs and cache under `cache://tab/<slug>`.
+    """Extract Markdown from live Chrome tabs concurrently (`Promise.all` across `tab_ids`), with optional `selector`/`text_filter` slicing, SPA nav, scrolling, `click_ref`, `save_media`, and multi-profile routing to `cache://tab/<slug>`.
+
+    For sibling URLs, prefer opening them together via `open_browser_tabs` and reading all returned `tab_ids` in one `read_browser_tabs` call instead of sequential `navigate_url` hops.
 
     Args:
-        tab_ids: Optional Chrome `tab_id` integers to read.
+        tab_ids: Optional Chrome `tab_id` integers to read concurrently.
         group_name: Optional Chrome Tab Group title filter.
         query: Optional title/URL substring filter.
         active_only: Set True for only the focused tab.
-        max_chars: Max Markdown chars per tab (default: 15000).
-        include_refs: Set True to stamp `ref` handles for `fill_browser_form` (default: False).
+        max_chars: Max Markdown chars per tab (default: 35000).
+        include_refs: Stamp `ref` handles on form controls, non-submit buttons, and safe GET filter submits.
+        navigate_url: HTTP(S) URL to navigate a single tab to first.
+        scroll_direction: Scroll `up`, `down`, `top`, or `bottom` before reading.
+        scroll_passes: Viewport scroll passes (`0-10`) before extraction.
+        click_ref: Non-submit or safe GET filter `ref` handle to click before reading.
+        save_media: Save visible thread media attachments to `logs/browser_media/`.
+        selector: Optional CSS selector scoping DOM extraction.
+        text_filter: Optional heading/text slice filter applied before truncation.
+        profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
     """
     from nexus.shared_tools.browser_bridge import format_tab_reads_as_markdown, read_tabs
+
+    extra_kwargs: Dict[str, Any] = {}
+    if navigate_url is not None:
+        extra_kwargs["navigate_url"] = navigate_url
+    if scroll_direction is not None:
+        extra_kwargs["scroll_direction"] = scroll_direction
+    if scroll_passes:
+        extra_kwargs["scroll_passes"] = scroll_passes
+    if click_ref is not None:
+        extra_kwargs["click_ref"] = click_ref
+    if save_media:
+        extra_kwargs["save_media"] = True
+    if selector is not None:
+        extra_kwargs["selector"] = selector
+    if text_filter is not None:
+        extra_kwargs["text_filter"] = text_filter
+    if isinstance(profile, str) and profile.strip():
+        extra_kwargs["profile"] = profile.strip()
 
     result = read_tabs(
         tab_ids=tab_ids,
@@ -2130,6 +2327,7 @@ def read_browser_tabs(
         active_only=active_only,
         max_chars=max_chars,
         include_refs=include_refs,
+        **extra_kwargs,
     )
     return format_tab_reads_as_markdown(result)
 
@@ -2139,28 +2337,37 @@ def read_browser_tabs(
 # - group_name: Optional Chrome Tab Group title (reuses existing group in window or creates a new one)
 # - group_color: Chrome Tab Group color enum (default "blue")
 # - activate_first: If True, focuses the first newly opened tab
+# - profile: Optional Chrome profile label or `profile_id` to open tabs in
 @tool
 def open_browser_tabs(
     urls: List[str],
     group_name: Optional[str] = None,
     group_color: str = "blue",
     activate_first: bool = False,
+    profile: Optional[str] = None,
 ) -> str:
-    """Open 1–10 `http(s)` URLs in Chrome, optionally grouped into a Chrome Tab Group.
+    """Open 1–10 `http(s)` URLs in Chrome tabs, optionally grouped into a Chrome Tab Group.
+
+    Batch sibling URLs in one call and pass all returned `tab_id`s together to `read_browser_tabs(tab_ids=[...])` + `close_browser_tabs(tab_ids=[...])` instead of sequential `navigate_url` loops.
 
     Args:
         urls: 1–10 `http://` or `https://` URLs.
         group_name: Optional Chrome Tab Group title.
         group_color: Group color (`blue`, `grey`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`).
         activate_first: Focus the first opened tab (default: False).
+        profile: Optional Chrome profile label or `profile_id` to open tabs in.
     """
     from nexus.shared_tools.browser_bridge import format_open_tabs_as_markdown, open_tabs
 
+    extra_kwargs: Dict[str, Any] = {}
+    if isinstance(profile, str) and profile.strip():
+        extra_kwargs["profile"] = profile.strip()
     result = open_tabs(
         urls=urls,
         group_name=group_name,
         group_color=group_color,
         activate_first=activate_first,
+        **extra_kwargs,
     )
     return format_open_tabs_as_markdown(result)
 
@@ -2168,30 +2375,40 @@ def open_browser_tabs(
 # Signature breakdown for close_browser_tabs:
 # - tab_ids: List[int] of 1-20 explicit positive integer Chrome `tab_id` handles (from `list_browser_tabs` / `open_browser_tabs`)
 # - allow_pinned: bool flag; when False (default), pinned Chrome tabs are protected and reported as skipped
+# - profile: Optional Chrome profile label or `profile_id` filter (auto-routed by `tab_id` when omitted)
 @tool
 def close_browser_tabs(
     tab_ids: List[int],
     allow_pinned: bool = False,
+    profile: Optional[str] = None,
 ) -> str:
-    """Close 1–20 explicit Chrome tabs by `tab_id` (skips pinned tabs unless `allow_pinned=True`).
+    """Close 1–20 explicit Chrome tabs by `tab_id` in one batch (skips pinned tabs unless `allow_pinned=True`).
+
+    Clean up temporary multi-tab fan-out batches in a single call after reading.
 
     Args:
         tab_ids: 1–20 integer Chrome `tab_id` handles to close.
         allow_pinned: Set True to also close pinned tabs (default: False).
+        profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
     """
     from nexus.shared_tools.browser_bridge import close_tabs, format_close_tabs_as_markdown
 
-    result = close_tabs(tab_ids=tab_ids, allow_pinned=allow_pinned)
+    extra_kwargs: Dict[str, Any] = {}
+    if isinstance(profile, str) and profile.strip():
+        extra_kwargs["profile"] = profile.strip()
+    result = close_tabs(tab_ids=tab_ids, allow_pinned=allow_pinned, **extra_kwargs)
     return format_close_tabs_as_markdown(result)
 
 
 # Signature breakdown for fill_browser_form:
 # - tab_id: int Chrome tab ID returned by `list_browser_tabs` / `read_browser_tabs`
 # - fields: Dict[str, Any] mapping transient form refs (`f0_1`, etc.) to draft field values
+# - profile: Optional Chrome profile label or `profile_id` filter (auto-routed by `tab_id` when omitted)
 @tool
 def fill_browser_form(
     tab_id: int,
     fields: Dict[str, Any],
+    profile: Optional[str] = None,
 ) -> str:
     """Draft-fill visible form fields in a Chrome tab using `ref` handles from `read_browser_tabs(..., include_refs=True)`.
 
@@ -2200,10 +2417,14 @@ def fill_browser_form(
     Args:
         tab_id: Target Chrome `tab_id`.
         fields: Map of element `ref` handles (e.g. `{"f0_1": "Jane Doe"}`) to draft values.
+        profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
     """
     from nexus.shared_tools.browser_bridge import fill_form, format_fill_form_as_markdown
 
-    result = fill_form(tab_id=tab_id, fields=fields)
+    extra_kwargs: Dict[str, Any] = {}
+    if isinstance(profile, str) and profile.strip():
+        extra_kwargs["profile"] = profile.strip()
+    result = fill_form(tab_id=tab_id, fields=fields, **extra_kwargs)
     return format_fill_form_as_markdown(result)
 
 
@@ -2268,6 +2489,8 @@ def render_resume_documents(
     formats: Optional[List[str]] = None,
 ) -> str:
     """Compile portfolio Markdown resumes/cover letters to PDF (Playwright) and DOCX with page-fill metrics.
+
+    Output PDF/DOCX filenames honor optional YAML frontmatter `output_filename` (defaulting to the source Markdown stem).
 
     Args:
         file_paths: Paths inside `3.1.3. Professional Portfolio & Evidence/` (or `["all"]`).

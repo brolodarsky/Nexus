@@ -30,12 +30,12 @@ export interface ModelPricingInfo {
 
 // Interface describing a single selectable model/tier option in the Chat UI
 export interface ModelOption {
-  id: string;                 // Selection key passed as `model_tier` (e.g. "strong", "low", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
-  tier: "ultralow" | "low" | "medium" | "strong" | string; // Capability/cost tier
+  id: string;                 // Selection key passed as `model_tier` (e.g. "ultra", "strong", "low", "gemini-4-hydrogen", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+  tier: "ultralow" | "low" | "medium" | "strong" | "ultra" | string; // Capability/cost tier
   provider?: string;          // LLM provider family ("gemini", "anthropic", "openai")
-  model_name: string;         // Concrete LLM identifier (e.g. "gemini-4-neon", "claude-opus-5-5")
-  label: string;              // Standardized dropdown label (e.g. "Gemini 4 Neon", "Claude Opus 5.5")
-  short_label: string;        // Compact pill label (e.g. "Neon", "Hydrogen", "Flash", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5")
+  model_name: string;         // Concrete LLM identifier (e.g. "gemini-4-carbon", "gemini-4-neon", "claude-opus-5-5")
+  label: string;              // Standardized dropdown label (e.g. "Gemini 4 Carbon", "Gemini 4 Neon", "Claude Opus 5.5")
+  short_label: string;        // Compact pill label (e.g. "Carbon", "Neon", "Hydrogen", "Flash-Lite", "Fable 5.2", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5")
   description: string;        // Single-sentence explanation of when to select this model
   pricing?: ModelPricingInfo; // Verified per-1M-token USD pricing summary and caveats
 }

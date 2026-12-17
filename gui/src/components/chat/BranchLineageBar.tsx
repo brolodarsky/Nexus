@@ -65,7 +65,7 @@ const BranchLineageBar = memo(function BranchLineageBar({
             <button
               type="button"
               onClick={() => onSelectConversation(parentConversation.id)}
-              title={`Return to parent thread: ${parentConversation.title}`}
+              title={`Return to parent conversation: ${parentConversation.title}`}
               className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-bg-tertiary hover:bg-accent-cyan/15 border border-border-subtle hover:border-accent-cyan/40 text-text-primary hover:text-accent-cyan transition-colors font-medium truncate max-w-xs cursor-pointer"
             >
               <span>↩</span>

@@ -14,6 +14,8 @@ No external dependencies — uses ANSI escape codes directly.
 
 # contextvars: Provides execution-context-local variable storage for thread_id / conversation_id / run_id isolation
 import contextvars
+import os
+import sys
 # threading: Used for thread synchronization (Lock) to prevent race conditions during concurrent subscriber registration
 import threading
 import time
@@ -227,13 +229,16 @@ class AgentTracer:
         return f"{self.color_code}{BOLD}[{self.agent_name}]{RESET}"
 
     def _print(self, icon: str, message: str):
-        """Prints formatted message immediately to stdout with flush=True to avoid buffering delays."""
+        """Prints formatted message immediately with flush=True, routing to stderr under stdio MCP."""
+        # Route trace logs directly to `sys.stderr` whenever running inside stdio MCP so concurrent
+        # tool/subagent calls never write ANSI lines onto the JSON-RPC `stdout` pipe.
+        out_stream = sys.stderr if os.environ.get("NEXUS_STDIO_MCP") == "1" else sys.stdout
         try:
-            print(f"  {self._prefix()} {icon} {message}", flush=True)
+            print(f"  {self._prefix()} {icon} {message}", file=out_stream, flush=True)
         except UnicodeEncodeError:
             # Windows CP1252 / charmap console fallback
             clean_msg = message.encode("ascii", errors="replace").decode("ascii")
-            print(f"  {self._prefix()} [*] {clean_msg}", flush=True)
+            print(f"  {self._prefix()} [*] {clean_msg}", file=out_stream, flush=True)
 
     def _emit(self, event_type: str, message: str, data: Optional[dict[str, Any]] = None):
         """Builds a standardized, lossless trace event payload and publishes it to trace_bus."""

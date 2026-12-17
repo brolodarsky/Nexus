@@ -30,7 +30,11 @@ const compiled = ts.transpileModule(mdSource, {
 
 const origLoad = Module._load;
 Module._load = function (request, parent, isMain) {
-  if (["react", "next/link", "react-markdown", "remark-gfm", "remark-math", "rehype-katex", "unified"].includes(request)) {
+  if (
+    ["react", "next/link", "react-markdown", "remark-gfm", "remark-math", "rehype-katex", "rehype-highlight", "unified", "@/lib/clipboard", "@/lib/rehypeSourceLines"].includes(
+      request
+    )
+  ) {
     const noop = () => null;
     const createElement = (type, props, ...children) => ({
       type,
@@ -46,8 +50,13 @@ Module._load = function (request, parent, isMain) {
       memo: (component) => component,
       useMemo: (factory) => factory(),
       useEffect: () => {},
+      useState: (init) => [init, noop],
+      useRef: (init) => ({ current: init }),
+      useCallback: (fn) => fn,
       createContext: () => ({}),
       useContext: () => undefined,
+      copyTextToClipboard: async () => true,
+      rehypeSourceLines: () => () => {},
     };
   }
   return origLoad.apply(this, arguments);

@@ -2,8 +2,9 @@
 
 import { useEffect, useState, useMemo, useDeferredValue, useRef, useCallback } from "react";
 import MarkdownMessage from "@/components/MarkdownMessage";
+import ColumnResizeHandle, { useResizableColumn } from "@/components/ColumnResizeHandle";
 import { AgentGraphView, AGENT_THEME, formatHeaderArgValue, formatCharsAndTokens } from "@/components/AgentTraceVisualizer";
-import { copyTextToClipboard } from "@/components/chat";
+import { copyTextToClipboard, formatShortId } from "@/components/chat";
 import { formatShortCallId } from "@/lib/traceToolPairing";
 import { getAgentRuns, getAgentRun } from "@/lib/api";
 import type { RunSummary, RunSnapshot } from "@/lib/api";
@@ -68,6 +69,14 @@ export default function AuditPage() {
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // contentScrollRef: scroll container for the right-hand audit detail body
   const contentScrollRef = useRef<HTMLDivElement>(null);
+  // auditResize: drag-resizable Audit Log run list column persisted in browser `localStorage` (`nexus_audit_sidebar_width`)
+  const auditResize = useResizableColumn({
+    storageKey: "nexus_audit_sidebar_width",
+    defaultWidth: 340,
+    minWidth: 240,
+    maxWidth: 620,
+    minRemainingViewport: 360,
+  });
 
   useEffect(() => {
     return () => {
@@ -97,15 +106,28 @@ export default function AuditPage() {
     }
   }, []);
 
-  // Fetch recent run summaries on initial mount
+  // Fetch recent run summaries on initial mount (honoring optional `?run=<run_id>` deep link from `/hitl`)
   useEffect(() => {
+    let urlRunId: string | null = null;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const rawRun = params.get("run")?.trim().replace(/^#/, "");
+      if (rawRun) {
+        urlRunId = rawRun;
+      }
+    } catch {
+      // Ignore URL parsing errors
+    }
+
     async function loadRuns() {
       try {
         setLoadingList(true);
         // apiFetch returns RunSummary[] array ordered newest-to-oldest from logs/runs/
         const data = await getAgentRuns(50);
         setRuns(data);
-        if (data.length > 0) {
+        if (urlRunId) {
+          setSelectedRunId(urlRunId);
+        } else if (data.length > 0) {
           setSelectedRunId(data[0].run_id);
         }
       } catch (err) {
@@ -183,8 +205,19 @@ export default function AuditPage() {
 
   return (
     <div className="flex flex-col md:flex-row min-h-[calc(100dvh-4rem)] md:h-full md:max-h-screen">
-      {/* ── Left Sidebar: Run Ledger List ──────────────────────────────────── */}
-      <aside className="w-full md:w-80 xl:w-96 max-h-[38vh] md:max-h-none border-b md:border-b-0 md:border-r border-border-subtle bg-bg-secondary flex flex-col shrink-0 select-none">
+      {/* ── Left Sidebar: Drag-Resizable Run Ledger List ──────────────────── */}
+      <aside
+        style={auditResize.panelStyle}
+        className={`relative w-full md:w-[var(--panel-width)] max-h-[38vh] md:max-h-none border-b md:border-b-0 md:border-r border-border-subtle bg-bg-secondary flex flex-col shrink-0 select-none ${
+          auditResize.isResizing ? "transition-none" : "transition-[width] duration-200 ease-in-out"
+        }`}
+      >
+        <ColumnResizeHandle
+          resize={auditResize}
+          minWidth={240}
+          maxWidth={620}
+          ariaLabel="Resize Audit Log run list"
+        />
         <div className="p-4 border-b border-border-subtle space-y-3">
           <div className="flex items-center justify-between">
             <div>
@@ -287,12 +320,12 @@ export default function AuditPage() {
                   </p>
 
                   <div className="flex items-center gap-2 flex-wrap text-[0.62rem] font-mono text-text-muted pt-1 border-t border-border-subtle/30">
-                    {/* Display truncated Conversation ID (`conv: <8-char prefix>`) with full UUID tooltip; falls back to agent name */}
+                    {/* Display truncated Conversation ID (`Conv ID: <8-char…>`) with full UUID tooltip; falls back to agent name */}
                     <span
                       className="px-1.5 py-0.5 rounded bg-bg-primary/60 text-cyan-300"
-                      title={convId ? `Conv ID: ${convId}` : `Agent: ${agentLabel}`}
+                      title={convId ? `Conversation ID: ${convId}` : `Agent: ${agentLabel}`}
                     >
-                      {convId ? `${agentLabel} • conv: ${convId.slice(0, 8)}` : agentLabel}
+                      {convId ? `${agentLabel} • Conv ID: ${formatShortId(convId)}` : agentLabel}
                     </span>
                     {typeof r.cost_usd === "number" && r.cost_usd > 0 && (
                       <span className="text-amber-300 font-bold">
@@ -600,11 +633,36 @@ export default function AuditPage() {
                                   typeof stepData.thinking === "string"
                                     ? stepData.thinking
                                     : step.message;
+                                const stepLlmCallId =
+                                  typeof stepData.llm_call_id === "string" && stepData.llm_call_id.trim()
+                                    ? stepData.llm_call_id.trim()
+                                    : null;
+                                const shortLlmId = stepLlmCallId ? stepLlmCallId.replace(/^llm_/i, "") : null;
                                 return (
                                   <div
                                     key={step.id ?? stepIdx}
-                                    className="p-3.5 rounded-xl bg-amber-500/5 border border-amber-500/20 text-text-primary text-xs"
+                                    className="p-3.5 rounded-xl bg-amber-500/5 border border-amber-500/20 text-text-primary text-xs space-y-2"
                                   >
+                                    {(step.id || shortLlmId) && (
+                                      <div className="flex items-center justify-end gap-1.5 font-mono text-[0.62rem] text-text-muted">
+                                        {shortLlmId && (
+                                          <span
+                                            className="px-1.5 py-0.5 rounded bg-accent-violet/10 border border-accent-violet/30 text-purple-300"
+                                            title={`LLM Call ID: ${stepLlmCallId}`}
+                                          >
+                                            llm:{shortLlmId}
+                                          </span>
+                                        )}
+                                        {step.id && (
+                                          <span
+                                            className="px-1.5 py-0.5 rounded bg-bg-tertiary/70 border border-border-subtle text-text-muted"
+                                            title={`Event ID: ${step.id}`}
+                                          >
+                                            evt:{step.id}
+                                          </span>
+                                        )}
+                                      </div>
+                                    )}
                                     <MarkdownMessage content={thoughtText} />
                                   </div>
                                 );

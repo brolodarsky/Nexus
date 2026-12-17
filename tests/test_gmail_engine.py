@@ -4,9 +4,11 @@ test_gmail_engine.py — Unit tests for Gmail Engine account-alias safety, headl
 
 import base64
 import email as email_lib
+import email.policy
 import json
 from email.message import EmailMessage
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -830,3 +832,336 @@ def test_fetch_emails_preserves_to_and_cc_headers_in_scan_hydration_and_cache(
         assert "- **Cc:**" not in cached_nocc["content"]
     finally:
         reset_hitl_execution_context(tok)
+
+
+def _build_minimal_xlsx_bytes(sheet_name: str, rows: list[list[str]]) -> bytes:
+    """Build a valid in-memory `.xlsx` archive using stdlib `zipfile` for unit testing."""
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    row_xml_parts: list[str] = []
+    for r_idx, row in enumerate(rows, start=1):
+        cells_xml: list[str] = []
+        for c_idx, val in enumerate(row):
+            col_letter = chr(ord("A") + c_idx)
+            cells_xml.append(
+                f'<c r="{col_letter}{r_idx}" t="inlineStr"><is><t>{val}</t></is></c>'
+            )
+        row_xml_parts.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(row_xml_parts)}</sheetData>'
+        "</worksheet>"
+    )
+    workbook_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<sheets><sheet name="{sheet_name}" sheetId="1" r:id="rId1"/></sheets>'
+        "</workbook>"
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/>'
+        "</Relationships>"
+    )
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("xl/workbook.xml", workbook_xml)
+        zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
+        zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return buf.getvalue()
+
+
+def test_get_message_extracts_pdf_docx_xlsx_csv_and_stages_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify PDF/DOCX/XLSX/CSV in-memory extraction, traversal-safe staging, and non-pixel inline image saving."""
+    import io
+    import docx
+    import pymupdf
+
+    monkeypatch.setattr(gmail_engine, "get_token_filename", lambda account="default": "token_gmail.json")
+    monkeypatch.setattr(gmail_engine, "resolve_account_display_name", lambda acc, tf: "mem10065@gmail.com")
+
+    # 1. Build a real 1-page PDF in-memory
+    pdf_doc = pymupdf.open()
+    page = pdf_doc.new_page()
+    page.insert_text((72, 72), "Cigna EOB Claim 109011597 Paid $96.25")
+    pdf_bytes = pdf_doc.tobytes()
+    pdf_doc.close()
+
+    # 2. Build a real DOCX in-memory with a heading paragraph + 2x2 billing table
+    word_doc = docx.Document()
+    word_doc.add_paragraph("Patient Billing Summary")
+    table = word_doc.add_table(rows=2, cols=2)
+    table.cell(0, 0).text = "Item"
+    table.cell(0, 1).text = "Amount"
+    table.cell(1, 0).text = "Session: 2026-03-09"
+    table.cell(1, 1).text = "$150.00"
+    docx_buf = io.BytesIO()
+    word_doc.save(docx_buf)
+    docx_bytes = docx_buf.getvalue()
+
+    # 3. Build a real XLSX in-memory
+    xlsx_bytes = _build_minimal_xlsx_bytes("Totals", [["Patient", "Balance"], ["Adam Michaels", "$4,625.00"]])
+
+    # 4. Assemble multipart RFC 822 email with attachments + inline photo + 100-byte tracking pixel
+    msg = EmailMessage()
+    msg["From"] = "Anna Kagan <annamedbill@yahoo.com>"
+    msg["To"] = "mem10065@gmail.com"
+    msg["Subject"] = "Claims EOBs & Insurance Card"
+    msg.set_content("Plain fallback body.")
+    msg.add_alternative(
+        '<html><body><p>See card:</p><img src="cid:card1"><img src="cid:px1"></body></html>',
+        subtype="html",
+    )
+    html_part = msg.get_payload()[1]
+    html_part.add_related(
+        b"\xff\xd8\xff\xe0" + b"J" * 3000,
+        maintype="image",
+        subtype="jpeg",
+        cid="card1",
+        filename="insurance_card.jpg",
+    )
+    html_part.add_related(
+        b"GIF89a" + b"0" * 94,
+        maintype="image",
+        subtype="gif",
+        cid="px1",
+        filename="spacer.gif",
+    )
+
+    msg.add_attachment(pdf_bytes, maintype="application", subtype="pdf", filename="Cigna_EOB.pdf")
+    msg.add_attachment(
+        docx_bytes,
+        maintype="application",
+        subtype="vnd.openxmlformats-officedocument.wordprocessingml.document",
+        filename="Statement.docx",
+    )
+    msg.add_attachment(
+        xlsx_bytes,
+        maintype="application",
+        subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        filename="Ledger.xlsx",
+    )
+    msg.add_attachment(
+        b"Date,Amount\n2026-05-20,2760.00\n",
+        maintype="text",
+        subtype="csv",
+        filename="../../evil_ledger.csv",
+    )
+
+    fake_svc = MagicMock()
+    fake_svc.users.return_value.messages.return_value.get.return_value.execute.return_value = (
+        _make_raw_gmail_response(msg, "msg_att_1")
+    )
+
+    parsed = gmail_engine.get_message(
+        "msg_att_1",
+        account="mem10065@gmail.com",
+        service=fake_svc,
+        save_attachments_dir=str(tmp_path),
+    )
+
+    by_name = {a["filename"]: a for a in parsed["attachments"]}
+    assert "Cigna EOB Claim 109011597 Paid $96.25" in by_name["Cigna_EOB.pdf"]["extracted_text"]
+    assert "Patient Billing Summary" in by_name["Statement.docx"]["extracted_text"]
+    assert "| Session: 2026-03-09 | $150.00 |" in by_name["Statement.docx"]["extracted_text"]
+    assert "#### Sheet: Totals" in by_name["Ledger.xlsx"]["extracted_text"]
+    assert "| Adam Michaels | $4,625.00 |" in by_name["Ledger.xlsx"]["extracted_text"]
+    assert "2026-05-20,2760.00" in by_name["../../evil_ledger.csv"]["extracted_text"]
+
+    # Traversal-safe staging inside tmp_path / "msg_att_1"
+    expected_root = (tmp_path / "msg_att_1").resolve()
+    csv_saved = Path(by_name["../../evil_ledger.csv"]["saved_path"]).resolve()
+    assert csv_saved.parent == expected_root
+    assert csv_saved.name.endswith("_evil_ledger.csv")
+    assert csv_saved.exists()
+
+    # Inline JPEG photo (>= 2048 bytes) is staged; 100-byte tracking pixel is NOT staged
+    inline_by_name = {m["filename"]: m for m in parsed["inline_media"]}
+    assert "saved_path" in inline_by_name["insurance_card.jpg"]
+    assert Path(inline_by_name["insurance_card.jpg"]["saved_path"]).exists()
+    assert "saved_path" not in inline_by_name["spacer.gif"]
+
+    # Markdown rendering surfaces saved_path and extracted attachment sections
+    rendered_md = gmail_engine.message_to_markdown(parsed)
+    assert "### Extracted Attachment: Cigna_EOB.pdf" in rendered_md
+    assert "### Extracted Attachment: Statement.docx" in rendered_md
+
+
+def test_fetch_emails_caches_extracted_attachments_and_stages_on_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify fetch_emails stores full attachment text under cache://email/<id>/att/<idx> and honors save_attachments."""
+    monkeypatch.setattr(chats_db, "DB_PATH", tmp_path / "test_chats.db")
+    chats_db.init_db()
+    monkeypatch.setattr(gmail_engine, "ATTACHMENT_CACHE_DIR", str(tmp_path / "att_stage"))
+    monkeypatch.setattr(gmail_engine, "list_available_accounts", lambda: ["mem10065@gmail.com"])
+    monkeypatch.setattr(gmail_engine, "get_gmail_service", lambda account="default": MagicMock())
+
+    recorded_dirs: list[str | None] = []
+
+    def fake_get_msg(message_id, account="default", service=None, *, save_attachments_dir=None):
+        recorded_dirs.append(save_attachments_dir)
+        return {
+            "id": message_id,
+            "account": account,
+            "thread_id": "th_att",
+            "date": "2026-12-13T10:00:00-05:00",
+            "sender": "annamedbill@yahoo.com",
+            "to": "mem10065@gmail.com",
+            "cc": "",
+            "subject": "Batch EOBs",
+            "labels": ["INBOX"],
+            "attachments": [
+                {
+                    "filename": "eob_2026.pdf",
+                    "mime_type": "application/pdf",
+                    "size_bytes": 12000,
+                    "size": "11.7 KB",
+                    "disposition": "attachment",
+                    "saved_path": str(tmp_path / "att_stage" / message_id / "01_eob_2026.pdf"),
+                    "extracted_text": "Line 1: Claim 109011597 " + ("X" * 2000),
+                }
+            ],
+            "inline_media": [],
+            "has_non_text_content": True,
+            "non_text_notice": "Email contains non-plain-text content — 1 attachment(s): eob_2026.pdf",
+            "body": "See attached EOB.",
+        }
+
+    monkeypatch.setattr(gmail_engine, "get_message", fake_get_msg)
+    tok = set_hitl_execution_context(conversation_id="conv-att-test", thread_id="conv-att-test")
+    try:
+        items = json.loads(
+            fetch_emails.invoke({"message_ids": ["msg_att_1"], "account": "all", "save_attachments": True})
+        )
+        assert recorded_dirs == [str(tmp_path / "att_stage")]
+        att_meta = items[0]["attachments"][0]
+        assert "extracted_text" not in att_meta
+        assert att_meta["extracted_chars"] > 2000
+        assert len(att_meta["text_preview"]) == 1500
+        assert att_meta["cache_key"] == "cache://email/msg_att_1/att/1"
+        assert att_meta["saved_path"].endswith("01_eob_2026.pdf")
+
+        att_cap = conversation_cache.get_capture("conv-att-test", "cache://email/msg_att_1/att/1")
+        assert att_cap is not None
+        assert att_cap["source_type"] == "email_attachment"
+        assert "Claim 109011597" in att_cap["content"]
+    finally:
+        reset_hitl_execution_context(tok)
+
+
+def test_render_markdown_email_html_tables_and_xss_escape():
+    """Verify Markdown tables/links render with inline styles while raw HTML/script blocks are escaped."""
+    md = (
+        "# Show Radar\n\n"
+        "> Top pick: **Maddix**\n\n"
+        "| Date | Artist | Link |\n"
+        "| :--- | :--- | :--- |\n"
+        "| **2027-01-23** | **Maddix** | [EDMTrain](https://edmtrain.com/test) |\n\n"
+        "<script>alert(1)</script>\n"
+    )
+    rendered = gmail_engine.render_markdown_email_html(md, title="Show Radar <Test>")
+    assert "<title>Show Radar &lt;Test&gt;</title>" in rendered
+    assert "<table style=" in rendered
+    assert "<th style=" in rendered
+    assert "<td style=" in rendered
+    assert '<a href="https://edmtrain.com/test" style=' in rendered
+    assert "<script>alert(1)</script>" not in rendered
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
+
+
+def test_send_self_email_sends_multipart_html_and_enforces_primary_only(monkeypatch: pytest.MonkeyPatch):
+    """Verify send_self_email sends multipart HTML+text to primary self only and blocks secondary/all accounts."""
+    sent_payloads: list[dict] = []
+
+    class _FakeMessages:
+        def send(self, userId, body):
+            sent_payloads.append({"userId": userId, "body": body})
+            return SimpleNamespace(execute=lambda: {"id": "msg_sent_1", "threadId": "th_sent_1", "labelIds": ["SENT"]})
+
+    class _FakeUsers:
+        def messages(self):
+            return _FakeMessages()
+
+        def getProfile(self, userId):
+            return SimpleNamespace(execute=lambda: {"emailAddress": "williamvolodarsky@gmail.com"})
+
+    fake_service = SimpleNamespace(users=lambda: _FakeUsers())
+
+    def fake_token_filename(account: str = "default") -> str:
+        if account in ("default", "primary", "williamvolodarsky@gmail.com"):
+            return "token_gmail.json"
+        if account == "mem10065@gmail.com":
+            return "token_gmail_mem10065@gmail.com.json"
+        return f"token_gmail_{account}.json"
+
+    monkeypatch.setattr(gmail_engine, "get_token_filename", fake_token_filename)
+    monkeypatch.setattr(
+        gmail_engine,
+        "resolve_account_display_name",
+        lambda acc, tf: "williamvolodarsky@gmail.com" if tf == "token_gmail.json" else acc,
+    )
+    monkeypatch.setattr(gmail_engine, "get_gmail_service", lambda account="default": fake_service)
+
+    # 1. Multipart HTML+text send to primary self mailbox
+    res = gmail_engine.send_self_email(
+        subject="Live Music Show Radar",
+        body="| Date | Artist |\n| :--- | :--- |\n| 2027-01-23 | Maddix |",
+    )
+    assert res == {
+        "account": "williamvolodarsky@gmail.com",
+        "to": "williamvolodarsky@gmail.com",
+        "subject": "Live Music Show Radar",
+        "message_id": "msg_sent_1",
+        "thread_id": "th_sent_1",
+        "label_ids": ["SENT"],
+        "format": "html+text",
+    }
+    raw_bytes = base64.urlsafe_b64decode(sent_payloads[0]["body"]["raw"])
+    parsed = email_lib.message_from_bytes(raw_bytes, policy=email_lib.policy.default)
+    assert parsed["From"] == "williamvolodarsky@gmail.com"
+    assert parsed["To"] == "williamvolodarsky@gmail.com"
+    assert parsed["Subject"] == "Live Music Show Radar"
+    assert parsed.is_multipart()
+    parts = {p.get_content_type(): p.get_content() for p in parsed.walk() if not p.is_multipart()}
+    assert "text/plain" in parts
+    assert "text/html" in parts
+    assert "<table style=" in parts["text/html"]
+    assert "Maddix" in parts["text/plain"]
+
+    # 2. Plain-text mode when render_markdown=False
+    res_plain = gmail_engine.send_self_email(
+        subject="Plain Self Test",
+        body="Plain body",
+        render_markdown=False,
+    )
+    assert res_plain["format"] == "text"
+    parsed_plain = email_lib.message_from_bytes(
+        base64.urlsafe_b64decode(sent_payloads[1]["body"]["raw"]),
+        policy=email_lib.policy.default,
+    )
+    assert not parsed_plain.is_multipart()
+    assert parsed_plain.get_content_type() == "text/plain"
+
+    # 3. Profile fallback when local map only returns alias 'default'
+    monkeypatch.setattr(gmail_engine, "resolve_account_display_name", lambda acc, tf: "default")
+    res_profile = gmail_engine.send_self_email(subject="Profile Fallback", body="Hello")
+    assert res_profile["to"] == "williamvolodarsky@gmail.com"
+
+    # 4. Strict guards against 'all' and secondary mailboxes
+    with pytest.raises(ValueError, match="reserved alias 'all'"):
+        gmail_engine.send_self_email(subject="Blocked", body="Body", account="all")
+
+    with pytest.raises(ValueError, match="restricted to the primary self mailbox"):
+        gmail_engine.send_self_email(subject="Blocked", body="Body", account="mem10065@gmail.com")
+
+

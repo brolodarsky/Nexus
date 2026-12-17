@@ -20,9 +20,10 @@ VAULT_PATH = PROJECT_ROOT / "Vault"
 
 # AI Config — OpenAI Model Tiers
 OPENAI_API_KEY = settings.openai_api_key
-AI_MODEL_LOW = "gpt-5.4-mini"
-AI_MODEL_MEDIUM = "gpt-5.6-terra"
-AI_MODEL_STRONG = "gpt-5.6-sol"
+AI_MODEL_LOW = settings.openai_model_low
+AI_MODEL_MEDIUM = settings.openai_model_medium
+AI_MODEL_STRONG = settings.openai_model_strong
+AI_MODEL_ULTRA = settings.openai_model_ultra
 
 # AI Config — Google Gemini Native Client & Model Tiers
 # Resolves either `GEMINI_API_KEY` or `GOOGLE_API_KEY` from `.env`
@@ -30,16 +31,18 @@ GEMINI_API_KEY = settings.gemini_api_key or settings.google_api_key
 GEMINI_MODEL_LOW = settings.gemini_model_low
 GEMINI_MODEL_MEDIUM = settings.gemini_model_medium
 GEMINI_MODEL_STRONG = settings.gemini_model_strong
+GEMINI_MODEL_ULTRA = settings.gemini_model_ultra
 
 # AI Config — Anthropic Claude Native Client & Model Tiers
-# Resolves `ANTHROPIC_API_KEY` from `.env`; maps Opus 5.5 to `strong`, Sonnet 5.5 to `medium`, and Haiku 5.5 to `low`
+# Resolves `ANTHROPIC_API_KEY` from `.env`; maps Fable 5.2 to `ultra`, Opus 5.5 to `strong`, Sonnet 5.5 to `medium`, and Haiku 5.5 to `low`
 ANTHROPIC_API_KEY = settings.anthropic_api_key
 ANTHROPIC_MODEL_LOW = settings.anthropic_model_low
 ANTHROPIC_MODEL_MEDIUM = settings.anthropic_model_medium
 ANTHROPIC_MODEL_STRONG = settings.anthropic_model_strong
+ANTHROPIC_MODEL_ULTRA = settings.anthropic_model_ultra
 
-# Type alias defining the four standardized reasoning/cost tiers across providers (`"ultralow"` is provider-independent opt-in)
-ModelTier = Literal["ultralow", "low", "medium", "strong"]
+# Type alias defining the five standardized reasoning/cost tiers across providers (`"ultralow"` is provider-independent opt-in)
+ModelTier = Literal["ultralow", "low", "medium", "strong", "ultra"]
 
 
 # `live_settings: EngineSettings` carries active `.env` API keys and `nexus_model_ultralow` override.
@@ -57,15 +60,15 @@ def _resolve_ultralow_target(
     if explicit_provider == "anthropic":
         return "anthropic", _normalize_anthropic_model_name(live_settings.anthropic_model_low)
     if explicit_provider == "openai":
-        return "openai", AI_MODEL_LOW
+        return "openai", live_settings.openai_model_low
     if explicit_provider == "gemini":
         return "gemini", live_settings.gemini_model_low
 
     configured = _normalize_anthropic_model_name((live_settings.nexus_model_ultralow or "claude-haiku-5-5").strip())
     lower_cfg = configured.lower()
-    if any(tok in lower_cfg for tok in ("claude", "haiku", "sonnet", "opus")):
+    if any(tok in lower_cfg for tok in ("claude", "fable", "haiku", "sonnet", "opus")):
         cfg_provider = "anthropic"
-    elif any(tok in lower_cfg for tok in ("gpt", "mini", "terra", "sol", "o1", "o3")):
+    elif any(tok in lower_cfg for tok in ("gpt", "luna", "astra", "mini", "terra", "sol", "o1", "o3")):
         cfg_provider = "openai"
     else:
         cfg_provider = "gemini"
@@ -82,16 +85,18 @@ def _resolve_ultralow_target(
     if anthropic_key:
         return "anthropic", _normalize_anthropic_model_name(live_settings.anthropic_model_low)
     if openai_key:
-        return "openai", AI_MODEL_LOW
+        return "openai", live_settings.openai_model_low
     return "gemini", live_settings.gemini_model_low
 
 
-# `model_id: str` is an incoming Anthropic model string (e.g. `"claude-opus-5.5"`, `"claude-sonnet-5.5"`, `"claude-haiku-5.5"`, or `"claude-opus-4-5"`).
-# `-> str` normalizes dot-separated version suffixes (`5.5`, `4.5`) into Anthropic's canonical hyphenated API format (`5-5`, `4-5`).
+# `model_id: str` is an incoming Anthropic model string (e.g. `"claude-fable-5.2"`, `"claude-opus-5.5"`, `"claude-sonnet-5.5"`, `"claude-haiku-5.5"`, or `"claude-opus-4-5"`).
+# `-> str` normalizes dot-separated version suffixes (`5.2`, `5.5`, `4.5`) into Anthropic's canonical hyphenated API format (`5-2`, `5-5`, `4-5`).
 def _normalize_anthropic_model_name(model_id: str) -> str:
     """Normalize shorthand or dot-versioned Anthropic model strings into canonical Anthropic API identifiers."""
     cleaned = model_id.strip()
     lower = cleaned.lower()
+    if lower in ("claude-fable-5.2", "fable-5.2", "fable-5-2", "fable 5.2", "fable"):
+        return "claude-fable-5-2"
     if lower in ("claude-opus-5.5", "opus-5.5", "opus-5-5", "opus 5.5"):
         return "claude-opus-5-5"
     if lower in ("claude-sonnet-5.5", "sonnet-5.5", "sonnet-5-5", "sonnet 5.5"):
@@ -139,16 +144,19 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
         "low": live_settings.gemini_model_low,
         "medium": live_settings.gemini_model_medium,
         "strong": live_settings.gemini_model_strong,
+        "ultra": live_settings.gemini_model_ultra,
     }
     anthropic_tier_map: dict[str, str] = {
         "low": _normalize_anthropic_model_name(live_settings.anthropic_model_low),
         "medium": _normalize_anthropic_model_name(live_settings.anthropic_model_medium),
         "strong": _normalize_anthropic_model_name(live_settings.anthropic_model_strong),
+        "ultra": _normalize_anthropic_model_name(live_settings.anthropic_model_ultra),
     }
     openai_tier_map: dict[str, str] = {
-        "low": AI_MODEL_LOW,
-        "medium": AI_MODEL_MEDIUM,
-        "strong": AI_MODEL_STRONG,
+        "low": live_settings.openai_model_low,
+        "medium": live_settings.openai_model_medium,
+        "strong": live_settings.openai_model_strong,
+        "ultra": live_settings.openai_model_ultra,
     }
     provider_maps: dict[str, dict[str, str]] = {
         "gemini": gemini_tier_map,
@@ -162,11 +170,11 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
     explicit_provider_override: str | None = provider.strip().lower() if provider else None
     default_tier = (
         live_settings.nexus_primary_tier
-        if live_settings.nexus_primary_tier in ("ultralow", "low", "medium", "strong")
+        if live_settings.nexus_primary_tier in ("ultralow", "low", "medium", "strong", "ultra")
         else "medium"
     )
 
-    # Support `"provider:tier"` composite selectors (e.g. `"anthropic:strong"`, `"anthropic:low"`, `"openai:ultralow"`)
+    # Support `"provider:tier"` composite selectors (e.g. `"anthropic:ultra"`, `"anthropic:strong"`, `"openai:ultralow"`)
     if ":" in lower_choice:
         prefix_prov, suffix_tier = lower_choice.split(":", 1)
         if prefix_prov in provider_maps:
@@ -191,6 +199,11 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
             live_settings, explicit_provider=explicit_provider_override
         )
         effective_tier = "ultralow"
+    elif lower_choice in ("gemini-4-carbon", "carbon"):
+        # Explicit selection of Carbon maps symmetrically to Gemini `"ultra"` tier
+        active_provider = "gemini"
+        model_name = "gemini-4-carbon"
+        effective_tier = "ultra"
     elif lower_choice in ("gemini-4-neon", "neon"):
         # Explicit selection of Neon maps symmetrically to Gemini `"strong"` tier
         active_provider = "gemini"
@@ -201,30 +214,45 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
         active_provider = "gemini"
         model_name = "gemini-4-hydrogen"
         effective_tier = "medium"
-    elif lower_choice in ("low", "medium", "strong"):
+    elif lower_choice in ("gemini-3.5-flash-lite", "flash-lite", "flash-lite-3.5"):
+        # Explicit selection of Flash-Lite 3.5 maps symmetrically to Gemini `"low"` tier
+        active_provider = "gemini"
+        model_name = "gemini-3.5-flash-lite"
+        effective_tier = "low"
+    elif lower_choice in ("low", "medium", "strong", "ultra"):
         effective_tier = lower_choice
         model_name = active_map[effective_tier]
     else:
-        # Caller passed an explicit model name (e.g. `"gemini-4-neon"`, `"gemini-4-hydrogen"`, `"claude-opus-5-5"`, `"claude-sonnet-5-5"`, `"claude-haiku-5-5"`):
+        # Caller passed an explicit model name (e.g. `"gemini-4-carbon"`, `"gemini-4-neon"`, `"claude-fable-5-2"`, `"gpt-6-astra"`):
         # 1. Detect provider from explicit model identifier if not explicitly overridden
-        if any(tok in lower_choice for tok in ("claude", "opus", "sonnet", "haiku")):
+        if any(tok in lower_choice for tok in ("claude", "fable", "opus", "sonnet", "haiku")):
             active_provider = "anthropic"
             raw_choice = _normalize_anthropic_model_name(raw_choice)
             lower_choice = raw_choice.lower()
-        elif any(tok in lower_choice for tok in ("gemini", "neon", "argon", "hydrogen")):
+        elif any(tok in lower_choice for tok in ("gemini", "carbon", "neon", "argon", "hydrogen", "flash")):
             active_provider = "gemini"
-        elif any(tok in lower_choice for tok in ("gpt", "o1", "o3")):
+        elif any(tok in lower_choice for tok in ("gpt", "astra", "luna", "sol", "terra", "mini", "o1", "o3")):
             active_provider = "openai"
 
         active_map = provider_maps.get(active_provider, active_map)
-        # 2. Reverse-lookup its tier if it matches a configured tier, else classify `"low"` vs `"medium"` vs `"strong"` by family name
+        # 2. Reverse-lookup its tier if it matches a configured tier, else classify `"low"` / `"medium"` / `"strong"` / `"ultra"` by family name
         matched_tier = next((t for t, m in active_map.items() if m.lower() == lower_choice), None)
-        is_fast_family = any(tok in lower_choice for tok in ("flash", "mini", "haiku"))
+        is_fast_family = any(tok in lower_choice for tok in ("flash", "mini", "haiku", "luna"))
         is_medium_family = any(tok in lower_choice for tok in ("sonnet", "hydrogen", "terra"))
-        effective_tier = matched_tier or ("low" if is_fast_family else "medium" if is_medium_family else "strong")
+        is_ultra_family = any(tok in lower_choice for tok in ("carbon", "fable", "astra"))
+        effective_tier = matched_tier or (
+            "low"
+            if is_fast_family
+            else "medium"
+            if is_medium_family
+            else "ultra"
+            if is_ultra_family
+            else "strong"
+        )
         model_name = raw_choice
 
     tier_labels = {
+        "ultra": f"Ultra · {model_name}",
         "strong": f"Strong · {model_name}",
         "medium": f"Medium · {model_name}",
         "low": f"Fast · {model_name}",
@@ -240,6 +268,12 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
 
 # Standardized UI metadata keyed by canonical model ID (single source of truth for labels, concise explainers, and caveat pills)
 _MODEL_CATALOG_META: dict[str, dict[str, str | None]] = {
+    "gemini-4-carbon": {
+        "label": "Gemini 4 Carbon",
+        "short_label": "Carbon",
+        "description": "Sustained frontier reasoning, complex architecture, and deep verification loops.",
+        "pricing_note": None,
+    },
     "gemini-4-neon": {
         "label": "Gemini 4 Neon",
         "short_label": "Neon",
@@ -258,11 +292,17 @@ _MODEL_CATALOG_META: dict[str, dict[str, str | None]] = {
         "description": "Everyday coding, fast tool loops, and large-context work at mid-tier cost.",
         "pricing_note": None,
     },
-    "gemini-3.8-flash": {
-        "label": "Gemini 3.8 Flash",
-        "short_label": "Flash",
-        "description": "Quick lookups, routine summaries, and fast multimodal tasks on Gemini.",
-        "pricing_note": "$1.50/$7.50 Jan 1",
+    "gemini-3.5-flash-lite": {
+        "label": "Gemini 3.5 Flash-Lite",
+        "short_label": "Flash-Lite",
+        "description": "Ultra-fast, low-cost lookups, routine summaries, and multimodal extraction.",
+        "pricing_note": None,
+    },
+    "claude-fable-5-2": {
+        "label": "Claude Fable 5.2",
+        "short_label": "Fable 5.2",
+        "description": "Maximum-depth autonomous reasoning, long-horizon engineering, and hard research.",
+        "pricing_note": None,
     },
     "claude-opus-5-5": {
         "label": "Claude Opus 5.5",
@@ -282,6 +322,12 @@ _MODEL_CATALOG_META: dict[str, dict[str, str | None]] = {
         "description": "Near-instant, ultra-cheap replies, formatting, tagging, and light search.",
         "pricing_note": "5× >100K",
     },
+    "gpt-6-astra": {
+        "label": "GPT-6 Astra",
+        "short_label": "Astra",
+        "description": "Frontier OpenAI reasoning for deep architecture, hard math, and long-horizon work.",
+        "pricing_note": "2× >272K",
+    },
     "gpt-5.6-sol": {
         "label": "GPT-5.6 Sol",
         "short_label": "Sol",
@@ -294,10 +340,10 @@ _MODEL_CATALOG_META: dict[str, dict[str, str | None]] = {
         "description": "Balanced everyday OpenAI model for writing, coding, and general tool workflows.",
         "pricing_note": None,
     },
-    "gpt-5.4-mini": {
-        "label": "GPT-5.4 Mini",
-        "short_label": "Mini",
-        "description": "Fast, low-cost OpenAI classification, short edits, and routine subagent tasks.",
+    "gpt-6-luna": {
+        "label": "GPT-6 Luna",
+        "short_label": "Luna",
+        "description": "Ultra-fast, ultra-cheap OpenAI classification, short edits, and subagent sweeps.",
         "pricing_note": None,
     },
 }
@@ -345,31 +391,42 @@ def get_available_models() -> dict[str, Any]:
     """Return the active provider, default tier, and selectable per-turn model options for the Chat UI."""
     live_settings = EngineSettings()
     default_resolved = resolve_model_config(None)
+    ultra_cfg = resolve_model_config("ultra")
     strong_cfg = resolve_model_config("strong")
     medium_cfg = resolve_model_config("medium")
     low_cfg = resolve_model_config("low")
+    anthropic_ultra = _normalize_anthropic_model_name(live_settings.anthropic_model_ultra)
     anthropic_strong = _normalize_anthropic_model_name(live_settings.anthropic_model_strong)
     anthropic_medium = _normalize_anthropic_model_name(live_settings.anthropic_model_medium)
     anthropic_low = _normalize_anthropic_model_name(live_settings.anthropic_model_low)
 
-    models: list[dict[str, Any]] = [
-        _build_model_catalog_entry("strong", "strong", strong_cfg["provider"], strong_cfg["model_name"]),
-    ]
+    models: list[dict[str, Any]] = []
+    if (
+        ultra_cfg["model_name"] != strong_cfg["model_name"]
+        or live_settings.nexus_primary_tier == "ultra"
+    ):
+        models.append(
+            _build_model_catalog_entry("ultra", "ultra", ultra_cfg["provider"], ultra_cfg["model_name"])
+        )
 
-    # Include the `"medium"` tier option if it maps to a distinct model from `"low"` and `"strong"`,
+    models.append(
+        _build_model_catalog_entry("strong", "strong", strong_cfg["provider"], strong_cfg["model_name"])
+    )
+
+    # Include the `"medium"` tier option if it maps to a distinct model from `"low"`, `"strong"`, and `"ultra"`,
     # or if `nexus_primary_tier` is explicitly set to `"medium"` in `.env`.
     if (
-        medium_cfg["model_name"] not in (strong_cfg["model_name"], low_cfg["model_name"])
+        medium_cfg["model_name"] not in (ultra_cfg["model_name"], strong_cfg["model_name"], low_cfg["model_name"])
         or live_settings.nexus_primary_tier == "medium"
     ):
         models.append(
             _build_model_catalog_entry("medium", "medium", medium_cfg["provider"], medium_cfg["model_name"])
         )
 
-    # Order Gemini symmetrically (Strong -> Hydrogen Medium -> Low Flash) when Hydrogen isn't already bound above
+    # Order Gemini symmetrically (Ultra Carbon -> Strong Neon -> Hydrogen Medium -> Low Flash-Lite) when Hydrogen isn't already bound above
     if (
         default_resolved["provider"] != "anthropic"
-        and "gemini-4-hydrogen" not in (strong_cfg["model_name"], low_cfg["model_name"])
+        and "gemini-4-hydrogen" not in (ultra_cfg["model_name"], strong_cfg["model_name"], low_cfg["model_name"])
         and not any(m["model_name"] == "gemini-4-hydrogen" for m in models)
     ):
         models.append(
@@ -380,11 +437,12 @@ def get_available_models() -> dict[str, Any]:
         _build_model_catalog_entry("low", "low", low_cfg["provider"], low_cfg["model_name"])
     )
 
-    # Append Anthropic Claude options (`claude-opus-5-5` Strong, `claude-sonnet-5-5` Medium, `claude-haiku-5-5` Low)
+    # Append Anthropic Claude options (`claude-fable-5-2` Ultra, `claude-opus-5-5` Strong, `claude-sonnet-5-5` Medium, `claude-haiku-5-5` Low)
     # when the primary provider is not already Anthropic so all selectable models appear together in the Chat UI.
     if default_resolved["provider"] != "anthropic":
         models.extend(
             [
+                _build_model_catalog_entry(anthropic_ultra, "ultra", "anthropic", anthropic_ultra),
                 _build_model_catalog_entry(anthropic_strong, "strong", "anthropic", anthropic_strong),
                 _build_model_catalog_entry(anthropic_medium, "medium", "anthropic", anthropic_medium),
                 _build_model_catalog_entry(anthropic_low, "low", "anthropic", anthropic_low),
@@ -404,7 +462,7 @@ def resolve_resilience_max_retries(tier: str, live_settings: EngineSettings | No
     cfg = live_settings or EngineSettings()
     if cfg.ai_max_retries is not None:
         return int(cfg.ai_max_retries)
-    return int(cfg.ai_max_retries_strong if tier == "strong" else cfg.ai_max_retries_default)
+    return int(cfg.ai_max_retries_strong if tier in ("strong", "ultra") else cfg.ai_max_retries_default)
 
 
 # `tier: ModelTier | str | None` selects the capability/cost level (`"low"`, `"medium"`, `"strong"`, or explicit model ID). If `None`, reads `nexus_primary_tier` fresh from `.env`.
@@ -432,11 +490,11 @@ def get_chat_model(
     effective_tier = resolved["tier"]
     model_name = resolved["model_name"]
     # Resolve tier-appropriate HTTP timeout & SDK retry budget unless explicitly overridden via `AI_REQUEST_TIMEOUT` / `AI_MAX_RETRIES`:
-    # `"strong"` models get 180s + 1 retry for deep reasoning; `"medium"`/`"low"` models fail fast at 60s + 2 retries.
+    # `"strong"` / `"ultra"` models get 180s + 1 retry for deep reasoning; `"medium"`/`"low"` models fail fast at 60s + 2 retries.
     timeout = (
         int(live_settings.ai_request_timeout)
         if live_settings.ai_request_timeout is not None
-        else int(live_settings.ai_timeout_strong if effective_tier == "strong" else live_settings.ai_timeout_default)
+        else int(live_settings.ai_timeout_strong if effective_tier in ("strong", "ultra") else live_settings.ai_timeout_default)
     )
     max_retries = resolve_resilience_max_retries(effective_tier, live_settings=live_settings)
     gemini_key = live_settings.gemini_api_key or live_settings.google_api_key or GEMINI_API_KEY
@@ -444,19 +502,22 @@ def get_chat_model(
 
     if resolved["provider"] == "anthropic":
         lower_name = model_name.lower()
-        # Newer Anthropic reasoning models (Opus 5.5, Opus 4.7+, Sonnet 5+, Haiku 5+) have deprecated custom sampling
+        # Newer Anthropic reasoning models (Fable 5.2, Opus 5.5, Opus 4.7+, Sonnet 5+, Haiku 5+) have deprecated custom sampling
         # dials (temperature, top_p, top_k) and return HTTP 400 (`temperature is deprecated for this model`).
         # Omitting or passing `temperature=None` causes `ChatAnthropic._get_request_payload` to exclude `temperature`
         # entirely from the JSON payload, respecting the model's native default sampling behavior.
         is_temp_deprecated = any(
             tok in lower_name
-            for tok in ("opus-5", "opus 5", "opus-4-7", "opus 4.7", "sonnet-5", "sonnet 5", "haiku-5", "haiku 5")
+            for tok in ("fable-5", "fable 5", "fable", "opus-5", "opus 5", "opus-4-7", "opus 4.7", "sonnet-5", "sonnet 5", "haiku-5", "haiku 5")
         )
-        # Adaptive thinking (`type="adaptive", display="summarized"`) is supported by Claude 4.6+ / 5.x models;
+        # Adaptive thinking (`type="adaptive", display="summarized"`) is supported by Claude 4.6+ / 5.x models (including Fable 5.2);
         # legacy 4.5 models keep standard non-thinking invocation unless configured otherwise.
         is_adaptive_thinking_model = any(
             tok in lower_name
             for tok in (
+                "fable-5",
+                "fable 5",
+                "fable",
                 "opus-5",
                 "opus 5",
                 "opus-4-6",
@@ -503,9 +564,9 @@ def get_chat_model(
             include_thoughts=effective_include_thoughts,
         )
 
-    # OpenAI tier map: `"low"` uses mini for fast/cheap subagent & summarizer work; `"medium"` / `"strong"` for synthesis
+    # OpenAI tier map: `"low"` uses Luna for fast/cheap subagent & summarizer work; `"medium"` / `"strong"` / `"ultra"` for synthesis
     # `gpt-5.6-*` models accept `reasoning_effort="none"` for deterministic low-latency tool calling
-    if effective_tier in ("medium", "strong"):
+    if "gpt-5.6" in model_name.lower():
         return ChatOpenAI(model=model_name, temperature=temperature, reasoning_effort="none", timeout=timeout, max_retries=max_retries)
     return ChatOpenAI(model=model_name, temperature=temperature, timeout=timeout, max_retries=max_retries)
 

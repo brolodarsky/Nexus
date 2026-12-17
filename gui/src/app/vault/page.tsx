@@ -10,10 +10,60 @@
  *   reading metrics, raw/preview view modes, and one-click copy.
  */
 
-import React, { useEffect, useState, useMemo, useCallback } from "react";
+import React, { useEffect, useState, useMemo, useCallback, useRef } from "react";
 import { VaultEntry, listVault, getNote } from "@/lib/api";
 import MarkdownMessage from "@/components/MarkdownMessage";
 import NoteFrontmatter, { splitNoteFrontmatter } from "@/components/NoteFrontmatter";
+import ColumnResizeHandle, { useResizableColumn } from "@/components/ColumnResizeHandle";
+import { NoteLineNumberToggle, useNoteLineNumbers } from "@/components/NoteLineNumberToggle";
+import RawNoteViewer from "@/components/RawNoteViewer";
+
+// normalizeNoteTarget: Strips optional `#heading` anchors, normalizes Windows backslashes,
+// and drops any redundant leading `Vault/` prefix so wikilinks and HITL paths resolve uniformly.
+function normalizeNoteTarget(rawTarget: string): string {
+  return rawTarget
+    .split("#")[0]
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^Vault\//i, "");
+}
+
+// ParsedVaultNotePath: Structured breakdown returned by `parseCanonicalNotePath` for syncing
+// both the active note badge/breadcrumbs and the left sidebar's directory path.
+interface ParsedVaultNotePath {
+  canonicalPath: string; // Full Vault-relative POSIX path (e.g. "3. Operations/Note.md")
+  name: string;          // Terminal filename including extension (e.g. "Note.md")
+  folder: string;        // Parent Vault-relative folder, or "" when the note lives at Vault root
+}
+
+// parseCanonicalNotePath: Splits a canonical Vault-relative path into filename and parent folder.
+function parseCanonicalNotePath(rawPath: string): ParsedVaultNotePath {
+  const canonicalPath = normalizeNoteTarget(rawPath);
+  const parts = canonicalPath.split("/").filter(Boolean);
+  const rawName = parts[parts.length - 1] || canonicalPath;
+  const name = rawName.includes(".") ? rawName : `${rawName}.md`;
+  const folder = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+  return { canonicalPath, name, folder };
+}
+
+// syncBrowserNoteParam: Updates `?note=` in the browser URL via History API (`pushState` adds a
+// back-button entry; `replaceState` upgrades bare wikilink query params in-place without duplicates).
+function syncBrowserNoteParam(notePath: string, mode: "push" | "replace"): void {
+  try {
+    const url = new URL(window.location.href);
+    if (mode === "push" && url.searchParams.get("note") === notePath) {
+      return;
+    }
+    url.searchParams.set("note", notePath);
+    if (mode === "replace") {
+      window.history.replaceState(null, "", url.toString());
+    } else {
+      window.history.pushState(null, "", url.toString());
+    }
+  } catch {
+    // Ignore History API errors in restricted or sandboxed browser contexts
+  }
+}
 
 export default function BrainExplorerPage() {
   // currentPath: relative directory path from Vault root (e.g. "1. Core/1.1. Philosophy & Personal North Star")
@@ -32,6 +82,8 @@ export default function BrainExplorerPage() {
 
   // viewMode: toggles between rendered rich markdown ("preview") and raw source ("raw")
   const [viewMode, setViewMode] = useState<"preview" | "raw">("preview");
+  // showLineNumbers: persistent toggle for source-line gutters in both Preview and Raw note views
+  const { showLineNumbers, toggleLineNumbers } = useNoteLineNumbers();
 
   // expandedNotePath: path of the note whose frontmatter is currently expanded (defaults to null = auto-collapsed)
   // By tracking the path of the expanded note, switching notes automatically renders the new note collapsed
@@ -45,11 +97,24 @@ export default function BrainExplorerPage() {
   // isNoteCopied: temporary 2-second checkmark feedback when copying note content to clipboard
   const [isNoteCopied, setIsNoteCopied] = useState(false);
 
-  // isExplorerCollapsed: toggles the file tree menu between full navigation (w-80) and a compact rail (w-14)
+  // isExplorerCollapsed: toggles the file tree menu between resizable drawer and a compact rail (w-14)
   const [isExplorerCollapsed, setIsExplorerCollapsed] = useState(false);
+  // explorerResize: drag-resizable Brain Explorer sidebar width persisted in browser `localStorage` (`nexus_vault_sidebar_width`)
+  const explorerResize = useResizableColumn({
+    storageKey: "nexus_vault_sidebar_width",
+    defaultWidth: 320,
+    minWidth: 210,
+    maxWidth: 620,
+    minRemainingViewport: 320,
+  });
 
   // pinnedNotes: array of note paths pinned to the Home page, synchronized via localStorage
   const [pinnedNotes, setPinnedNotes] = useState<string[]>([]);
+
+  // Monotonic request ID refs prevent stale async responses (e.g. initial root directory list or
+  // rapid wikilink clicks) from overwriting newer state once resolved out of order.
+  const listRequestIdRef = useRef(0);
+  const selectRequestIdRef = useRef(0);
 
   // Load pinned notes from localStorage on mount
   useEffect(() => {
@@ -79,87 +144,142 @@ export default function BrainExplorerPage() {
     }
   };
 
-  // Inspect URL search params on mount to automatically open linked notes (e.g. /vault?note=Tasks.md)
-  useEffect(() => {
-    queueMicrotask(() => {
-      try {
-        const params = new URLSearchParams(window.location.search);
-        const targetNote = params.get("note");
-        if (targetNote) {
-          // Strip heading anchors (e.g. "Table of Contents#6. Engineering" -> "Table of Contents")
-          const baseTarget = targetNote.split("#")[0].trim();
-          const entryName = baseTarget.split("/").pop() || baseTarget;
-          const cleanName = entryName.endsWith(".md") ? entryName : `${entryName}.md`;
-          const entry: VaultEntry = {
-            name: cleanName,
-            path: baseTarget,
-            type: "file",
-          };
-          handleSelectNote(entry);
-        }
-      } catch {
-        // Ignore URL parsing errors
-      }
-    });
-  }, []);
-
-  useEffect(() => {
-    queueMicrotask(() => {
-      fetchDirectory(currentPath);
-    });
-  }, [currentPath]);
-
-  // fetchDirectory: loads folder contents from /api/vault/list?path=...
-  async function fetchDirectory(path: string) {
+  // fetchDirectory: loads folder contents from /api/vault/list?path=... with stale-response protection
+  const fetchDirectory = useCallback(async (path: string) => {
+    const requestId = ++listRequestIdRef.current;
     setLoadingList(true);
     try {
       const data = await listVault(path);
+      if (requestId !== listRequestIdRef.current) return;
       setEntries(data);
     } catch (e) {
+      if (requestId !== listRequestIdRef.current) return;
       console.error("Failed to list vault directory:", e);
     } finally {
-      setLoadingList(false);
+      if (requestId === listRequestIdRef.current) {
+        setLoadingList(false);
+      }
     }
-  }
+  }, []);
 
-  // handleSelectNote: loads note content from backend and automatically resets frontmatter to collapsed
-  async function handleSelectNote(entry: VaultEntry) {
-    setSelectedNote(entry);
-    setLoadingNote(true);
+  // handleSelectNote: loads note content from backend, resolves its canonical Vault path to sync
+  // breadcrumbs and the left Explorer directory, resets frontmatter collapsed, and optionally updates URL history.
+  const handleSelectNote = useCallback(
+    async (
+      entry: VaultEntry,
+      options?: { syncUrl?: "push" | "replace" | "none" }
+    ) => {
+      const requestId = ++selectRequestIdRef.current;
+      setSelectedNote(entry);
+      setLoadingNote(true);
 
-    try {
-      const data = await getNote(entry.path);
-      setNoteContent(data.content);
-    } catch {
-      setNoteContent("Error loading note.");
-    } finally {
-      setLoadingNote(false);
-    }
-  }
+      try {
+        const data = await getNote(entry.path);
+        // Drop stale response if the user clicked another note before this fetch resolved
+        if (requestId !== selectRequestIdRef.current) return;
+
+        const { canonicalPath, name, folder } = parseCanonicalNotePath(
+          data.path || entry.path
+        );
+        setSelectedNote({
+          ...entry,
+          name,
+          path: canonicalPath,
+          type: "file",
+        });
+        setCurrentPath(folder);
+        setNoteContent(data.content);
+
+        const syncUrl = options?.syncUrl ?? "none";
+        if (syncUrl === "push" || syncUrl === "replace") {
+          syncBrowserNoteParam(canonicalPath, syncUrl);
+        }
+      } catch {
+        if (requestId !== selectRequestIdRef.current) return;
+        setNoteContent("Error loading note.");
+      } finally {
+        if (requestId === selectRequestIdRef.current) {
+          setLoadingNote(false);
+        }
+      }
+    },
+    []
+  );
+
+  // openNoteFromSearch: reads `?note=` from the current browser URL and loads that note.
+  const openNoteFromSearch = useCallback(
+    (syncUrl: "replace" | "none") => {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const targetNote = params.get("note");
+        if (!targetNote) return;
+
+        const baseTarget = normalizeNoteTarget(targetNote);
+        if (!baseTarget) return;
+
+        const parts = baseTarget.split("/").filter(Boolean);
+        if (parts.length > 1) {
+          setCurrentPath(parts.slice(0, -1).join("/"));
+        }
+        const entryName = parts[parts.length - 1] || baseTarget;
+        const cleanName = entryName.includes(".") ? entryName : `${entryName}.md`;
+        const entry: VaultEntry = {
+          name: cleanName,
+          path: baseTarget,
+          type: "file",
+        };
+        void handleSelectNote(entry, { syncUrl });
+      } catch {
+        // Ignore URL parsing errors
+      }
+    },
+    [handleSelectNote]
+  );
+
+  // Inspect URL search params on mount to open linked notes and normalize bare wikilinks in-place,
+  // and listen for browser Back/Forward (`popstate`) so navigating between viewed notes stays in sync.
+  useEffect(() => {
+    queueMicrotask(() => {
+      openNoteFromSearch("replace");
+    });
+
+    const handlePopState = () => {
+      openNoteFromSearch("none");
+    };
+    window.addEventListener("popstate", handlePopState);
+    return () => {
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, [openNoteFromSearch]);
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      void fetchDirectory(currentPath);
+    });
+  }, [currentPath, fetchDirectory]);
 
   // handleWikiLinkClick: in-place navigation when clicking an Obsidian [[Wiki-Link]] inside the note
-  const handleWikiLinkClick = useCallback((target: string) => {
-    // Strip heading anchors (e.g. "Table of Contents#6. Engineering" -> "Table of Contents")
-    const baseTarget = target.split("#")[0].trim();
-    if (!baseTarget) return;
+  const handleWikiLinkClick = useCallback(
+    (target: string) => {
+      const baseTarget = normalizeNoteTarget(target);
+      if (!baseTarget) return;
 
-    const entryName = baseTarget.split("/").pop() || baseTarget;
-    const cleanName = entryName.endsWith(".md") ? entryName : `${entryName}.md`;
-    const entry: VaultEntry = {
-      name: cleanName,
-      path: baseTarget,
-      type: "file",
-    };
-    handleSelectNote(entry);
+      const entryName = baseTarget.split("/").pop() || baseTarget;
+      const cleanName = entryName.includes(".") ? entryName : `${entryName}.md`;
+      const entry: VaultEntry = {
+        name: cleanName,
+        path: baseTarget,
+        type: "file",
+      };
+      void handleSelectNote(entry, { syncUrl: "push" });
+    },
+    [handleSelectNote]
+  );
 
-    // Synchronize browser URL query param without full page refresh
-    try {
-      const url = new URL(window.location.href);
-      url.searchParams.set("note", baseTarget);
-      window.history.pushState(null, "", url.toString());
-    } catch {
-      // Ignore URL history errors
-    }
+  // handleNavigateToFolder: jumps the left Brain Explorer to a clicked breadcrumb folder and ensures it is expanded
+  const handleNavigateToFolder = useCallback((folderPath: string) => {
+    setCurrentPath(folderPath);
+    setIsExplorerCollapsed(false);
   }, []);
 
   // handleCopyNoteContent: copies cleaned markdown body or full note to clipboard
@@ -184,17 +304,22 @@ export default function BrainExplorerPage() {
 
   // ── Note Content Parsing & Separation ─────────────────────────────────────
 
-  // Normalize note text (stripping any BOM or legacy tool wrappers) and extract YAML frontmatter
-  const { cleanContent, frontmatterRaw, markdownBody } = useMemo(
+  // Normalize note text (stripping any BOM or legacy tool wrappers) and extract YAML frontmatter + body start offset
+  const { cleanContent, frontmatterRaw, markdownBody, bodyStartLine } = useMemo(
     () => splitNoteFrontmatter(noteContent || ""),
     [noteContent]
   );
 
-  // Document metrics: word count and estimated reading time
+  // Document metrics: word count, total source lines, and estimated reading time
   const wordCount = useMemo(() => {
     if (!markdownBody) return 0;
     return markdownBody.split(/\s+/).filter(Boolean).length;
   }, [markdownBody]);
+
+  const lineCount = useMemo(() => {
+    if (!cleanContent) return 0;
+    return cleanContent.split(/\r?\n/).length;
+  }, [cleanContent]);
 
   const readingTimeMinutes = Math.max(1, Math.ceil(wordCount / 225));
 
@@ -244,11 +369,20 @@ export default function BrainExplorerPage() {
           )}
         </aside>
       ) : (
-        // Expanded Explorer Menu: Directory hierarchy, navigate up, and file list
+        // Expanded Explorer Menu: Drag-resizable directory hierarchy (`nexus_vault_sidebar_width`), navigate up, and file list
         <aside
-          className="w-full md:w-80 max-h-[38vh] md:max-h-none border-b md:border-b-0 md:border-r border-border-subtle flex flex-col bg-bg-secondary/40 shrink-0 transition-all duration-300 ease-in-out"
+          style={explorerResize.panelStyle}
+          className={`relative w-full md:w-[var(--panel-width)] max-h-[38vh] md:max-h-none border-b md:border-b-0 md:border-r border-border-subtle flex flex-col bg-bg-secondary/40 shrink-0 ${
+            explorerResize.isResizing ? "select-none transition-none" : "transition-[width] duration-200 ease-in-out"
+          }`}
           aria-label="Brain Explorer Menu"
         >
+          <ColumnResizeHandle
+            resize={explorerResize}
+            minWidth={210}
+            maxWidth={620}
+            ariaLabel="Resize Brain Explorer sidebar"
+          />
           <div className="p-4 border-b border-border-subtle shrink-0 flex items-center justify-between">
             <div className="overflow-hidden">
               <h2 className="font-semibold text-lg text-text-primary tracking-tight">Brain Explorer</h2>
@@ -304,7 +438,7 @@ export default function BrainExplorerPage() {
                     return (
                       <li key={entry.path}>
                         <button
-                          onClick={() => handleSelectNote(entry)}
+                          onClick={() => void handleSelectNote(entry, { syncUrl: "push" })}
                           className={`w-full text-left px-3 py-2 rounded-lg transition-all flex items-center gap-3 text-sm cursor-pointer ${
                             isSelected
                               ? "bg-accent-cyan/15 border border-accent-cyan/30 text-accent-cyan shadow-[0_0_10px_rgba(56,189,248,0.1)]"
@@ -343,13 +477,30 @@ export default function BrainExplorerPage() {
                 <div className="min-w-0">
                   {/* Breadcrumbs Navigation */}
                   <div className="flex items-center gap-1.5 text-xs text-text-muted font-mono mb-1.5 flex-wrap">
-                    <span>Vault</span>
-                    {pathSegments.slice(0, -1).map((seg, idx) => (
-                      <React.Fragment key={idx}>
-                        <span className="opacity-40">/</span>
-                        <span className="text-text-secondary">{seg}</span>
-                      </React.Fragment>
-                    ))}
+                    <button
+                      type="button"
+                      onClick={() => handleNavigateToFolder("")}
+                      className="hover:text-accent-cyan hover:underline cursor-pointer transition-colors"
+                      title="Open Vault Root in Brain Explorer"
+                    >
+                      Vault
+                    </button>
+                    {pathSegments.slice(0, -1).map((seg, idx) => {
+                      const folderPath = pathSegments.slice(0, idx + 1).join("/");
+                      return (
+                        <React.Fragment key={folderPath}>
+                          <span className="opacity-40">/</span>
+                          <button
+                            type="button"
+                            onClick={() => handleNavigateToFolder(folderPath)}
+                            className="text-text-secondary hover:text-accent-cyan hover:underline cursor-pointer transition-colors"
+                            title={`Open Vault/${folderPath} in Brain Explorer`}
+                          >
+                            {seg}
+                          </button>
+                        </React.Fragment>
+                      );
+                    })}
                     <span className="opacity-40">/</span>
                     <span className="text-accent-cyan/80 font-medium">
                       {selectedNote.name}
@@ -393,6 +544,12 @@ export default function BrainExplorerPage() {
                       <span>Raw</span>
                     </button>
                   </div>
+
+                  {/* Source Line Numbers Gutter Toggle (applies to both Preview and Raw views) */}
+                  <NoteLineNumberToggle
+                    showLineNumbers={showLineNumbers}
+                    onToggle={toggleLineNumbers}
+                  />
 
                   {/* Copy Markdown Button */}
                   <button
@@ -445,6 +602,8 @@ export default function BrainExplorerPage() {
                 <div className="flex items-center gap-3 font-mono text-[0.72rem]">
                   <span>{wordCount.toLocaleString()} words</span>
                   <span>•</span>
+                  <span>{lineCount.toLocaleString()} lines</span>
+                  <span>•</span>
                   <span>~{readingTimeMinutes} min read</span>
                 </div>
               </div>
@@ -458,14 +617,11 @@ export default function BrainExplorerPage() {
                   <span className="text-xs font-mono">Reading note from Vault...</span>
                 </div>
               ) : viewMode === "raw" ? (
-                // Raw Markdown Source View
-                <div className="max-w-4xl mx-auto">
-                  <div className="rounded-2xl border border-border-subtle bg-[#05070e] p-4 md:p-6 shadow-2xl overflow-x-auto">
-                    <pre className="font-mono text-xs text-zinc-300 leading-relaxed whitespace-pre-wrap break-words">
-                      {cleanContent}
-                    </pre>
-                  </div>
-                </div>
+                // Raw Markdown Source View with optional 1-based line-number gutter
+                <RawNoteViewer
+                  content={cleanContent}
+                  showLineNumbers={showLineNumbers}
+                />
               ) : (
                 // Formatted Sexy Markdown Preview View
                 <article className="max-w-4xl mx-auto w-full glass-card border border-border-subtle/60 rounded-2xl p-6 md:p-10 shadow-2xl bg-bg-card">
@@ -485,6 +641,8 @@ export default function BrainExplorerPage() {
                     <MarkdownMessage
                       content={markdownBody || "_Note is empty._"}
                       onWikiLinkClick={handleWikiLinkClick}
+                      showLineNumbers={showLineNumbers}
+                      lineNumberOffset={bodyStartLine - 1}
                     />
                   </div>
                 </article>

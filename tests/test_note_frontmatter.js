@@ -65,6 +65,7 @@ const res1 = splitNoteFrontmatter(rawWithDesc);
 assert.strictEqual(res1.cleanContent, rawWithDesc);
 assert(res1.frontmatterRaw && res1.frontmatterRaw.includes("description: Macro strategic campaign hub."));
 assert.strictEqual(res1.markdownBody, "**Back to:** [[Table of Contents]]");
+assert.strictEqual(res1.bodyStartLine, 9);
 
 // 2. UTF-8 BOM before opening `---`
 const bomNote = "\uFEFF---\ntitle: BOM Note\ntags: [one, two]\n---\n\n# Heading\n";
@@ -72,6 +73,7 @@ const res2 = splitNoteFrontmatter(bomNote);
 assert(res2.cleanContent.startsWith("---\n"), "BOM must be stripped from cleanContent");
 assert.strictEqual(res2.frontmatterRaw, "title: BOM Note\ntags: [one, two]");
 assert.strictEqual(res2.markdownBody, "\n# Heading\n");
+assert.strictEqual(res2.bodyStartLine, 5);
 
 // 3. Legacy tool-wrapped note (`--- File: ... ---` + `[Description: ...]` / `[Context: ...]`)
 const wrappedNote = [
@@ -89,6 +91,7 @@ const res3 = splitNoteFrontmatter(wrappedNote);
 assert(res3.cleanContent.startsWith("---\n"), `Expected wrapper/banners stripped: ${res3.cleanContent}`);
 assert.strictEqual(res3.frontmatterRaw, "aliases:\n  - A");
 assert.strictEqual(res3.markdownBody, "Body text");
+assert.strictEqual(res3.bodyStartLine, 5);
 
 // 4. Plain note without `--- File:` whose body starts with `[Description: ...]` stays untouched
 const literalDescBody = "[Description: Literal note text]\n\nParagraph 2";
@@ -96,12 +99,14 @@ const res4 = splitNoteFrontmatter(literalDescBody);
 assert.strictEqual(res4.frontmatterRaw, null);
 assert.strictEqual(res4.cleanContent, literalDescBody);
 assert.strictEqual(res4.markdownBody, literalDescBody);
+assert.strictEqual(res4.bodyStartLine, 1);
 
 // 5. Closing `---` at EOF with no trailing newline
 const eofClose = "---\ntype: stub\n---";
 const res5 = splitNoteFrontmatter(eofClose);
 assert.strictEqual(res5.frontmatterRaw, "type: stub");
 assert.strictEqual(res5.markdownBody, "");
+assert.strictEqual(res5.bodyStartLine, 3);
 
 // 6. `parseYamlFrontmatter` supports both indented and 0-indent YAML lists + inline arrays + description
 const parsedYaml = parseYamlFrontmatter(

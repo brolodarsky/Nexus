@@ -1536,6 +1536,10 @@ def delete_conversation(conversation_id: str):
     from nexus.core.instruction_guard import clear_seen_instructions
 
     clear_seen_instructions(conversation_id)
+    # Purge any cached browser-extension version-drift warning state for the deleted conversation.
+    from nexus.shared_tools.browser_formatters import reset_version_drift_warnings
+
+    reset_version_drift_warnings(conversation_id)
     # Cancel pending HITL cards and purge undelivered HITL notices tied to the deleted thread.
     from nexus.core.hitl_queue import cleanup_hitl_for_conversation
 

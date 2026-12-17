@@ -45,6 +45,7 @@ _Systemic foundations for mental clarity, resilience, long-term vision, and dail
 
 ## 1.3. Security & Digital Sovereignty
 - **[[Personal Credentials & Identifiers]]:** Persistent reference for personal IDs, academic credentials, WiFi network passwords, and account recovery codes.
+- **[[Google & Cloud Account Topology]]:** Living map of Google/Workspace accounts, GCP/AI Studio billing IDs, Ultra credits, masked API keys, and cross-surface account cleanup targets.
 - **Security Audit:** Password management strategy, 2FA recovery locations, and encryption protocols.
 - **Digital Inheritance:** Instructions for account access in case of emergency.
 	- Todo: Research best practices & implement.
@@ -75,6 +76,7 @@ _Systemic foundations for mental clarity, resilience, long-term vision, and dail
 
 ## 2.2. Medical
 - **[[Health Summary]]**: Master dashboard for symptoms, workups, doctors visits, lab work, biomarkers, medical history and longitudinal tracking.
+- **[[Protocol - Right Ear Evening Itch & Scratch Relief]]:** In-the-moment physical/HRT relief playbook and otic guardrails for evening right ear canal pruritus.
 - **[[Insurance Card]]**
 	- [[Doc - Medical Insurance 2027 Summary of Benefits and Coverage (SBC)]]: 2027 Oscar Health Summary of Benefits and Coverage
 - **[[Prescriptions]]**
@@ -86,7 +88,8 @@ _Systemic foundations for mental clarity, resilience, long-term vision, and dail
 
 
 ## 2.3. Psych
-- **[[CBT Achievements List]]:** Living record of verified accomplishments for wake and lunch CBT reviews.
+- **[[Achievements List]]:** Living record of verified accomplishments for wake and lunch CBT reviews.
+- **[[OCD Tracking Chart]]:** Daily 2-example OCD tracking table (Trigger, Obsession, Compulsion + Duration) for Orelya Meyara ERP sessions.
 - **Profiles & Core Architecture:**
 	- **[[Profile & Maintenance - Job Search & Cognitive Load]]:** Master framework for ego-syntonic depression (BA + CBT thought records), OCD covert loops, ADHD stimulant calibration, and domestic boundaries.
 	- **[[Profile & Maintenance - Neuro-Sensory Conflict]]:** OCD developmental cascade, approach-avoidance dynamics, sensory regulation, and clinical status.
@@ -134,6 +137,7 @@ _Financial and logistical systems to support a life of freedom._ The "Engine"
 
 ### 3.1.1. Market Research & Future of Work
 - **[[Concept - AI Superagency & The Future of Work]]**
+- **[[Article - WEF Future of Jobs Report 2027]]**
 - **[[Common Skill Requirements]]:** Desired skills from job descriptions.
 - **📁 Saved Articles:** AI and Job Market research (Linked within [[Concept - AI Superagency & The Future of Work#5. "No-Regret" Strategies for Professionals & Graduates|AI Superagency Synthesis]]).
 - **📁 Saved Job Listings**
@@ -170,8 +174,7 @@ _Financial and logistical systems to support a life of freedom._ The "Engine"
 
 ### 3.1.5. Income Streams & Side Revenue
 - **[[Income Streams Hub]]**
-- **[[Project - Sell Dad's Domains]]**
-- **[[Project - Silislick Web Optimization]]:** Revenue tracking and growth strategy for the family business.
+- **📁 [[Campaign - SiliSlick Turnaround]]:** Family e-commerce turnaround, multi-channel unit economics, fulfillment automation, and domain liquidation (packaged under [[Table of Contents#3.3.2. Family & Care|3.3.2]]).
 
 ### 3.1.6. Compensation & Negotiation
 - **[[Compensation Guide]]**
@@ -179,6 +182,7 @@ _Financial and logistical systems to support a life of freedom._ The "Engine"
 
 
 ## 3.2. Wealth & Asset Management
+- **[[3. Operations/3.2. Wealth & Asset Management/Section Instructions|Section Instructions]]:** Operational rules for recurring payments, billing email routing, and receipts.
 - **[[Master Framework]]**
 - **[[High Yield Savings Deep Dive]]**
 - **[[Project - Personal Finance & Budgeting System]]**
@@ -195,6 +199,7 @@ _Financial and logistical systems to support a life of freedom._ The "Engine"
 
 
 ## 3.3. Infrastructure & Logistics
+- **[[3. Operations/3.3. Infrastructure & Logistics/Section Instructions|Section Instructions]]:** Operational guide, atomic 3-surface Campaign/Mission/Task sync rules, and HIPAA/Path-A privacy guardrails.
 - **The Home Lab:** Hardware inventory, server setups, and network security.
 
 ### 3.3.1. Home Improvement & Maintenance
@@ -216,8 +221,12 @@ _Financial and logistical systems to support a life of freedom._ The "Engine"
 - **Home**
 	- **[[Parents Home Purchase Application.pdf|Doc - Parents Home Purchase Application]]**
 - **[[Family & Parental Care Logistics|Parental Care]]:** Health records, medical billing history, and local Fort Lee resources.
-	- **[[Campaign - MEM Billing]]**
-	- **[[Plan - Recover & Transition for MEM Practice]]**
+	- **📁 [[Campaign - MEM Billing]]**
+		- **[[Plan - Recover & Transition for MEM Practice]]**
+		- **[[Protocol - Mom Email Triage]]:** Learned behavioral failure modes, delete-first vs. protected-archive routing, spam/trash rescue rules, and 30-day rollback protocol for Mom's Gmail.
+	- **📁 [[Campaign - SiliSlick Turnaround]]:** Master turnaround campaign hub, ordered priority queue, forensic laptop/account harvest manifest (`Silislick Laptop Harvester/`), and modular execution missions.
+		- **[[Silislick Operations & Logistics]]:** Warehouse access codes, `10,192`-unit master catalog ledger, packaging specs, and brand strategy.
+		- **[[Protocol - SiliSlick API Ops, Schedules & Alerts]]:** Operational blueprint for `silislick/` API modules, `silislick.db` ownership & oversell math, HITL write/rollback gates, credential/API maintenance, scheduled checkups, and P0/P1/P2 alert routing.
 	- **[[Project - Switch Dad to Google Voice (Software Only)]]**
 	- **[[Protocol - Dad Laptop Backup]]**
 
@@ -239,40 +248,47 @@ _Financial and logistical systems to support a life of freedom._ The "Engine"
 
 # 4. Life
 _Dedicated space for exploration, relationships, and pure interest._ Connection & Joy
+- **[[4. Life/Section Instructions|Section Instructions]]:** Governance for living `Trip -` / `Outing -` plans, social dossiers, and `4. Life` archival rules.
 ## 4.1. Social Life & Community
 - **[[Project - Human Relationship Engine]]:** Agentic relational layer for living dossiers, conversation triage, and gift scouting.
+- **Trips & Outings (`4.1. Social Life & Community/Trips & Outings/`):** Living workspaces for upcoming multi-day `Trip -` and single-day `Outing -` plans.
 - [[People & Names]]
 	- 📁 [[People & Names|People]]: [[Robert Volodarsky]], [[Leonard Volodarsky]], [[Mary Ellen McMahon Volodarsky]], [[Juan Torres]], [[Alex Sapienza]], [[Jeffrey McDonald]]
 - **[[Gift Ideas]]:** Running list of potential gifts for friends and family.
-- **Social Club:** Event planning and community building.
-	- **[[Itinerary - Maryland & DC Day Out with Cousins]]:** Day plan featuring IHOP, Needwood short golf, tennis, and evening Union Station tour.
 - **[[Activities List]]**: Hobbies, sports, or experiences I want to try.
-- **Adventure Log:** Places to visit.
+- **Local Guides & Adventure Lists:**
 	- **[[List - Hiking Near Fort Lee]]**
 	- **[[List - Golf & Pitch and Putt Near Fort Lee]]**
+	- **[[List - NYC Venues for Deep Tech, Minimal & Romanian-Style Microhouse]]**
+	- **[[Protocol - Live Music Show Radar]]:** Recurring sweep & venue matrix for high-alignment live shows within 1–2 hours of Fort Lee (NYC, Brooklyn, Philly, NJ).
 
 
 ## 4.2. Romance & Partnership
-- **Values Alignment:** What am I looking for in a partner?
-- **Relationship Maintenance:** Strategies for connection and conflict resolution.
+- **Living Dossiers & History:**
+	- **[[Era]]**
+- **Relationship Maintenance & Etiquette:**
 	- **[[Protocol - Dating Grounding & Dopamine Management]]**
+	- **[[Dating Scripts & Etiquette]]**
 	- **[[Girlfriend & Wife Treatment Ideas]]:** Living idea bank for tactile pampering, domestic care, and thoughtful micro-gestures.
-- **Date Ideas:** Local & travel-based.
+- **[[Date Ideas]]:** Local outings, at-home dates, and NYC food spots.
 
 
 ## 4.3. Culture & Inspiration
 - **[[Education Wish List]]:** Topics for voluntary study.
 - **[[Vocabulary]]:** Curated lexicon of evocative, rare, and precise words.
-- **Media Vault:** Analysis of media, film, literature.
-- **Music**
-	- **[[List - NYC Venues for Deep Tech, Minimal & Romanian-Style Microhouse]]**
-- **Reading List:** Want to read & finished.
-- **[[Media Watch List]]:** Want to watch & favorites.
-- **Writing** - TBD
+- **[[Music Profile]]:** Ranked genres (multi-alias), sound criteria, tiered live-priority artists, and live show hit-rate log.
+- **[[Music Discovery Queue]]:** Curated artist discovery roster by ranked genre with verified YouTube Music links.
+- **Books, Film & Media:**
+	- **[[Reading List]]:** Want to read & finished.
+	- **[[Media Watch List]]:** Want to watch & favorites.
+	- **[[Movie Watchlist]]:** Film watchlist and notes (`Movies/`).
 
 
 ## 4.4. Creativity
+- **[[Creative Concepts & Story Hooks]]**
 - **[[Jokes]]**
+- **[[Halloween Ideas]]**
+- **[[Unhinged Texts - Era Hall of Fame]]**
 
 
 
@@ -309,7 +325,8 @@ _The Content Log & Reference_
 
 ### 6.1.1. Flagship Applications
 - **[Project Feeder Github](https://github.com/brolodarsky/Feeder):** Python logic, UI/UX, and database development.
-- **[Project MEM Billing](<file:///C:\Users\Willi\Documents\Projects\MEMBilling>):** Billing Automation. Scripts for LCSW medical billing efficiency.
+- **[Project MEM Billing](<file:///C:\Users\Willi\Documents\Projects\MEMBilling>):** Billing Automation. Scripts for LCSW medical billing efficiency ([[Campaign - MEM Billing]]).
+- **SiliSlick Multi-Channel MCP & Inventory Ledger (`silislick-mcp` / `silislick.db`):** Marketplace API, barcode ledger, and P&L automation backing [[Campaign - SiliSlick Turnaround]].
 - **[[Project - Personal Portfolio Website]]**
 - **[[Project - Vault Renderer Engine]]:** Markdown-to-HTML rendering engine for premium Vault browsing.
 - **📁 [[Project - Nexus Health Startup]]:** Core planning and execution for the private, local-first AI health assistant.
@@ -325,8 +342,8 @@ _The Content Log & Reference_
 	- **[[Workshop - MCP Additions]]**
 	- **[[Workshop - Sidecar Consolidation Daemons]]**
 	- **[[Workshop - Tool Execution Safety & Harm Monitoring]]**
+	- **[[Workshop - Interactive Decision Boards]]**
 	- **📁 Archive**
-- **[[Project - Inventory Replenishment Agent]]:** Agentic workflow to check and automate recommended inventory replenishment for eCommerce Silislick.com family business.
 - **Resources:**
 	- **Anthropic**
 		- **[Claude Console](https://platform.claude.com/dashboard)**
@@ -348,10 +365,7 @@ _The Content Log & Reference_
 	- **[Tokenizer](https://platform.openai.com/tokenizer)**
 
 ### 6.1.3. Maintenance & Assets
-- **Project - Domain Portfolio**: Management and monetization of SiliSlick.com and others.
-- **Todo**: Project - Silislick Overall Optimization
-- **[[Project - Silislick Web Optimization]]**: Modernizing the family business website, fixing SEO, and upgrading aesthetics.
-- **[[Project - Silislick Fulfillment & Inventory Automation]]:** Inventory ledger reconciliation and multi-channel fulfillment workflow automation for Amazon and Walmart.
+- **[[Project - Automated Media Stack]]:** On-demand Hybrid Windows (`*arr` + Bazarr) + Docker (`Gluetun`, `qBittorrent`, `Byparr`, `Cleanuparr`, `Recyclarr`, `Jellyseerr`) pipeline feeding external NTFS storage, BillFlix 2.0, and Jellyfin.
 
 ### 6.1.4. Script Attic
 - Inactive tools, experiments, and one-off Python scripts.
@@ -372,6 +386,7 @@ _The Content Log & Reference_
 	- **[[Concept - Cognitive Impedance Matching & AI System Coupling]]**
 	- **[[Concept - Unified Content-Addressed State and Telemetry in Agent Systems]]:** Stateless graph execution over canonical SQLite thread state, SHA-256 deduplicated context manifests, and reference-counted telemetry GC.
 	- **[[Concept - Long-Horizon Conversation Compaction & Context Hygiene]]:** Balancing KV prompt-cache integrity against context rot across turn-boundary tool-result elision (`C4`), non-destructive checkpoint compaction, and thread rollover handoffs.
+	- **[[Concept - Agentic Cost, Latency & Accuracy Engineering]]:** Compound inference cost/latency equations, four KV-cache invalidation modes (including straggler 5-min TTL eviction and cross-model switches), thinking-token & pricing-cliff economics, ACI payload shaping, and Nexus forensic case studies.
 	- **[[Concept - Vault Change Provenance & Diff Summarization]]:** Three-phase change tracking uniting `mtime` + `hitl.db` provenance, bounded `git_inspector` diffs, filtered `ultralow` digest subagents, and long-term civilian SQLite CDC (`nexus.db`).
 #### Agent Tool Use & Integration (The "Hands")
 - **[[Function Calling & Structured Outputs]]:** The foundational bridge between LLMs and code execution (JSON schema enforcement).
@@ -396,6 +411,7 @@ _The Content Log & Reference_
 #### Governance, Safety, & Evaluation
 - **Enterprise Governance:** Managing autonomous boundaries, strict tool bounding, and Human-in-the-Loop (HITL) checkpoints.
 	- **[[Concept - Agentic Human-in-the-Loop (HITL)]]:** Asynchronous Stage-and-Continue Two-Phase Commit, cumulative overlay stacking, stale-base 3-way rebase, snapshot rollback, and asynchronous agent outcome feedback.
+	- **[[Concept - Rendered Markdown Diffing & File Edit UI]]:** Five-stage hybrid diff pipeline uniting structural Markdown block segmentation, Myers $O((N+M)D)$ diffing, DP block similarity pairing, post-parse Rehype HAST leaf word splicing, and a zero-re-render scrollbar overview ruler.
 - **Benchmarking:** SWE-bench (software engineering mastery), WebArena (browser automation).
 - **Safety:** Defending against adversarial payloads, prompt injections, and infinite resource loops.
 - **[[Concept - Agentic Harm Ladder & Runtime Safety Governance]]:** Action Harm Ladder taxonomy, CaMeL information-flow control, and deterministic runtime guardrails.
@@ -440,6 +456,7 @@ The dominant language for AI/ML and Agentic Workflows.
   - [PyTorch](https://pytorch.org/tutorials/): Deep learning frameworks.
   - Requests / AIOHTTP / Pydantic: Crucial for building and interacting with Agent APIs.
 ##### Web Technologies (For Browser Agents)
+- **[[Concept - Shadow DOM & Web Component Browser Automation]]:** Deep open-`shadowRoot` traversal (`querySelectorAllDeep`), single-control host label fallback (`el.getRootNode().host`), `composed: true` event propagation, and MV3 `executeScript` serialization.
 - DOM (Document Object Model) manipulation.
 - HTML/CSS structures (XPath, CSS Selectors) for agent web scraping.
 - JavaScript basics for understanding client-side rendering.
@@ -475,3 +492,6 @@ The dominant language for AI/ML and Agentic Workflows.
   - **Deep Learning Foundations:** [[Concept - Vision vs Language Models]], neural network architectures, transformers, and diffusion models
   - **Domain AI Applications:** [[Article - TRIBE v2 Brain Predictive Foundation Model]] (AI for Science & Healthcare)
   - **Archived Curricula & Syllabi:** External courses, Khan Academy, 3Blue1Brown, and StatQuest references.
+
+## 6.3. Writing & Publishing
+- **[[Writing & Publishing Hub]]:** Central workspace for planning, outlining, and drafting public technical writing (LinkedIn posts, articles, and demo scripts).

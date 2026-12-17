@@ -29,6 +29,27 @@ CONTEXT_STEPUP_MULTIPLIER: float = 2.0
 HAIKU_CONTEXT_STEPUP_THRESHOLD: int = 100_000
 HAIKU_CONTEXT_STEPUP_MULTIPLIER: float = 5.0
 
+# Context threshold (272k input tokens) above which OpenAI GPT-6 Astra steps up to long-context pricing ($20/$2/$75)
+ASTRA_CONTEXT_STEPUP_THRESHOLD: int = 272_000
+ASTRA_LONG_CONTEXT_PRICING: Dict[str, float] = {
+    "input": 20.00,     # $20.00 / 1M prompt tokens (> 272k input tokens)
+    "cached": 2.00,     # $2.00 / 1M cached tokens
+    "output": 75.00,    # $75.00 / 1M completion & reasoning tokens
+}
+
+# Scheduled promotional rate cutover for legacy Gemini 3.8 Flash (effective 2027-01-01)
+FLASH_38_PROMO_END_DATE: date = date(2027, 1, 1)
+FLASH_38_PROMO_PRICING: Dict[str, float] = {
+    "input": 0.75,      # $0.75 / 1M prompt tokens (introductory rate through 2026-12-31)
+    "cached": 0.075,    # $0.075 / 1M cached tokens (90% discount)
+    "output": 3.75,     # $3.75 / 1M completion & thinking tokens
+}
+FLASH_38_STANDARD_PRICING: Dict[str, float] = {
+    "input": 1.50,      # $1.50 / 1M prompt tokens (standard rate starting 2027-01-01)
+    "cached": 0.15,     # $0.15 / 1M cached tokens (90% discount)
+    "output": 7.50,     # $7.50 / 1M completion & thinking tokens
+}
+
 # Scheduled promotional rate cutover for Gemini 4 Argon (effective 2026-12-01 local/UTC boundary)
 ARGON_PROMO_END_DATE: date = date(2026, 12, 1)
 ARGON_PROMO_PRICING: Dict[str, float] = {
@@ -45,13 +66,26 @@ ARGON_STANDARD_PRICING: Dict[str, float] = {
 # Base pricing per 1M tokens (for context <= 128k tokens)
 MODEL_PRICING: Dict[str, Dict[str, float]] = {
     # ── Google Gemini Family ──────────────────────────────────────────────────
+    # Ultra Tier: Gemini 4 Carbon (flat rate across entire 1M unified context window)
+    "gemini-4-carbon": {
+        "input": 4.00,      # $4.00 / 1M prompt tokens
+        "cached": 0.20,     # $0.20 / 1M cached tokens (95% implicit caching discount)
+        "output": 20.00,    # $20.00 / 1M completion & reasoning tokens
+    },
     # Balanced / High-Efficiency Workhorse Tier: Gemini 4 Hydrogen (flat rate across entire 1M context window)
     "gemini-4-hydrogen": {
         "input": 1.50,      # $1.50 / 1M prompt tokens
         "cached": 0.075,    # $0.075 / 1M cached tokens (95% implicit caching discount)
         "output": 7.50,     # $7.50 / 1M completion & reasoning tokens
     },
-    # Fast / Low-Latency Tier: Gemini 3.8 Flash (introductory rate through Dec 31, 2026; $1.50/$0.15/$7.50 starting Jan 1, 2027)
+    # Active Low-Latency Tier: Gemini 3.5 Flash-Lite (flat rate across 1M context)
+    "gemini-3.5-flash-lite": {
+        "input": 0.30,      # $0.30 / 1M prompt tokens
+        "cached": 0.03,     # $0.03 / 1M cached tokens (90% implicit caching discount)
+        "output": 2.50,     # $2.50 / 1M completion & reasoning tokens
+    },
+    # Legacy Low-Latency Tier: Gemini 3.8 Flash (retained for historical SQLite audit accuracy;
+    # introductory rate through Dec 31, 2026; $1.50/$0.15/$7.50 starting Jan 1, 2027)
     "gemini-3.8-flash": {
         "input": 0.75,      # $0.75 / 1M prompt tokens (flat across 1M context)
         "cached": 0.075,    # $0.075 / 1M cached tokens (90% discount)
@@ -92,7 +126,13 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
     },
 
     # ── OpenAI Family ─────────────────────────────────────────────────────────
-    # Fast / Low-Latency Tier: GPT Mini family
+    # Active Low-Latency Tier: GPT-6 Luna
+    "gpt-6-luna": {
+        "input": 0.10,      # $0.10 / 1M prompt tokens
+        "cached": 0.01,     # $0.01 / 1M cached tokens (90% discount)
+        "output": 0.50,     # $0.50 / 1M completion tokens
+    },
+    # Legacy Fast / Low-Latency Tier: GPT Mini family (retained for historical audit accuracy)
     "gpt-5.4-mini": {
         "input": 0.15,      # $0.15 / 1M prompt tokens
         "cached": 0.075,    # $0.075 / 1M cached tokens (50% discount)
@@ -120,6 +160,17 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
         "cached": 2.50,     # $2.50 / 1M cached tokens
         "output": 20.00,    # $20.00 / 1M completion tokens
     },
+    # Ultra Tier: GPT-6 Astra (<=272k input: $10/$1/$50; >272k input: $20/$2/$75) & GPT-6.2 Astra ($8/$0.40/$40)
+    "gpt-6-astra": {
+        "input": 10.00,     # $10.00 / 1M prompt tokens (<= 272k input tokens)
+        "cached": 1.00,     # $1.00 / 1M cached tokens
+        "output": 50.00,    # $50.00 / 1M completion tokens (<= 272k input tokens)
+    },
+    "gpt-6.2-astra": {
+        "input": 8.00,      # $8.00 / 1M prompt tokens
+        "cached": 0.40,     # $0.40 / 1M cached tokens (95% discount)
+        "output": 40.00,    # $40.00 / 1M completion tokens
+    },
     "o1": {
         "input": 15.00,
         "cached": 7.50,
@@ -132,6 +183,17 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
     },
 
     # ── Anthropic Claude Family ───────────────────────────────────────────────
+    # Ultra-Tier Option: Claude Fable 5.2 ($8.00 in / $0.20 cached [97.5% hit rate] / $40.00 out)
+    "claude-fable-5-2": {
+        "input": 8.00,      # $8.00 / 1M prompt tokens
+        "cached": 0.20,     # $0.20 / 1M cached tokens
+        "output": 40.00,    # $40.00 / 1M completion tokens
+    },
+    "claude-fable-5.2": {
+        "input": 8.00,
+        "cached": 0.20,
+        "output": 40.00,
+    },
     # Fast / Low-Tier Option: Claude Haiku 5.5 (<=100k: $0.10 in / $0.01 cached [90% discount] / $0.50 out; >100k: 5x step-up)
     "claude-haiku-5-5": {
         "input": 0.10,      # $0.10 / 1M prompt tokens (<= 100k context)
@@ -192,9 +254,10 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
 # Fallback baseline pricing by standardized tier when model name is unmapped
 TIER_FALLBACK_PRICING: Dict[str, Dict[str, float]] = {
     "ultralow": MODEL_PRICING["claude-haiku-5-5"],
-    "low": MODEL_PRICING["gemini-3.8-flash"],
+    "low": MODEL_PRICING["gemini-3.5-flash-lite"],
     "medium": MODEL_PRICING["gemini-4-hydrogen"],
     "strong": MODEL_PRICING["gemini-4-neon"],
+    "ultra": MODEL_PRICING["gemini-4-carbon"],
 }
 
 
@@ -254,8 +317,14 @@ def resolve_model_pricing(
         if base_rates is None:
             if "hydrogen" in clean_model:
                 base_rates = MODEL_PRICING["gemini-4-hydrogen"]
-            elif "flash" in clean_model:
+            elif "flash-lite" in clean_model:
+                base_rates = MODEL_PRICING["gemini-3.5-flash-lite"]
+            elif "3.8-flash" in clean_model or "3-8-flash" in clean_model:
                 base_rates = MODEL_PRICING["gemini-3.8-flash"]
+            elif "flash" in clean_model:
+                base_rates = MODEL_PRICING["gemini-3.5-flash-lite"]
+            elif "luna" in clean_model:
+                base_rates = MODEL_PRICING["gpt-6-luna"]
             elif "mini" in clean_model:
                 base_rates = MODEL_PRICING["gpt-5.4-mini"]
             elif "haiku" in clean_model:
@@ -264,12 +333,18 @@ def resolve_model_pricing(
                 base_rates = MODEL_PRICING["claude-sonnet-5-5"]
             elif "opus" in clean_model:
                 base_rates = MODEL_PRICING["claude-opus-5-5"]
+            elif "fable" in clean_model:
+                base_rates = MODEL_PRICING["claude-fable-5-2"]
             elif "terra" in clean_model or "4o" in clean_model:
                 base_rates = MODEL_PRICING["gpt-5.6-terra"]
+            elif "carbon" in clean_model:
+                base_rates = MODEL_PRICING["gemini-4-carbon"]
             elif "neon" in clean_model:
                 base_rates = MODEL_PRICING["gemini-4-neon"]
             elif "argon" in clean_model or "pro" in clean_model:
                 base_rates = MODEL_PRICING["gemini-4-argon"]
+            elif "astra" in clean_model:
+                base_rates = MODEL_PRICING["gpt-6-astra"]
             elif "sol" in clean_model or "o1" in clean_model:
                 base_rates = MODEL_PRICING["gpt-5.6-sol"]
 
@@ -288,10 +363,28 @@ def resolve_model_pricing(
         effective_date = _coerce_as_of_date(as_of)
         base_rates = ARGON_STANDARD_PRICING if effective_date >= ARGON_PROMO_END_DATE else ARGON_PROMO_PRICING
 
+    # Date-aware cutover for legacy Gemini 3.8 Flash (introductory $0.75/$0.075/$3.75 prior to 2027-01-01; $1.50/$0.15/$7.50 starting 2027-01-01)
+    is_flash38_target = (
+        "3.8-flash" in clean_model
+        or "3-8-flash" in clean_model
+        or base_rates is MODEL_PRICING["gemini-3.8-flash"]
+    )
+    if is_flash38_target:
+        effective_date = _coerce_as_of_date(as_of)
+        base_rates = FLASH_38_STANDARD_PRICING if effective_date >= FLASH_38_PROMO_END_DATE else FLASH_38_PROMO_PRICING
+
     # 6. Apply context-length tier step-up:
+    # - OpenAI GPT-6 Astra steps up >272k input tokens ($10/$1/$50 -> $20/$2/$75).
     # - Claude Haiku 5.5 steps up 5x above 100k input tokens ($0.10/$0.01/$0.50 -> $0.50/$0.05/$2.50).
     # - Legacy Gemini 1.5/2.5 Pro models double rates above 128k tokens.
-    # - Gemini 4 Neon, Gemini 4 Argon, Gemini 4 Hydrogen, Gemini 3.8 Flash, Claude Opus/Sonnet 5.5, and OpenAI models maintain flat pricing across their windows.
+    # - Gemini 4 (Carbon/Neon/Argon/Hydrogen), Flash-Lite 3.5, Claude Fable/Opus/Sonnet, and other OpenAI models stay flat.
+    is_gpt6_astra = (
+        clean_model == "gpt-6-astra"
+        or ("astra" in clean_model and "6.2" not in clean_model and "6-2" not in clean_model)
+    )
+    if is_gpt6_astra and input_tokens > ASTRA_CONTEXT_STEPUP_THRESHOLD:
+        return dict(ASTRA_LONG_CONTEXT_PRICING)
+
     if "haiku" in clean_model and input_tokens > HAIKU_CONTEXT_STEPUP_THRESHOLD:
         return {
             "input": round(base_rates["input"] * HAIKU_CONTEXT_STEPUP_MULTIPLIER, 6),
@@ -300,22 +393,25 @@ def resolve_model_pricing(
         }
 
     is_non_gemini_provider = any(
-        tok in clean_model for tok in ("claude", "opus", "sonnet", "haiku", "gpt", "o1", "o3")
+        tok in clean_model for tok in ("claude", "fable", "opus", "sonnet", "haiku", "gpt", "astra", "luna", "o1", "o3")
     )
-    # Exclude flat-rate Gemini 4 (Neon/Argon/Hydrogen) and Flash/Mini families even on tier-only lookups
+    # Exclude flat-rate Gemini 4 (Carbon/Neon/Argon/Hydrogen) and Flash/Mini/Luna families even on tier-only lookups
     is_flat_gemini4_or_flash = (
-        any(tok in clean_model for tok in ("neon", "argon", "hydrogen", "flash", "mini"))
+        any(tok in clean_model for tok in ("carbon", "neon", "argon", "hydrogen", "flash", "mini", "luna"))
         or base_rates in (
+            MODEL_PRICING["gemini-4-carbon"],
             MODEL_PRICING["gemini-4-neon"],
             MODEL_PRICING["gemini-4-hydrogen"],
             MODEL_PRICING["gemini-4-argon"],
-            MODEL_PRICING["gemini-3.8-flash"],
+            MODEL_PRICING["gemini-3.5-flash-lite"],
+            FLASH_38_PROMO_PRICING,
+            FLASH_38_STANDARD_PRICING,
         )
     )
     is_stepup_eligible = not is_non_gemini_provider and (
         clean_model in ("gemini-2.5-pro", "gemini-1.5-pro")
         or "pro" in clean_model
-        or (clean_tier in ("strong", "medium") and not is_flat_gemini4_or_flash)
+        or (clean_tier in ("ultra", "strong", "medium") and not is_flat_gemini4_or_flash)
     )
     if input_tokens > CONTEXT_STEPUP_THRESHOLD and is_stepup_eligible:
         return {

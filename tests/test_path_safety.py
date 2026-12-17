@@ -235,6 +235,42 @@ def test_http_get_note_strips_bom_and_omits_description_banner(
     assert "Line 264" in content
 
 
+def test_http_get_note_returns_canonical_relative_path(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Assert that GET /api/vault/note returns the canonical Vault-relative POSIX path for bare wikilinks and prefixed inputs."""
+    import nexus.api.routers.vault as vault_router
+    import nexus.shared_tools.vault_reader as vault_reader
+
+    nested_rel = "3. Operations/3.1. Career/3.1.4. CRM/Protocol - Outreach Channels.md"
+    nested_note = tmp_path / nested_rel
+    nested_note.parent.mkdir(parents=True, exist_ok=True)
+    nested_note.write_text("# Outreach Protocol\n", encoding="utf-8")
+
+    root_note = tmp_path / "RootNote.md"
+    root_note.write_text("# Root Note\n", encoding="utf-8")
+
+    monkeypatch.setattr(vault_reader, "VAULT_PATH", tmp_path)
+    monkeypatch.setattr(vault_router, "VAULT_PATH", tmp_path)
+
+    # 1. Bare wikilink name without folder or .md extension resolves to the full Vault-relative POSIX path
+    resp_bare = client.get("/api/vault/note?path=Protocol - Outreach Channels")
+    assert resp_bare.status_code == 200
+    assert resp_bare.json()["path"] == nested_rel
+    assert "# Outreach Protocol" in resp_bare.json()["content"]
+
+    # 2. Vault/-prefixed input with Windows backslashes normalizes to the same canonical forward-slash path
+    win_prefixed = r"Vault\3. Operations\3.1. Career\3.1.4. CRM\Protocol - Outreach Channels"
+    resp_prefixed = client.get("/api/vault/note", params={"path": win_prefixed})
+    assert resp_prefixed.status_code == 200
+    assert resp_prefixed.json()["path"] == nested_rel
+
+    # 3. Root-level note requested without .md returns "<name>.md"
+    resp_root = client.get("/api/vault/note?path=RootNote")
+    assert resp_root.status_code == 200
+    assert resp_root.json()["path"] == "RootNote.md"
+
+
 @pytest.mark.parametrize(
     "malicious_http_folder",
     [

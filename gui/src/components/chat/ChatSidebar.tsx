@@ -9,6 +9,7 @@
 // memo: Isolates the conversation history sidebar from re-rendering during keystroke updates in the composer
 import { useState, useRef, useEffect, useMemo, memo } from "react";
 import type { Conversation, ModelOption } from "@/lib/api";
+import ColumnResizeHandle, { useResizableColumn } from "@/components/ColumnResizeHandle";
 import ModelSelectorDropdown from "./ModelSelectorDropdown";
 import {
   CHAT_SIDEBAR_WIDTH_KEY,
@@ -206,17 +207,19 @@ const ChatSidebar = memo(function ChatSidebar({
     setCollapsedParentIds((prev) => ({ ...prev, [parentId]: !prev[parentId] }));
   };
 
-  // sidebarWidth: custom width in pixels for the expanded conversation sidebar drawer
-  const [sidebarWidth, setSidebarWidth] = useState<number>(DEFAULT_CHAT_SIDEBAR_WIDTH);
-  // isResizing: boolean flag tracking whether the user is actively dragging the right border handle
-  const [isResizing, setIsResizing] = useState<boolean>(false);
+  // chatResize: drag-resizable width controller persisted in browser `localStorage` (`CHAT_SIDEBAR_WIDTH_KEY`)
+  const chatResize = useResizableColumn({
+    storageKey: CHAT_SIDEBAR_WIDTH_KEY,
+    defaultWidth: DEFAULT_CHAT_SIDEBAR_WIDTH,
+    minWidth: MIN_CHAT_SIDEBAR_WIDTH,
+    maxWidth: MAX_CHAT_SIDEBAR_WIDTH,
+    minRemainingViewport: 320,
+  });
   // openMenuTarget: tracks which conversation row's kebab popover is open and in which drawer instance (desktop vs mobile)
   // Why scope by `isMobile`: desktop `<aside>` stays mounted (via `hidden md:flex`) while mobile overlay is open, so scoping prevents ref collisions
   const [openMenuTarget, setOpenMenuTarget] = useState<{ convId: string; isMobile: boolean } | null>(null);
   // copiedKey: transient ID token key (e.g. `conv:<uuid>` or `parent:<uuid>`) currently showing "Copied!" feedback
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  // sidebarRef: DOM reference to the aside element to compute accurate relative mouse drag coordinates
-  const sidebarRef = useRef<HTMLElement>(null);
   // menuContainerRef: DOM reference to the currently open row kebab container for outside-click detection
   const menuContainerRef = useRef<HTMLDivElement>(null);
   // copyTimerRef: timeout handle for resetting transient "Copied!" feedback
@@ -267,81 +270,6 @@ const ChatSidebar = memo(function ChatSidebar({
       copyTimerRef.current = null;
     }, 1500);
   };
-
-  // Restore persisted sidebar width from localStorage on mount (survives tab switches and reloads)
-  useEffect(() => {
-    try {
-      const saved = localStorage.getItem(CHAT_SIDEBAR_WIDTH_KEY);
-      if (saved) {
-        const parsed = parseInt(saved, 10);
-        if (!isNaN(parsed) && parsed >= MIN_CHAT_SIDEBAR_WIDTH && parsed <= MAX_CHAT_SIDEBAR_WIDTH) {
-          setSidebarWidth(parsed);
-        }
-      }
-    } catch {
-      // Gracefully ignore storage quota / access errors in private browsing contexts
-    }
-  }, []);
-
-  // Handle pointer down on the resize handle: initiates dragging and binds global window pointer listeners
-  const handleResizeStart = (e: React.PointerEvent) => {
-    e.preventDefault();
-    setIsResizing(true);
-
-    const handlePointerMove = (moveEvent: PointerEvent) => {
-      if (!sidebarRef.current) return;
-      // getBoundingClientRect().left gives the exact screen coordinate where the sidebar starts,
-      // correctly accounting for the main global Nexus navigation rail to the left of the page
-      const rect = sidebarRef.current.getBoundingClientRect();
-      const newWidth = moveEvent.clientX - rect.left;
-      const maxAllowed = Math.min(MAX_CHAT_SIDEBAR_WIDTH, window.innerWidth - 320);
-      const clamped = Math.max(MIN_CHAT_SIDEBAR_WIDTH, Math.min(maxAllowed, newWidth));
-      setSidebarWidth(clamped);
-    };
-
-    const handlePointerUp = (upEvent: PointerEvent) => {
-      setIsResizing(false);
-      window.removeEventListener("pointermove", handlePointerMove);
-      window.removeEventListener("pointerup", handlePointerUp);
-
-      if (sidebarRef.current) {
-        const rect = sidebarRef.current.getBoundingClientRect();
-        const newWidth = upEvent.clientX - rect.left;
-        const maxAllowed = Math.min(MAX_CHAT_SIDEBAR_WIDTH, window.innerWidth - 320);
-        const clamped = Math.max(MIN_CHAT_SIDEBAR_WIDTH, Math.min(maxAllowed, newWidth));
-        try {
-          localStorage.setItem(CHAT_SIDEBAR_WIDTH_KEY, String(clamped));
-        } catch {
-          // Gracefully ignore storage quota / access errors in private browsing contexts
-        }
-      }
-    };
-
-    window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointerup", handlePointerUp);
-  };
-
-  // Reset sidebar width to default on double-clicking the resize handle
-  const handleResetWidth = () => {
-    setSidebarWidth(DEFAULT_CHAT_SIDEBAR_WIDTH);
-    try {
-      localStorage.setItem(CHAT_SIDEBAR_WIDTH_KEY, String(DEFAULT_CHAT_SIDEBAR_WIDTH));
-    } catch {
-      // Gracefully ignore storage quota / access errors
-    }
-  };
-
-  // Prevent text selection and maintain col-resize cursor on document body during active dragging
-  useEffect(() => {
-    if (isResizing) {
-      document.body.style.userSelect = "none";
-      document.body.style.cursor = "col-resize";
-      return () => {
-        document.body.style.userSelect = "";
-        document.body.style.cursor = "";
-      };
-    }
-  }, [isResizing]);
 
   const hasNewChatDraft = Boolean(drafts?.[DRAFT_NEW_KEY]?.trim());
 
@@ -537,8 +465,8 @@ const ChatSidebar = memo(function ChatSidebar({
                         : { convId: conv.id, isMobile: isMobileDrawer }
                     )
                   }
-                  title="Thread options & IDs"
-                  aria-label="Thread options & IDs"
+                  title="Conversation options & IDs"
+                  aria-label="Conversation options & IDs"
                   aria-haspopup="menu"
                   aria-expanded={isRowMenuOpen}
                   className={`p-1 rounded-md transition-all flex items-center justify-center ${
@@ -806,27 +734,19 @@ const ChatSidebar = memo(function ChatSidebar({
           </div>
         </aside>
       ) : (
-        // Expanded Conversation Menu: Full titles, model preset buttons, resizable border handle, and delete actions
+        // Expanded Conversation Menu: Full titles, model preset buttons, shared resizable border handle, and delete actions
         <aside
-          ref={sidebarRef}
-          style={{ width: `${sidebarWidth}px` }}
-          className={`hidden md:flex relative border-r border-border-subtle bg-bg-secondary flex-col shrink-0 ${
-            isResizing ? "select-none transition-none" : "transition-[width] duration-300 ease-in-out"
+          style={chatResize.panelStyle}
+          className={`hidden md:flex relative md:w-[var(--panel-width)] border-r border-border-subtle bg-bg-secondary flex-col shrink-0 ${
+            chatResize.isResizing ? "select-none transition-none" : "transition-[width] duration-200 ease-in-out"
           }`}
           aria-label="Conversations Menu"
         >
-          {/* Draggable Resize Handle: Sits along the right border to allow smooth mouse dragging */}
-          <div
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize conversations menu"
-            tabIndex={0}
-            onPointerDown={handleResizeStart}
-            onDoubleClick={handleResetWidth}
-            className={`absolute top-0 -right-1 w-2 h-full cursor-col-resize z-20 transition-colors ${
-              isResizing ? "bg-accent-cyan" : "hover:bg-accent-cyan/60 active:bg-accent-cyan"
-            }`}
-            title="Drag to resize sidebar (double-click to reset width)"
+          <ColumnResizeHandle
+            resize={chatResize}
+            minWidth={MIN_CHAT_SIDEBAR_WIDTH}
+            maxWidth={MAX_CHAT_SIDEBAR_WIDTH}
+            ariaLabel="Resize conversations menu"
           />
           {renderExpandedContent(false)}
         </aside>

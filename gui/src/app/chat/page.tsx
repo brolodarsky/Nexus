@@ -81,14 +81,19 @@ function historyMatchesMessages(history: ChatHistoryEntry[], current: Message[])
   return true;
 }
 
-// Resolves a non-"strong" revert target for Single-Turn Boost (`1× Boost`), staying within the active provider family when possible
+// Returns true for premium `"strong"` / `"ultra"` tiers that arm Single-Turn `1× Boost` auto-revert by default
+function isHighCostTier(tier?: string | null): boolean {
+  return tier === "strong" || tier === "ultra";
+}
+
+// Resolves a non-high-cost revert target for Single-Turn Boost (`1× Boost`), staying within the active provider family when possible
 function resolveBoostRevertOption(
   options: ModelOption[],
   selectedOpt: ModelOption | undefined,
   preferredBaselineId: string
 ): ModelOption | undefined {
   const preferred = options.find((m) => m.id === preferredBaselineId);
-  if (preferred && preferred.tier !== "strong") {
+  if (preferred && !isHighCostTier(preferred.tier)) {
     return preferred;
   }
   const sameProviderMedium = selectedOpt
@@ -97,7 +102,7 @@ function resolveBoostRevertOption(
   return (
     sameProviderMedium ??
     options.find((m) => m.tier === "medium") ??
-    options.find((m) => m.tier !== "strong") ??
+    options.find((m) => !isHighCostTier(m.tier)) ??
     options[0]
   );
 }
@@ -282,7 +287,7 @@ export default function ChatPage() {
       const matchedId = resolveConversationModelSelection(activeOptions, ref);
       if (!matchedId) return false;
       const matchedOpt = activeOptions.find((m) => m.id === matchedId);
-      if (matchedOpt && matchedOpt.tier !== "strong") {
+      if (matchedOpt && !isHighCostTier(matchedOpt.tier)) {
         baselineModelIdRef.current = matchedId;
         setBaselineModelId(matchedId);
       }
@@ -304,7 +309,7 @@ export default function ChatPage() {
           const normalizedSaved = RETIRED_MODEL_REPLACEMENTS[savedTier.toLowerCase()] ?? savedTier;
           setSelectedModelTier(normalizedSaved);
           const savedOpt = modelOptionsRef.current.find((m) => m.id === normalizedSaved);
-          if (savedOpt && savedOpt.tier !== "strong") {
+          if (savedOpt && !isHighCostTier(savedOpt.tier)) {
             baselineModelIdRef.current = normalizedSaved;
             setBaselineModelId(normalizedSaved);
           }
@@ -387,7 +392,7 @@ export default function ChatPage() {
             localStorage.setItem(MODEL_STORAGE_KEY, migratedTier);
             if (!appliedConversationModel && !userOverrodeModelRef.current) {
               const migratedOpt = effectiveOptions.find((m) => m.id === migratedTier);
-              if (migratedOpt && migratedOpt.tier !== "strong") {
+              if (migratedOpt && !isHighCostTier(migratedOpt.tier)) {
                 baselineModelIdRef.current = migratedTier;
                 setBaselineModelId(migratedTier);
               }
@@ -401,7 +406,7 @@ export default function ChatPage() {
             catalog.default_tier
           ) {
             const defOpt = effectiveOptions.find((m) => m.id === catalog.default_tier);
-            if (defOpt && defOpt.tier !== "strong") {
+            if (defOpt && !isHighCostTier(defOpt.tier)) {
               baselineModelIdRef.current = catalog.default_tier;
               setBaselineModelId(catalog.default_tier);
             }
@@ -428,6 +433,14 @@ export default function ChatPage() {
         archivedConversationsRef.current = archivedConvos;
         setArchivedConversations(archivedConvos);
 
+        let urlConvId: string | null = null;
+        try {
+          const params = new URLSearchParams(window.location.search);
+          urlConvId = params.get("conv")?.trim() || null;
+        } catch {
+          // Ignore URL parsing errors
+        }
+
         let savedActiveConv: string | null = null;
         try {
           savedActiveConv = localStorage.getItem(ACTIVE_CONV_STORAGE_KEY);
@@ -435,13 +448,16 @@ export default function ChatPage() {
           // Ignore storage access errors
         }
 
+        // Prefer explicit `?conv=<uuid>` deep link (e.g. jumped from HITL Queue provenance pill) over persisted localStorage thread
+        const preferredConvId = urlConvId || savedActiveConv;
+
         const matchedActive =
-          savedActiveConv && savedActiveConv !== "__new__"
-            ? convos.find((c) => c.id === savedActiveConv)
+          preferredConvId && preferredConvId !== "__new__"
+            ? convos.find((c) => c.id === preferredConvId)
             : undefined;
         const matchedArchived =
-          savedActiveConv && savedActiveConv !== "__new__" && !matchedActive
-            ? archivedConvos.find((c) => c.id === savedActiveConv)
+          preferredConvId && preferredConvId !== "__new__" && !matchedActive
+            ? archivedConvos.find((c) => c.id === preferredConvId)
             : undefined;
 
         const targetConv = matchedActive ?? matchedArchived ?? (convos.length > 0 ? convos[0] : undefined);
@@ -479,11 +495,11 @@ export default function ChatPage() {
       });
   }, [setProgrammaticInput, applyConversationModel]);
 
-  // Persist user's per-turn model selection preference and arm `1× Boost` auto-revert when escalating to Strong
+  // Persist user's per-turn model selection preference and arm `1× Boost` auto-revert when escalating to Strong or Ultra
   const handleSelectModelTier = useCallback((tierId: string) => {
     userOverrodeModelRef.current = true;
     const chosenOpt = modelOptionsRef.current.find((m) => m.id === tierId);
-    const isStrongChoice = chosenOpt?.tier === "strong";
+    const isStrongChoice = isHighCostTier(chosenOpt?.tier);
 
     if (isStrongChoice) {
       // Escalating to Strong arms `1× Boost` by default so follow-up turns auto-revert to the baseline fast/medium model
@@ -1690,7 +1706,7 @@ export default function ChatPage() {
         modelOptions.find((m) => m.id === selectedModelTier) ?? modelOptions[0];
       const turnTier = turnModelOption?.tier ?? selectedModelTier;
       const turnModelName = turnModelOption?.model_name ?? null;
-      const isBoostedTurn = singleTurnBoostRef.current && turnTier === "strong";
+      const isBoostedTurn = singleTurnBoostRef.current && isHighCostTier(turnTier);
       const revertOpt = isBoostedTurn
         ? resolveBoostRevertOption(modelOptions, turnModelOption, baselineModelIdRef.current)
         : undefined;

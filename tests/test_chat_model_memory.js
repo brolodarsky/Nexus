@@ -33,7 +33,18 @@ const compiled = ts.transpileModule(typesSource, {
 }).outputText;
 
 const mod = new Module("types.js");
-mod._compile(compiled, "types.js");
+const origLoad = Module._load;
+Module._load = (request, parent, isMain) => {
+  if (request === "@/lib/clipboard") {
+    return { __esModule: true, copyTextToClipboard: async () => true };
+  }
+  return origLoad(request, parent, isMain);
+};
+try {
+  mod._compile(compiled, "types.js");
+} finally {
+  Module._load = origLoad;
+}
 const {
   FALLBACK_MODELS,
   resolveConversationModelSelection,
@@ -43,6 +54,10 @@ const {
 } = mod.exports;
 
 // 1. Standard Gemini & Anthropic exact resolutions (including cross-provider "low" tier isolation)
+assert.strictEqual(
+  resolveConversationModelSelection(FALLBACK_MODELS, { name: "gemini-4-carbon", tier: "ultra" }),
+  "ultra"
+);
 assert.strictEqual(
   resolveConversationModelSelection(FALLBACK_MODELS, { name: "gemini-4-neon", tier: "strong" }),
   "strong"
@@ -60,8 +75,16 @@ assert.strictEqual(
   "medium"
 );
 assert.strictEqual(
+  resolveConversationModelSelection(FALLBACK_MODELS, { name: "gemini-3.5-flash-lite", tier: "low" }),
+  "low"
+);
+assert.strictEqual(
   resolveConversationModelSelection(FALLBACK_MODELS, { name: "gemini-3.8-flash", tier: "low" }),
   "low"
+);
+assert.strictEqual(
+  resolveConversationModelSelection(FALLBACK_MODELS, { name: "claude-fable-5-2", tier: "ultra" }),
+  "claude-fable-5-2"
 );
 assert.strictEqual(
   resolveConversationModelSelection(FALLBACK_MODELS, { name: "claude-opus-5-5", tier: "strong" }),
@@ -161,9 +184,12 @@ assert.deepStrictEqual(
 
 assert.deepStrictEqual(extractLastUsedModelFromHistory([]), null);
 
-// 7. Badge formatting and cost fallback for Gemini 4 Neon and legacy Gemini 4 Argon
+// 7. Badge formatting and cost fallback for Gemini 4 Carbon, Gemini 4 Neon, Claude Fable 5.2, and legacy Argon / 3.8 Flash
+assert.strictEqual(formatModelBadgeLabel("gemini-4-carbon", "ultra"), "GEMINI 4 CARBON");
 assert.strictEqual(formatModelBadgeLabel("gemini-4-neon", "strong"), "GEMINI 4 NEON");
 assert.strictEqual(formatModelBadgeLabel("gemini-4-argon", "strong"), "GEMINI 4 ARGON");
+assert.strictEqual(formatModelBadgeLabel("gemini-3.8-flash", "low"), "GEMINI 3.8 FLASH");
+assert.strictEqual(formatModelBadgeLabel("claude-fable-5-2", "ultra"), "CLAUDE FABLE 5.2");
 
 const neonTrace = [
   {
@@ -171,6 +197,10 @@ const neonTrace = [
     data: { input_tokens: 1_000_000, cached_tokens: 800_000, output_tokens: 100_000 },
   },
 ];
+// Carbon: 200k uncached * $4/1M ($0.80) + 800k cached * $0.20/1M ($0.16) + 100k out * $20/1M ($2.00) = $2.96
+assert.strictEqual(extractTurnCost(neonTrace, null, "gemini-4-carbon", "ultra"), 2.96);
+// Fable 5.2: 200k uncached * $8/1M ($1.60) + 800k cached * $0.20/1M ($0.16) + 100k out * $40/1M ($4.00) = $5.76
+assert.strictEqual(extractTurnCost(neonTrace, null, "claude-fable-5-2", "ultra"), 5.76);
 // Neon: 200k uncached * $3/1M ($0.60) + 800k cached * $0.15/1M ($0.12) + 100k out * $15/1M ($1.50) = $2.22
 assert.strictEqual(extractTurnCost(neonTrace, null, "gemini-4-neon", "strong"), 2.22);
 // Legacy Argon: 200k uncached * $2/$4 + 800k cached * $0.10/$0.20 + 100k out * $10/$20 = $1.48 (pre-Dec 1) or $2.96 (Dec 1+)

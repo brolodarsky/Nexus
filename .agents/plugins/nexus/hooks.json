@@ -1,0 +1,45 @@
+{
+  "nexus-external-adapter": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "..\\..\\..\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "call_mcp_tool|mcp_.*|nexus_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "..\\..\\..\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "read_file|view_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "..\\..\\..\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "..\\..\\..\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
+        "timeout": 10
+      }
+    ]
+  }
+}

@@ -337,6 +337,7 @@ def test_modular_instructions_and_subagent_capability_profiles(monkeypatch: pyte
         "modify_emails",
         "trash_emails",
         "create_email_draft",
+        "send_self_email",
         "send_telegram_notification",
         "open_browser_tabs",
         "close_browser_tabs",

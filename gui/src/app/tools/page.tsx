@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState, useMemo, useCallback, useDeferredValue, memo } from "react";
+import ColumnResizeHandle, { useResizableColumn } from "@/components/ColumnResizeHandle";
 import {
   getResumeDocuments,
   getResumeDocument,
@@ -229,6 +230,14 @@ export default function ToolsPage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
   const [pdfPreviewKey, setPdfPreviewKey] = useState<number>(0);
+  // toolsResize: drag-resizable Portfolio Documents explorer column persisted in browser `localStorage` (`nexus_tools_sidebar_width`)
+  const toolsResize = useResizableColumn({
+    storageKey: "nexus_tools_sidebar_width",
+    defaultWidth: 360,
+    minWidth: 260,
+    maxWidth: 640,
+    minRemainingViewport: 380,
+  });
 
   // ── Initial Document Scan ──────────────────────────────────────────────────
   const fetchDocuments = useCallback(async (selectPathAfter?: string) => {
@@ -512,11 +521,24 @@ export default function ToolsPage() {
 
       {/* ── Main Tool Canvas: Resume Engine ────────────────────── */}
       {activeTool === "resume_engine" && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div className="flex flex-col lg:flex-row gap-6 items-start">
           {/* ═══════════════════════════════════════════════════════
-              LEFT COLUMN: Portfolio Documents Explorer (4 Cols)
+              LEFT COLUMN: Drag-Resizable Portfolio Documents Explorer
               ═══════════════════════════════════════════════════════ */}
-          <aside className="lg:col-span-4 flex flex-col gap-4">
+          <aside
+            style={toolsResize.panelStyle}
+            className={`relative w-full lg:w-[var(--panel-width)] shrink-0 flex flex-col gap-4 ${
+              toolsResize.isResizing ? "select-none transition-none" : "transition-[width] duration-200 ease-in-out"
+            }`}
+          >
+            <ColumnResizeHandle
+              resize={toolsResize}
+              minWidth={260}
+              maxWidth={640}
+              breakpoint="lg"
+              offsetClass="-right-4"
+              ariaLabel="Resize Portfolio Documents explorer"
+            />
             <div className="glass-card p-4 flex flex-col gap-3">
               {/* Explorer Header */}
               <div className="flex items-center justify-between">
@@ -724,9 +746,9 @@ export default function ToolsPage() {
           </aside>
 
           {/* ═══════════════════════════════════════════════════════
-              RIGHT COLUMN: Document Studio & Compiler (8 Cols)
+              RIGHT COLUMN: Document Studio & Compiler
               ═══════════════════════════════════════════════════════ */}
-          <main className="lg:col-span-8 flex flex-col gap-4">
+          <main className="flex-1 min-w-0 w-full flex flex-col gap-4">
             {selectedDocPath && activeDetail ? (
               <div className="glass-card p-6 flex flex-col gap-6">
                 {/* ── Studio Header & Primary Action Bar ───────────── */}
@@ -967,12 +989,14 @@ export default function ToolsPage() {
                       <div className="flex flex-col gap-1">
                         <div className="flex items-center gap-2">
                           <span className="font-semibold text-text-primary">Compiled Output:</span>
-                          <span className="text-text-muted font-mono">{activeDetail.path}</span>
+                          <span className="text-text-muted font-mono">
+                            {activeDetail.pdf_path || activeDetail.docx_path || activeDetail.path}
+                          </span>
                         </div>
                         <div className="flex items-center gap-2 text-text-secondary">
                           <span>Downloads Mirror:</span>
                           <span className="font-mono text-accent-cyan">
-                            ~/Downloads/{activeDetail.name}.pdf
+                            ~/Downloads/{activeDetail.output_filename || activeDetail.name}.pdf
                           </span>
                         </div>
                       </div>

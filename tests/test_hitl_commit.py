@@ -663,3 +663,145 @@ def test_get_recent_modifications_distinguishes_hitl_create_vs_modify(
     assert "[NEW] BrandNew.md" in report
 
 
+def test_run_id_propagation_across_hitl_transactions_revisions_and_outcomes(
+    root: Path, client: TestClient
+):
+    """Verify `run_id` resolves from explicit args, ContextVar, and trace thread bindings, survives stacking, and reaches outcomes/revisions."""
+    from nexus.core.trace import bind_thread_run_id, unbind_thread_run_id
+
+    _write(root, "RunNote.md", "v1\n")
+    _write(root, "StackNote.md", "s1\n")
+    _write(root, "RejectNote.md", "r1\n")
+
+    # 1. ContextVar `run_id` propagates into transactions, /api/hitl/pending, hitl_outcomes, and /api/hitl/revisions/recent
+    ctx_tok = hq.set_hitl_execution_context(
+        conversation_id="conv-run-1",
+        thread_id="conv-run-1",
+        agent_id="nexus",
+        agent_role="Head Agent (medium)",
+        run_id="run11111",
+    )
+    try:
+        tx_id = hq.add_transaction(
+            agent_name="nexus",
+            action_type="modify",
+            target_file="Vault/RunNote.md",
+            original_content="v1\n",
+            proposed_content="v1\nv2\n",
+            reasoning="ContextVar run_id test",
+        )
+    finally:
+        hq.reset_hitl_execution_context(ctx_tok)
+
+    pending = client.get("/api/hitl/pending").json()
+    card = next(item for item in pending if item["id"] == tx_id)
+    assert card["run_id"] == "run11111"
+
+    approve_res = client.post(f"/api/hitl/{tx_id}/approve")
+    assert approve_res.status_code == 200
+
+    revs = client.get("/api/hitl/revisions/recent").json()
+    assert revs[0]["tx_id"] == tx_id
+    assert revs[0]["run_id"] == "run11111"
+
+    outcomes = hq.get_hitl_outcomes(conversation_id="conv-run-1")
+    assert outcomes[0]["tx_id"] == tx_id
+    assert outcomes[0]["run_id"] == "run11111"
+
+    # 2. Fallback to `bind_thread_run_id` + preservation across cumulative overlay stacking
+    bind_thread_run_id("conv-run-2", "run22222")
+    try:
+        tx_stack = hq.add_transaction(
+            agent_name="Subagent #1 (low)",
+            action_type="modify",
+            target_file="Vault/StackNote.md",
+            original_content="s1\n",
+            proposed_content="s1\ns2\n",
+            reasoning="First edit via thread binding",
+            conversation_id="conv-run-2",
+            thread_id="conv-run-2:subagent-1",
+            agent_id="subagent-1",
+        )
+    finally:
+        unbind_thread_run_id("conv-run-2")
+
+    assert hq.get_transaction(tx_stack)["run_id"] == "run22222"
+
+    # Second overlay edit without run_id preserves earlier staged `run_id`
+    tx_stack_2 = hq.add_transaction(
+        agent_name="Head Agent (medium)",
+        action_type="modify",
+        target_file="Vault/StackNote.md",
+        original_content="s1\ns2\n",
+        proposed_content="s1\ns2\ns3\n",
+        reasoning="Stacked edit without run_id",
+        conversation_id="conv-run-2",
+        thread_id="conv-run-2",
+    )
+    assert tx_stack_2 == tx_stack
+    assert hq.get_transaction(tx_stack)["run_id"] == "run22222"
+
+    # 3. Explicit `run_id` via /api/hitl/mock and rejection outcome propagation
+    mock_res = client.post(
+        "/api/hitl/mock",
+        json={
+            "agent_name": "Head Agent (medium)",
+            "action_type": "modify",
+            "target_file": "Vault/RejectNote.md",
+            "original_content": "r1\n",
+            "proposed_content": "r1\nr2\n",
+            "conversation_id": "conv-run-3",
+            "run_id": "run33333",
+        },
+    )
+    assert mock_res.status_code == 200
+    rej_tx_id = mock_res.json()["tx_id"]
+    assert client.post(f"/api/hitl/{rej_tx_id}/reject", json={"reason": "No thanks"}).status_code == 200
+    rej_outcomes = hq.get_hitl_outcomes(conversation_id="conv-run-3")
+    assert rej_outcomes[0]["run_id"] == "run33333"
+
+
+def test_get_pending_transactions_orders_oldest_first_with_id_tiebreaker(root: Path, client: TestClient):
+    """Verifies get_pending_transactions() and /api/hitl/pending return pending tickets oldest-first (FIFO) with id ASC tie-breaking."""
+    tx_a = hq.add_transaction(
+        agent_name="Head Agent (medium)",
+        action_type="create",
+        target_file="Vault/A.md",
+        proposed_content="# A\n",
+        reasoning="Stage A",
+    )
+    tx_b = hq.add_transaction(
+        agent_name="Head Agent (medium)",
+        action_type="create",
+        target_file="Vault/B.md",
+        proposed_content="# B\n",
+        reasoning="Stage B",
+    )
+    tx_c = hq.add_transaction(
+        agent_name="Head Agent (medium)",
+        action_type="create",
+        target_file="Vault/C.md",
+        proposed_content="# C\n",
+        reasoning="Stage C",
+    )
+    tx_d = hq.add_transaction(
+        agent_name="Head Agent (medium)",
+        action_type="create",
+        target_file="Vault/D.md",
+        proposed_content="# D\n",
+        reasoning="Stage D",
+    )
+
+    with hq.get_db_connection() as conn:
+        conn.execute("UPDATE transactions SET created_at = '2026-12-14 10:00:00' WHERE id = ?", (tx_a,))
+        conn.execute("UPDATE transactions SET created_at = '2026-12-14 10:00:05' WHERE id = ?", (tx_b,))
+        conn.execute("UPDATE transactions SET created_at = '2026-12-14 10:00:05' WHERE id = ?", (tx_c,))
+        conn.execute("UPDATE transactions SET created_at = '2026-12-14 10:00:10' WHERE id = ?", (tx_d,))
+        conn.commit()
+
+    assert [row["id"] for row in hq.get_pending_transactions()] == [tx_a, tx_b, tx_c, tx_d]
+    assert [row["id"] for row in client.get("/api/hitl/pending").json()] == [tx_a, tx_b, tx_c, tx_d]
+
+
+
+

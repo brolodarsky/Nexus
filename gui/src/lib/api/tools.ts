@@ -24,6 +24,7 @@ export interface PageBudgetMetrics {
 export interface ResumeDocument {
   id: string;                        // Relative identifier (e.g. "Resumes/Resume - Master.md")
   name: string;                      // Display title (e.g. "Resume - Master (Active Operations)")
+  output_filename?: string | null;   // Resolved compiled PDF/DOCX filename stem (from frontmatter or source stem)
   category: "resume" | "cover_letter"; // Semantic category
   category_label: string;            // Formatted display badge ("Resume" | "Cover Letter")
   path: string;                      // Absolute disk path
@@ -47,6 +48,7 @@ type bool_docx = boolean;
 export interface DocumentDetail {
   id: string;
   name: string;
+  output_filename?: string | null;
   path: string;
   relative_path: string;
   content: string;                   // Raw markdown source text
@@ -64,6 +66,7 @@ export interface DocumentDetail {
 // RenderResultRecord: Per-document outcome returned after compilation completes
 export interface RenderResultRecord {
   name: string;
+  output_filename?: string | null;
   path: string;
   relative_path: string;
   pdf_exists: boolean;

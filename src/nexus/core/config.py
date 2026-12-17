@@ -15,6 +15,15 @@ class EngineSettings(BaseSettings):
     # AI & Search
     openai_api_key: Optional[str] = None
     openai_model: str = "gpt-6-luna"
+    # Default OpenAI model identifiers mapped symmetrically across all 4 capability tiers:
+    # - `"low"` (`gpt-6-luna`): Ultra-fast, ultra-cheap classification, short edits, and subagents ($0.10/$0.50).
+    # - `"medium"` (`gpt-5.6-terra`): Balanced everyday OpenAI model ($2.50/$10).
+    # - `"strong"` (`gpt-5.6-sol`): Deep multi-step OpenAI reasoning ($5/$20).
+    # - `"ultra"` (`gpt-6-astra`): Frontier OpenAI reasoning for deep architecture and long-horizon work ($10/$50, 2x >272K).
+    openai_model_low: str = "gpt-6-luna"
+    openai_model_medium: str = "gpt-5.6-terra"
+    openai_model_strong: str = "gpt-5.6-sol"
+    openai_model_ultra: str = "gpt-6-astra"
     # Gemini API credentials & provider routing:
     # - gemini_api_key / google_api_key: Optional API key from Google AI Studio (`GEMINI_API_KEY` or `GOOGLE_API_KEY` in `.env`)
     # - anthropic_api_key: Optional API key from Anthropic Console (`ANTHROPIC_API_KEY` in `.env`)
@@ -23,29 +32,33 @@ class EngineSettings(BaseSettings):
     google_api_key: Optional[str] = None
     anthropic_api_key: Optional[str] = None
     ai_provider: str = "auto"
-    # Default Gemini model identifiers mapped symmetrically across all 3 capability tiers:
-    # - `"low"` (`gemini-3.8-flash`): Fast, low-cost subagents, mobile queries, and lightweight extraction.
-    # - `"medium"` (`gemini-4-hydrogen`): Everyday interactive Commander default (flat 1M rate, 23.6s avg latency).
-    # - `"strong"` (`gemini-4-neon`): Frontier reasoning reserved for explicit escalation or `1× Boost` turns.
-    gemini_model_low: str = "gemini-3.8-flash"
+    # Default Gemini model identifiers mapped symmetrically across all 4 capability tiers:
+    # - `"low"` (`gemini-3.5-flash-lite`): Fast, low-cost subagents, mobile queries, and lightweight extraction ($0.30/$2.50, flat 1M).
+    # - `"medium"` (`gemini-4-hydrogen`): Everyday interactive Commander default ($1.50/$7.50, flat 1M rate).
+    # - `"strong"` (`gemini-4-neon`): Fast frontier reasoning reserved for explicit escalation or `1× Boost` turns ($3/$15, flat 1M).
+    # - `"ultra"` (`gemini-4-carbon`): Maximum-depth frontier reasoning and deep verification loops ($4/$20, flat 1M).
+    gemini_model_low: str = "gemini-3.5-flash-lite"
     gemini_model_medium: str = "gemini-4-hydrogen"
     gemini_model_strong: str = "gemini-4-neon"
-    # Default Anthropic Claude model identifiers mapped to capability tiers (`claude-opus-5-5` strong, `claude-sonnet-5-5` medium, `claude-haiku-5-5` low)
+    gemini_model_ultra: str = "gemini-4-carbon"
+    # Default Anthropic Claude model identifiers mapped across all 4 capability tiers
+    # (`claude-fable-5-2` ultra, `claude-opus-5-5` strong, `claude-sonnet-5-5` medium, `claude-haiku-5-5` low)
     anthropic_model_low: str = "claude-haiku-5-5"
     anthropic_model_medium: str = "claude-sonnet-5-5"
     anthropic_model_strong: str = "claude-opus-5-5"
-    # Default tier selection (`"ultralow"`, `"low"`, `"medium"`, or `"strong"`) for the parent NexusAgent vs. spawned subagents:
+    anthropic_model_ultra: str = "claude-fable-5-2"
+    # Default tier selection (`"ultralow"`, `"low"`, `"medium"`, `"strong"`, or `"ultra"`) for the parent NexusAgent vs. spawned subagents:
     # Primary Commander defaults to `"medium"` (`gemini-4-hydrogen` / `claude-sonnet-5-5`), while subagents default to `"low"`.
     # `"ultralow"` (`nexus_model_ultralow`, default `claude-haiku-5-5`) resolves independently of the active parent provider
     # whenever its provider API key is configured, giving the Orchestrator an opt-in ~$0.10/$0.50 tier for high-volume email/web/tab summarization.
     nexus_primary_tier: str = "medium"
     nexus_subagent_tier: str = "low"
     nexus_model_ultralow: str = "claude-haiku-5-5"
-    # Subagent Tier Clamp (`C3`): prevents Head Agent turns from fanning out expensive `"strong"` workers by default.
-    # Override via `NEXUS_ALLOW_STRONG_SUBAGENTS=true` in `.env` when deep multi-worker Opus/Neon synthesis is needed.
+    # Subagent Tier Clamp (`C3`): prevents Head Agent turns from fanning out expensive `"strong"` / `"ultra"` workers by default.
+    # Override via `NEXUS_ALLOW_STRONG_SUBAGENTS=true` in `.env` when deep multi-worker Opus/Neon/Carbon/Fable synthesis is needed.
     nexus_allow_strong_subagents: bool = False
     # Per-Tier HTTP Request Timeouts & SDK Retries:
-    # Splitting timeouts by tier gives `"strong"` reasoning models (`180s`, `1` retry) headroom over deep context
+    # Splitting timeouts by tier gives `"strong"` / `"ultra"` reasoning models (`180s`, `1` retry) headroom over deep context
     # windows while making `"medium"`/`"low"` calls fail fast (`60s`, `2` retries) instead of stalling 20 minutes on hung sockets.
     # Optional `AI_REQUEST_TIMEOUT` / `AI_MAX_RETRIES` overrides in `.env` take precedence across all tiers when set.
     ai_timeout_strong: int = 180

@@ -37,10 +37,12 @@ export interface NoteFrontmatterProps {
 // - cleanContent: full note text with any leading UTF-8 BOM or agent-tool wrapper headers removed
 // - frontmatterRaw: extracted YAML block between top-level `---` fences (or `null` when absent)
 // - markdownBody: note body following the closing `---` fence (or full `cleanContent` when no frontmatter exists)
+// - bodyStartLine: 1-based line number inside `cleanContent` where `markdownBody` begins
 export interface SplitNoteFrontmatterResult {
   cleanContent: string;
   frontmatterRaw: string | null;
   markdownBody: string;
+  bodyStartLine: number;
 }
 
 /**
@@ -51,11 +53,12 @@ export interface SplitNoteFrontmatterResult {
  * 2. Defensively strips agent-tool headers (`--- File: ... ---` and immediately following
  *    `[Description: ...]` / `[Context: ...]` banner lines) ONLY when `--- File:` is present,
  *    never touching legitimate note bodies that start with `[Description:...` on their own.
- * 3. Extracts YAML frontmatter delimited by `---` fences (including closing `---` at EOF).
+ * 3. Extracts YAML frontmatter delimited by `---` fences (including closing `---` at EOF)
+ *    and computes the 1-based `bodyStartLine` offset so rendered Markdown line numbers align with the raw file.
  */
 export function splitNoteFrontmatter(rawContent: string): SplitNoteFrontmatterResult {
   if (!rawContent) {
-    return { cleanContent: "", frontmatterRaw: null, markdownBody: "" };
+    return { cleanContent: "", frontmatterRaw: null, markdownBody: "", bodyStartLine: 1 };
   }
 
   // Strip leading UTF-8 BOM if present on disk
@@ -75,10 +78,13 @@ export function splitNoteFrontmatter(rawContent: string): SplitNoteFrontmatterRe
   // Match YAML frontmatter block (`--- ... ---`), allowing optional trailing horizontal whitespace and EOF
   const fmMatch = cleanContent.match(/^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/);
   if (fmMatch) {
+    // Count newline characters inside the matched frontmatter slice to locate the 1-based line where `markdownBody` starts
+    const frontmatterLines = (fmMatch[0].match(/\n/g) || []).length;
     return {
       cleanContent,
       frontmatterRaw: fmMatch[1],
       markdownBody: cleanContent.slice(fmMatch[0].length),
+      bodyStartLine: frontmatterLines + 1,
     };
   }
 
@@ -86,6 +92,7 @@ export function splitNoteFrontmatter(rawContent: string): SplitNoteFrontmatterRe
     cleanContent,
     frontmatterRaw: null,
     markdownBody: cleanContent,
+    bodyStartLine: 1,
   };
 }
 

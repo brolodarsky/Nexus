@@ -97,12 +97,13 @@ def init_cache_table() -> None:
 
 
 def get_active_conversation_id() -> str:
-    """Resolves the active `conversation_id` from HITL ContextVar, CLI subprocess env, or CLI fallback.
+    """Resolves the active `conversation_id` from HITL ContextVar, CLI subprocess env, External Adapter cursor, or CLI fallback.
 
     Order of precedence:
       1. `get_hitl_execution_context().get("conversation_id")` (set per turn, subagent, or MCP session)
       2. `os.environ.get("NEXUS_CONVERSATION_ID")` (explicit CLI subprocess override)
-      3. `DEFAULT_CONVERSATION_ID` (`"nexus_primary"`) for standalone CLI/eval executions
+      3. Active External Adapter cursor in `hitl.db` (if recorded within its TTL)
+      4. `DEFAULT_CONVERSATION_ID` (`"nexus_primary"`) for standalone CLI/eval executions
     """
     ctx = get_hitl_execution_context()
     ctx_convo = (ctx.get("conversation_id") or "").strip()
@@ -111,6 +112,15 @@ def get_active_conversation_id() -> str:
     env_convo = (os.environ.get("NEXUS_CONVERSATION_ID") or "").strip()
     if env_convo:
         return env_convo
+    try:
+        import nexus.core.hitl_queue as hitl_queue_mod
+        from nexus.adapters.bridge import resolve_active_external_session
+
+        active_ext = resolve_active_external_session(db_path=hitl_queue_mod.DB_PATH)
+        if active_ext and active_ext.get("conversation_id"):
+            return str(active_ext["conversation_id"]).strip()
+    except Exception:
+        pass
     return DEFAULT_CONVERSATION_ID
 
 

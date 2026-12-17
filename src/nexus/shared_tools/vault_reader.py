@@ -67,6 +67,7 @@ def get_directory_tree(
     path: Optional[str] = None,
     show_files: bool = False,
     max_depth: Optional[int] = None,
+    max_files_per_dir: Optional[int] = None,
 ) -> str:
     """
     Returns an indented directory tree string.
@@ -75,6 +76,7 @@ def get_directory_tree(
         path: Optional relative path from Vault root.
         show_files: If True, include files in the output.
         max_depth: Optional maximum folder depth to expand as separate lines; deeper child folders collapse inline.
+        max_files_per_dir: Optional per-folder file cap; when exceeded, omits older leading files and keeps the latest tail entries.
     """
     start_path, err = _resolve_vault_dir(path)
     if err:
@@ -88,6 +90,7 @@ def get_directory_tree(
         prefix="",
         show_files=show_files,
         max_depth=max_depth,
+        max_files_per_dir=max_files_per_dir,
         current_depth=1,
     )
 
@@ -104,6 +107,7 @@ def _build_tree(
     prefix: str,
     show_files: bool,
     max_depth: Optional[int] = None,
+    max_files_per_dir: Optional[int] = None,
     current_depth: int = 1,
 ):
     """Recursively build an indented tree representation of a directory."""
@@ -150,10 +154,22 @@ def _build_tree(
                 prefix=prefix + "  ",
                 show_files=show_files,
                 max_depth=max_depth,
+                max_files_per_dir=max_files_per_dir,
                 current_depth=current_depth + 1,
             )
 
-    for f in files:
+    # Optional per-directory file truncation (`max_files_per_dir`):
+    # When seeded context briefs snapshot sections containing high-cardinality chronological folders
+    # (e.g., `Saved Job Listings/YYYY-MM-DD - ...`), keeping the trailing `max_files_per_dir` entries
+    # preserves the most recent ISO-dated files while preventing 10K+ char historical file dumps.
+    if max_files_per_dir is not None and max_files_per_dir > 0 and len(files) > max_files_per_dir:
+        omitted_count = len(files) - max_files_per_dir
+        lines.append(f"{prefix}  ... (+{omitted_count} earlier files; call get_directory_structure to list all)")
+        visible_files = files[-max_files_per_dir:]
+    else:
+        visible_files = files
+
+    for f in visible_files:
         lines.append(f"{prefix}  {f.name}")
 
 

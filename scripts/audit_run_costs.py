@@ -35,22 +35,38 @@ def _infer_model_from_fields(
     reasoning_str = str(reasoning or "").lower()
     if raw_model_name and raw_model_tier and raw_model_name != "unknown":
         return raw_model_name, raw_model_tier
+    if "claude-fable" in reasoning_str or "fable" in reasoning_str:
+        return raw_model_name or "claude-fable-5-2", raw_model_tier or "ultra"
     if "claude-opus" in reasoning_str or "opus" in reasoning_str:
         return raw_model_name or "claude-opus-5-5", raw_model_tier or "strong"
     if "claude-sonnet" in reasoning_str or "sonnet" in reasoning_str:
         return raw_model_name or "claude-sonnet-5-5", raw_model_tier or "medium"
     if "claude-haiku" in reasoning_str or "haiku" in reasoning_str:
         return raw_model_name or "claude-haiku-5-5", raw_model_tier or "low"
+    if "gemini-4-carbon" in reasoning_str or "carbon" in reasoning_str:
+        return raw_model_name or "gemini-4-carbon", raw_model_tier or "ultra"
+    if "gpt-6-astra" in reasoning_str or "astra" in reasoning_str:
+        return raw_model_name or "gpt-6-astra", raw_model_tier or "ultra"
     if "gemini-4-neon" in reasoning_str or "neon" in reasoning_str:
         return raw_model_name or "gemini-4-neon", raw_model_tier or "strong"
     if "gemini-4-argon" in reasoning_str or "argon" in reasoning_str:
         return raw_model_name or "gemini-4-argon", raw_model_tier or "strong"
+    if "ultralow" in reasoning_str:
+        return raw_model_name or "claude-haiku-5-5", raw_model_tier or "ultralow"
+    if "ultra" in reasoning_str:
+        return raw_model_name or "gemini-4-carbon", raw_model_tier or "ultra"
     if "strong" in reasoning_str:
         return raw_model_name or "gemini-4-neon", raw_model_tier or "strong"
     if "gemini-4-hydrogen" in reasoning_str or "hydrogen" in reasoning_str:
-        return raw_model_name or "gemini-4-hydrogen", raw_model_tier or "low"
-    if "gemini-3.8-flash" in reasoning_str or "flash" in reasoning_str or "low" in reasoning_str:
+        return raw_model_name or "gemini-4-hydrogen", raw_model_tier or "medium"
+    if "gemini-3.5-flash-lite" in reasoning_str or "flash-lite" in reasoning_str:
+        return raw_model_name or "gemini-3.5-flash-lite", raw_model_tier or "low"
+    if "gpt-6-luna" in reasoning_str or "luna" in reasoning_str:
+        return raw_model_name or "gpt-6-luna", raw_model_tier or "low"
+    if "gemini-3.8-flash" in reasoning_str:
         return raw_model_name or "gemini-3.8-flash", raw_model_tier or "low"
+    if "flash" in reasoning_str or "low" in reasoning_str:
+        return raw_model_name or "gemini-3.5-flash-lite", raw_model_tier or "low"
     if "gemini-2.5-pro" in reasoning_str or "medium" in reasoning_str:
         return raw_model_name or "gemini-2.5-pro", raw_model_tier or "medium"
     return raw_model_name or "gemini-4-neon", raw_model_tier or "strong"

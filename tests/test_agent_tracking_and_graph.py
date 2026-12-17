@@ -881,3 +881,77 @@ def test_agent_tracer_and_log_run_preserve_llm_thinking() -> None:
     assert saved["metadata"]["token_usage"]["output_tokens"] == 150
     assert saved["metadata"]["token_usage"]["reasoning_tokens"] == 90
 
+
+def test_log_token_usage_and_call_nexus_llm_share_llm_call_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify `_log_token_usage` and `call_nexus_llm` stamp one shared `llm_call_id` across a round-trip."""
+    from langchain_core.messages import AIMessage, HumanMessage
+    import nexus.agent.graph as graph_mod
+    from nexus.agent.runtime import _log_token_usage
+
+    # 1. Direct unit check on `_log_token_usage(..., llm_call_id=...)`
+    unit_emitted: list[dict] = []
+    unit_unsub = trace_bus.subscribe(lambda evt: unit_emitted.append(evt), thread_id="conv-llm-id-unit")
+    unit_tok = set_trace_thread_id("conv-llm-id-unit")
+    try:
+        tracer = AgentTracer("Head Agent", color="cyan", agent_id="nexus")
+        msg = AIMessage(
+            content="hi",
+            usage_metadata={
+                "input_tokens": 100,
+                "output_tokens": 25,
+                "total_tokens": 125,
+                "input_token_details": {"cache_read": 50},
+            },
+        )
+        _log_token_usage(tracer, msg, model_name="gemini-4-hydrogen", tier="medium", llm_call_id="llm_deadbeef")
+    finally:
+        reset_trace_thread_id(unit_tok)
+        unit_unsub()
+
+    assert len(unit_emitted) == 1
+    assert unit_emitted[0]["type"] == "info"
+    assert unit_emitted[0]["data"]["llm_call_id"] == "llm_deadbeef"
+
+    # 2. End-to-end check on `call_nexus_llm`: llm_call, info (tokens), llm_thinking, and llm_response share one llm_call_id
+    fake_ai = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "Step-by-step reasoning for the user."},
+            {"type": "text", "text": "Final answer text."},
+        ],
+        usage_metadata={
+            "input_tokens": 200,
+            "output_tokens": 40,
+            "total_tokens": 240,
+            "input_token_details": {"cache_read": 100},
+        },
+    )
+
+    class _FakeBoundLlm:
+        def bind_tools(self, _tools):
+            return self
+
+    monkeypatch.setattr(graph_mod, "inject_root_instructions", lambda: "Root instructions")
+    monkeypatch.setattr(graph_mod, "get_chat_model", lambda tier=None, temperature=0.0: _FakeBoundLlm())
+    monkeypatch.setattr(graph_mod, "_invoke_llm_with_resilience", lambda **kwargs: fake_ai)
+
+    graph_emitted: list[dict] = []
+    unsub = trace_bus.subscribe(lambda evt: graph_emitted.append(evt), thread_id="conv-llm-id-graph")
+    tok = set_trace_thread_id("conv-llm-id-graph")
+    try:
+        out = graph_mod.call_model(
+            {"messages": [HumanMessage(content="Hello")]},
+            config={"configurable": {"thread_id": "conv-llm-id-graph", "conversation_id": "conv-llm-id-graph", "model_tier": "medium"}},
+        )
+    finally:
+        reset_trace_thread_id(tok)
+        unsub()
+
+    assert out["messages"] == [fake_ai]
+    by_type = {evt["type"]: evt for evt in graph_emitted}
+    assert set(["llm_call", "info", "llm_thinking", "llm_response"]).issubset(by_type.keys())
+    ids = {by_type[t]["data"].get("llm_call_id") for t in ("llm_call", "info", "llm_thinking", "llm_response")}
+    assert len(ids) == 1
+    shared_id = next(iter(ids))
+    assert isinstance(shared_id, str) and shared_id.startswith("llm_") and len(shared_id) == 12
+
+

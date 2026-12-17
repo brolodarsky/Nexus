@@ -251,6 +251,7 @@ def run_nexus_agent_with_trace(
         thread_id=active_thread,
         agent_id="nexus",
         agent_role=f"Head Agent ({effective_tier})",
+        run_id=active_run_id,
     )
     t0 = time.time()
 
@@ -461,7 +462,8 @@ def execute_vault_query(
         conversation_id=active_thread,
         thread_id=active_thread,
         agent_id="nexus",
-        agent_role="Commander",
+        agent_role="Head Agent",
+        run_id=f"eval_{active_thread}",
     )
     try:
         prior_msgs = load_thread_lc_messages(active_thread)

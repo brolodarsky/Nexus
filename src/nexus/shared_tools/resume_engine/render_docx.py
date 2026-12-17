@@ -19,6 +19,12 @@ from docx.shared import Pt, Inches, RGBColor
 from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml.ns import qn
 
+# Support both package import (`nexus.shared_tools.resume_engine.service`) and direct CLI execution
+try:
+    from nexus.shared_tools.resume_engine.service import resolve_output_stem
+except ImportError:
+    from service import resolve_output_stem
+
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -177,15 +183,15 @@ def render_docx(source_path=None):
         return
 
     md = source.read_text(encoding="utf-8")
+    # Resolve optional frontmatter `output_filename` BEFORE stripping YAML frontmatter
+    output_stem = resolve_output_stem(source, md)
 
-    # Strip YAML frontmatter
-    md = re.sub(r'^---.*?---\r?\n', '', md, count=1, flags=re.DOTALL)
+    # Strip optional BOM + YAML frontmatter
+    md = re.sub(r'^\ufeff?---.*?---\r?\n', '', md, count=1, flags=re.DOTALL)
     # Strip Obsidian navigation links ("Back to:" or bolded "**Back to:**" / "**Related:**" lines)
     md = re.sub(r'^\*{0,2}(?:Back to|Related):\*{0,2}.*\r?\n?', '', md, count=1, flags=re.MULTILINE)
     lines = md.strip().splitlines()
 
-    # Derive output name from source filename
-    base_name = source.stem  # e.g. "Resume - PowerMarket" or "Cover Letter - PowerMarket"
     output_dir = source.parent
 
     # Create document
@@ -260,9 +266,9 @@ def render_docx(source_path=None):
         _set_paragraph_spacing(p, before=Pt(0), after=Pt(2.5), line_spacing=DEFAULT_LINE_SPACING)
         _add_formatted_text(p, line, font_size=FONT_SIZE_BODY)
 
-    # Save outputs
-    output_path = output_dir / f"{base_name}.docx"
-    downloads_path = Path(os.environ.get("USERPROFILE", "~")) / "Downloads" / f"{base_name}.docx"
+    # Save outputs using resolved frontmatter `output_filename` (or source stem fallback)
+    output_path = output_dir / f"{output_stem}.docx"
+    downloads_path = Path(os.environ.get("USERPROFILE", "~")) / "Downloads" / f"{output_stem}.docx"
 
     doc.save(str(output_path))
     print(f"DOCX resume rendered successfully to: {output_path}")

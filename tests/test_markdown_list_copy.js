@@ -28,7 +28,11 @@ const compiled = ts.transpileModule(mdSource, {
 
 const origLoad = Module._load;
 Module._load = function (request, parent, isMain) {
-  if (["react", "next/link", "react-markdown", "remark-gfm", "remark-math", "rehype-katex", "unified"].includes(request)) {
+  if (
+    ["react", "next/link", "react-markdown", "remark-gfm", "remark-math", "rehype-katex", "rehype-highlight", "unified", "@/lib/clipboard", "@/lib/rehypeSourceLines"].includes(
+      request
+    )
+  ) {
     const createElement = (type, props, ...children) => ({
       type,
       props: { ...(props || {}), children: children.length <= 1 ? children[0] : children },
@@ -43,8 +47,13 @@ Module._load = function (request, parent, isMain) {
       memo: (component) => component,
       useMemo: (factory) => factory(),
       useEffect: () => {},
+      useState: (init) => [init, () => {}],
+      useRef: (init) => ({ current: init }),
+      useCallback: (fn) => fn,
       createContext: () => ({}),
       useContext: () => undefined,
+      copyTextToClipboard: async () => true,
+      rehypeSourceLines: () => () => {},
     };
   }
   return origLoad.apply(this, arguments);
@@ -229,6 +238,27 @@ const fragBrNewline = makeFragment([
 assert.strictEqual(
   serializeFragmentToPlainText(fragBrNewline),
   "1. Line A\nLine B"
+);
+
+// 6. CodeBlock header bar (`data-code-header="true"`) must be excluded when copying across code blocks
+const fragCodeBlockWithHeader = makeFragment([
+  makeEl("p", { children: [makeText("Snippet:")] }),
+  makeEl("div", {
+    children: [
+      makeEl("div", {
+        dataset: { codeHeader: "true" },
+        children: [makeEl("span", { children: [makeText("python")] }), makeEl("button", { children: [makeText("Copy")] })],
+      }),
+      makeEl("pre", {
+        children: [makeEl("code", { children: [makeText("def f():\n    return 1\n")] })],
+      }),
+    ],
+  }),
+]);
+
+assert.strictEqual(
+  serializeFragmentToPlainText(fragCodeBlockWithHeader),
+  "Snippet:\n\ndef f():\n    return 1"
 );
 
 console.log("test_markdown_list_copy.js: all assertions passed.");

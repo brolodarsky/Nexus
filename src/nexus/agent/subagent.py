@@ -7,6 +7,7 @@ Implements the ephemeral, stateless ReAct subagent spawner used by the Head Agen
 soft/hard synthesis landings, and turn / uncached-token circuit breakers.
 """
 import time
+import uuid
 # Typing primitives:
 # - Optional: Explicit nullable parameter annotation (`T | None`)
 # - Sequence: Immutable ordered sequence of LangChain `BaseMessage` objects
@@ -214,7 +215,7 @@ def _format_new_captures_footer(
 
 
 # `task_prompt: str` is the self-contained objective and output specification for the subagent.
-# `model_tier: ModelTier` selects `"low"` (default), `"ultralow"` (provider-independent cheap summarizer), `"medium"`, or clamped `"strong"`.
+# `model_tier: ModelTier` selects `"low"` (default), `"ultralow"` (provider-independent cheap summarizer), `"medium"`, or clamped `"strong"` / `"ultra"`.
 # `context_files: Optional[list[str]]` optional Vault paths (supports `:1-60` / `:tail:40` slices), protocols, or `cache://` keys.
 # `capability_profile: SubagentCapabilityProfile` selects `"readonly"`, `"drafter"`, `"vault_readonly"`, or `"vault_drafter"`.
 # `-> str` returns the subagent's final distilled synthesis or a fail-fast resolution error if any `context_files` path is invalid.
@@ -236,17 +237,17 @@ def spawn_subagent(
         capability_profile: `"readonly"` (default), `"drafter"` (adds HITL writers), `"vault_readonly"` (4 Vault readers), or `"vault_drafter"` (8 Vault tools).
     """
     effective_tier: ModelTier = (
-        model_tier if model_tier in ("ultralow", "low", "medium", "strong") else "low"
+        model_tier if model_tier in ("ultralow", "low", "medium", "strong", "ultra") else "low"
     )
     effective_profile, sub_tools = resolve_subagent_tools(capability_profile)
-    # Subagent Tier Clamp (`C3`): enforce Architect-Drafter cost boundary by clamping `"strong"` worker requests
+    # Subagent Tier Clamp (`C3`): enforce Architect-Drafter cost boundary by clamping `"strong"` / `"ultra"` worker requests
     # down to `"low"` unless `NEXUS_ALLOW_STRONG_SUBAGENTS=true` is explicitly enabled in `.env` or settings.
     allow_strong_subagents = bool(
         EngineSettings().nexus_allow_strong_subagents
         or getattr(settings, "nexus_allow_strong_subagents", False)
     )
     was_tier_clamped = False
-    if effective_tier == "strong" and not allow_strong_subagents:
+    if effective_tier in ("strong", "ultra") and not allow_strong_subagents:
         effective_tier = "low"
         was_tier_clamped = True
 
@@ -273,11 +274,25 @@ def spawn_subagent(
     trace_token = set_trace_thread_id(parent_convo)
 
     sub_thread_id = f"{parent_thread}:{sub_id}" if parent_thread else sub_id
+    parent_agent_id = str(parent_ctx.get("agent_id") or "").strip()
+    parent_agent_role = str(parent_ctx.get("agent_role") or "").strip()
+    # Preserve `"External Agent"` / `"external:<harness>"` provenance when an External IDE/CLI
+    # harness invokes `spawn_subagent` over MCP so HITL tickets render the External Agent badge.
+    is_external_parent = (
+        parent_agent_id.lower().startswith("external:")
+        or parent_agent_role.lower().startswith("external agent")
+    )
+    eff_sub_agent_id = f"{parent_agent_id or 'external:mcp'}:{sub_id}" if is_external_parent else sub_id
+    eff_sub_agent_role = (
+        f"External Agent (Subagent #{serial} · {effective_tier} · {effective_profile})"
+        if is_external_parent
+        else f"Subagent #{serial} ({effective_tier} · {effective_profile})"
+    )
     sub_ctx_token = set_hitl_execution_context(
         conversation_id=parent_convo,
         thread_id=sub_thread_id,
-        agent_id=sub_id,
-        agent_role=f"Subagent #{serial} ({effective_tier} · {effective_profile})",
+        agent_id=eff_sub_agent_id,
+        agent_role=eff_sub_agent_role,
     )
     subagent_timeout_s = max(30.0, float(getattr(settings, "nexus_subagent_timeout", 900) or 900))
     tool_timeout_s = max(15.0, float(getattr(settings, "nexus_tool_timeout", 120) or 120))
@@ -404,6 +419,7 @@ def spawn_subagent(
                 )
 
             turn_idx += 1
+            llm_call_id = f"llm_{uuid.uuid4().hex[:8]}"
             call_manifest, call_summary = build_llm_call_manifest(
                 messages=sub_messages,
                 tools=sub_tools,
@@ -411,6 +427,7 @@ def spawn_subagent(
             )
             local_tracer.llm_call(
                 metadata={
+                    "llm_call_id": llm_call_id,
                     "turn": turn_idx,
                     "model_tier": effective_tier,
                     "capability_profile": effective_profile,
@@ -428,7 +445,13 @@ def spawn_subagent(
                 tier=effective_tier,
                 max_retries=resolve_resilience_max_retries(effective_tier),
             )
-            usage_stats = _log_token_usage(local_tracer, ai_msg, model_name=sub_model_name, tier=effective_tier)
+            usage_stats = _log_token_usage(
+                local_tracer,
+                ai_msg,
+                model_name=sub_model_name,
+                tier=effective_tier,
+                llm_call_id=llm_call_id,
+            )
             turn_in = int(usage_stats.get("input_tokens", 0) or 0)
             turn_cached = int(usage_stats.get("cached_tokens", 0) or 0)
             turn_uncached = max(0, turn_in - turn_cached)
@@ -439,14 +462,22 @@ def spawn_subagent(
             if thinking_text:
                 local_tracer.llm_thinking(
                     thinking_text,
-                    metadata={"turn": turn_idx, "model_tier": effective_tier, "model_name": sub_model_name},
+                    metadata={
+                        "llm_call_id": llm_call_id,
+                        "turn": turn_idx,
+                        "model_tier": effective_tier,
+                        "model_name": sub_model_name,
+                    },
                 )
             sub_messages.append(ai_msg)
 
             if not getattr(ai_msg, "tool_calls", None):
                 final_text = extract_message_text(ai_msg)
                 elapsed_sub = round(time.time() - t0, 2)
-                local_tracer.llm_response(final_text, metadata={"turn": turn_idx, "latency_seconds": elapsed_sub})
+                local_tracer.llm_response(
+                    final_text,
+                    metadata={"llm_call_id": llm_call_id, "turn": turn_idx, "latency_seconds": elapsed_sub},
+                )
                 local_tracer.agent_end(f"Completed in {elapsed_sub:.1f}s")
                 captures_footer = _format_new_captures_footer(parent_convo, captures_before)
                 return f"{final_text}{captures_footer}"
@@ -485,6 +516,7 @@ def spawn_subagent(
                 sub_messages.extend(_build_budget_refusal_tool_messages(ai_msg, budget_reason))
                 cache_preserved = True
                 synth_turn = turn_idx + 1
+                synth_llm_call_id = f"llm_{uuid.uuid4().hex[:8]}"
                 synth_manifest, synth_summary = build_llm_call_manifest(
                     messages=sub_messages,
                     tools=sub_tools,
@@ -492,6 +524,7 @@ def spawn_subagent(
                 )
                 local_tracer.llm_call(
                     metadata={
+                        "llm_call_id": synth_llm_call_id,
                         "turn": synth_turn,
                         "model_tier": effective_tier,
                         "capability_profile": effective_profile,
@@ -511,13 +544,20 @@ def spawn_subagent(
                     tier=effective_tier,
                     max_retries=resolve_resilience_max_retries(effective_tier),
                 )
-                _log_token_usage(local_tracer, final_ai_msg, model_name=sub_model_name, tier=effective_tier)
+                _log_token_usage(
+                    local_tracer,
+                    final_ai_msg,
+                    model_name=sub_model_name,
+                    tier=effective_tier,
+                    llm_call_id=synth_llm_call_id,
+                )
 
                 # Stubborn-model safety net: if the model ignored refusal stubs and still emitted tool_calls,
                 # flatten history and invoke unbound `sub_base_llm` once to guarantee loop termination.
                 if getattr(final_ai_msg, "tool_calls", None):
                     cache_preserved = False
                     synth_turn = turn_idx + 2
+                    synth_llm_call_id = f"llm_{uuid.uuid4().hex[:8]}"
                     local_tracer.info(
                         f"⚠️ Subagent #{serial} still emitted tool calls after cache-preserving cap; falling back to unbound synthesis...",
                         data={
@@ -536,6 +576,7 @@ def spawn_subagent(
                     )
                     local_tracer.llm_call(
                         metadata={
+                            "llm_call_id": synth_llm_call_id,
                             "turn": synth_turn,
                             "model_tier": effective_tier,
                             "model_name": sub_model_name,
@@ -554,13 +595,20 @@ def spawn_subagent(
                         tier=effective_tier,
                         max_retries=resolve_resilience_max_retries(effective_tier),
                     )
-                    _log_token_usage(local_tracer, final_ai_msg, model_name=sub_model_name, tier=effective_tier)
+                    _log_token_usage(
+                        local_tracer,
+                        final_ai_msg,
+                        model_name=sub_model_name,
+                        tier=effective_tier,
+                        llm_call_id=synth_llm_call_id,
+                    )
 
                 final_thinking = extract_message_thinking(final_ai_msg)
                 if final_thinking:
                     local_tracer.llm_thinking(
                         final_thinking,
                         metadata={
+                            "llm_call_id": synth_llm_call_id,
                             "turn": synth_turn,
                             "budget_reached": True,
                             "cache_preserved_synthesis": cache_preserved,
@@ -575,6 +623,7 @@ def spawn_subagent(
                 local_tracer.llm_response(
                     final_text,
                     metadata={
+                        "llm_call_id": synth_llm_call_id,
                         "turn": synth_turn,
                         "budget_reached": True,
                         "cache_preserved_synthesis": cache_preserved,
@@ -588,7 +637,10 @@ def spawn_subagent(
             # If the LLM emitted intermediate thought/explanation alongside tool calls, trace that text too
             intermediate_text = extract_message_text(ai_msg).strip()
             if intermediate_text:
-                local_tracer.llm_response(intermediate_text, metadata={"turn": turn_idx, "intermediate": True})
+                local_tracer.llm_response(
+                    intermediate_text,
+                    metadata={"llm_call_id": llm_call_id, "turn": turn_idx, "intermediate": True},
+                )
 
             for tc in ai_msg.tool_calls:
                 tc_name = tc.get("name", "unknown")

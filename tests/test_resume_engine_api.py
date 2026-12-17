@@ -3,11 +3,15 @@ test_resume_engine_api.py — Unit and integration tests for the Resume Engine A
 Tests document discovery, safe path resolution, document reading, saving, and endpoint responses.
 """
 
+import json
+import os
+import subprocess
 import pytest
 from pathlib import Path
 from fastapi.testclient import TestClient
 
 from nexus.api.main import app
+from nexus.shared_tools.resume_engine import render_docx as render_docx_mod
 from nexus.shared_tools.resume_engine import service
 
 
@@ -106,3 +110,114 @@ def test_api_stream_pdf_file(client):
         resp = client.get("/api/tools/resume/file", params={"path": compiled_doc["path"], "format": "pdf"})
         assert resp.status_code == 200
         assert "application/pdf" in resp.headers.get("content-type", "")
+
+
+def test_resolve_output_stem_variants(tmp_path):
+    """Verify YAML frontmatter `output_filename` resolution, extension stripping, and safety fallbacks."""
+    md_path = tmp_path / "Resume - Source.md"
+
+    # Plain unquoted value
+    assert service.resolve_output_stem(md_path, "---\noutput_filename: Custom_Name\n---\n# Body\n") == "Custom_Name"
+    # Double- and single-quoted values
+    assert service.resolve_output_stem(md_path, '---\noutput_filename: "Quoted_Double"\n---\n# Body\n') == "Quoted_Double"
+    assert service.resolve_output_stem(md_path, "---\noutput_filename: 'Quoted_Single'\n---\n# Body\n") == "Quoted_Single"
+    # Accidental .pdf / .docx suffix stripping
+    assert service.resolve_output_stem(md_path, "---\noutput_filename: Export_With_Ext.pdf\n---\n") == "Export_With_Ext"
+    assert service.resolve_output_stem(md_path, "---\noutput_filename: Export_With_Ext.DOCX\n---\n") == "Export_With_Ext"
+    # Missing frontmatter or missing key falls back to source stem
+    assert service.resolve_output_stem(md_path, "# No Frontmatter\n") == "Resume - Source"
+    assert service.resolve_output_stem(md_path, "---\ntags: [resume]\n---\n# Body\n") == "Resume - Source"
+
+    # Unsafe path traversal / illegal filename characters fall back to source stem
+    for bad_value in ("../evil", "sub/dir", "bad:name", ".hidden", ""):
+        content = f"---\noutput_filename: '{bad_value}'\n---\n# Body\n"
+        assert service.resolve_output_stem(md_path, content) == "Resume - Source"
+
+
+def test_render_docx_honors_output_filename(tmp_path, monkeypatch):
+    """Verify render_docx writes <output_filename>.docx to source dir and Downloads."""
+    downloads_dir = tmp_path / "Downloads"
+    downloads_dir.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    source_dir = tmp_path / "portfolio"
+    source_dir.mkdir()
+    md_path = source_dir / "Resume - Draft.md"
+    md_path.write_text(
+        "---\noutput_filename: Custom_Export_Resume\n---\n# Jane Doe\n## Summary\n- Built systems.\n",
+        encoding="utf-8",
+    )
+
+    render_docx_mod.render_docx(str(md_path))
+
+    assert (source_dir / "Custom_Export_Resume.docx").exists()
+    assert (downloads_dir / "Custom_Export_Resume.docx").exists()
+    assert not (source_dir / "Resume - Draft.docx").exists()
+
+
+def test_render_js_honors_output_filename_and_keeps_source_metrics_key(tmp_path):
+    """Verify render.js writes <output_filename>.pdf while keeping metrics.file as the source .md stem."""
+    downloads_dir = tmp_path / "Downloads"
+    downloads_dir.mkdir()
+
+    source_dir = tmp_path / "portfolio"
+    source_dir.mkdir()
+    md_path = source_dir / "Resume - Draft.md"
+    md_path.write_text(
+        "---\noutput_filename: Custom_Export_Resume\n---\n# Jane Doe\n## Summary\n- Built systems.\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["USERPROFILE"] = str(tmp_path)
+    proc = subprocess.run(
+        ["node", "render.js", str(md_path)],
+        cwd=str(service.ENGINE_DIR),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=True,
+    )
+
+    assert (source_dir / "Custom_Export_Resume.pdf").exists()
+    assert (downloads_dir / "Custom_Export_Resume.pdf").exists()
+    assert not (source_dir / "Resume - Draft.pdf").exists()
+
+    metrics_line = next(line for line in proc.stdout.splitlines() if "[METRICS_JSON]" in line)
+    metrics = json.loads(metrics_line.split("[METRICS_JSON]", 1)[1].strip())
+    assert len(metrics) == 1
+    assert metrics[0]["file"] == "Resume - Draft"
+
+
+def test_canonical_resumes_output_filenames_and_download_headers(client):
+    """Verify canonical Vault resumes expose clean output_filename and Content-Disposition names."""
+    expected_map = {
+        "Resume - Technical": "William_Volodarsky_Resume_Technical",
+        "Resume - Sales & Solutions Engineering": "William_Volodarsky_Resume_Solutions_Engineering",
+    }
+
+    docs = {d["name"]: d for d in service.list_documents()}
+    for source_name, expected_stem in expected_map.items():
+        assert source_name in docs
+        doc_summary = docs[source_name]
+        assert doc_summary["output_filename"] == expected_stem
+        assert doc_summary["has_pdf"] is True
+        assert Path(doc_summary["pdf_path"]).name == f"{expected_stem}.pdf"
+
+        detail = service.get_document(doc_summary["path"])
+        assert detail["output_filename"] == expected_stem
+        assert Path(detail["pdf_path"]).name == f"{expected_stem}.pdf"
+
+        resolved_path, mime, download_name = service.resolve_document_file(doc_summary["path"], "pdf")
+        assert mime == "application/pdf"
+        assert resolved_path.name == f"{expected_stem}.pdf"
+        assert download_name == f"{expected_stem}.pdf"
+
+        resp = client.get(
+            "/api/tools/resume/file",
+            params={"path": doc_summary["path"], "format": "pdf", "download": "true"},
+        )
+        assert resp.status_code == 200
+        assert f'filename="{expected_stem}.pdf"' in resp.headers.get("content-disposition", "")

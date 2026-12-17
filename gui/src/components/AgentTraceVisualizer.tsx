@@ -11,6 +11,7 @@ import {
 } from "@/lib/api/agents";
 import MarkdownMessage from "@/components/MarkdownMessage";
 import { buildToolCallPairMap, type ToolCallPairInfo } from "@/lib/traceToolPairing";
+import { copyTextToClipboard } from "@/lib/clipboard";
 
 // Deterministic character-to-token estimator matching backend `approx_token_count()` (ceil(chars / 4))
 export function estimateTokensFromChars(chars: number): number {
@@ -615,6 +616,35 @@ function TraceStepCard({
 }) {
   // isOpen: controls individual disclosure of this specific step card's payload body; defaults to false (collapsed by default)
   const [isOpen, setIsOpen] = useState(false);
+  // copiedBadge: transient "Copied" state for compact `llm:` and `evt:` step chips
+  const [copiedBadge, setCopiedBadge] = useState<"llm" | "event" | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyBadge = useCallback(
+    async (e: React.MouseEvent, target: "llm" | "event", value: string) => {
+      // Stop click propagation so copying an ID never toggles the step accordion
+      e.stopPropagation();
+      const copied = await copyTextToClipboard(value);
+      if (!copied) return;
+      setCopiedBadge(target);
+      if (copyTimerRef.current) {
+        clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = setTimeout(() => {
+        setCopiedBadge(null);
+        copyTimerRef.current = null;
+      }, 1500);
+    },
+    []
+  );
 
   // Synchronize local open state whenever parent triggers an explicit expand/collapse command or updates expandVersion
   useEffect(() => {
@@ -663,6 +693,12 @@ function TraceStepCard({
     data.context_summary && typeof data.context_summary === "object"
       ? (data.context_summary as ContextSummary)
       : undefined;
+  // Shared correlation ID linking an LLM round-trip (`llm_call` -> token `info` -> `llm_thinking` -> `llm_response`)
+  const llmCallId =
+    typeof data.llm_call_id === "string" && data.llm_call_id.trim()
+      ? data.llm_call_id.trim()
+      : null;
+  const shortLlmCallId = llmCallId ? llmCallId.replace(/^llm_/i, "") : null;
 
   // Extract legacy arguments string from message if structured data.args is missing in older traces
   const legacyArgsStr = useMemo(() => {
@@ -838,6 +874,22 @@ function TraceStepCard({
             </span>
           )}
 
+          {/* Shared LLM round-trip correlation badge (`llm_call` -> tokens -> `llm_thinking` -> `llm_response`) */}
+          {llmCallId && shortLlmCallId && (
+            <button
+              type="button"
+              onClick={(e) => void handleCopyBadge(e, "llm", llmCallId)}
+              title={`Click to copy LLM Call ID: ${llmCallId} (groups llm_call, tokens, thinking, and response)`}
+              className={`inline-flex items-center px-1.5 py-0.2 rounded border text-[0.62rem] font-mono transition-colors cursor-pointer shrink-0 ${
+                copiedBadge === "llm"
+                  ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                  : "bg-accent-violet/10 border-accent-violet/30 text-purple-300 hover:bg-accent-violet/20"
+              }`}
+            >
+              {copiedBadge === "llm" ? "✓ Copied" : `llm:${shortLlmCallId}`}
+            </button>
+          )}
+
           {/* Bidirectional pairing badge: short call_id, counterpart step jump link, and elapsed duration */}
           {canJumpToCounterpart && pairInfo ? (
             <button
@@ -888,6 +940,20 @@ function TraceStepCard({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {evt.id && (
+            <button
+              type="button"
+              onClick={(e) => void handleCopyBadge(e, "event", evt.id!)}
+              title={`Click to copy Event ID: ${evt.id}`}
+              className={`text-[0.6rem] font-mono px-1 py-0.2 rounded transition-colors cursor-pointer ${
+                copiedBadge === "event"
+                  ? "text-emerald-300 bg-emerald-500/10"
+                  : "text-text-muted hover:text-text-primary hover:bg-bg-tertiary/70"
+              }`}
+            >
+              {copiedBadge === "event" ? "✓" : `evt:${evt.id}`}
+            </button>
+          )}
           {timeLabel && (
             <span className="text-[0.62rem] font-mono text-text-muted">
               {timeLabel}

@@ -107,7 +107,19 @@ async def get_note(path: str = Query(..., description="Relative path from Vault 
             # `utf-8-sig` strips any leading UTF-8 BOM (`\ufeff`) so YAML `---` fences stay at offset 0.
             content = resolved_path.read_text(encoding="utf-8-sig")
 
-        return NoteContentResponse(path=path, content=content)
+        # Normalize bare wikilinks (e.g. "Protocol - Outreach Channels & Contact Research") and
+        # "Vault/"-prefixed inputs to their canonical Vault-relative POSIX path so GUI breadcrumbs
+        # and sidebar navigation reflect the note's real location on disk.
+        resolved_vault = VAULT_PATH.resolve()
+        if resolved_path.is_relative_to(resolved_vault):
+            canonical_rel_path = resolved_path.relative_to(resolved_vault).as_posix()
+        else:
+            # Defensive fallback when tests monkeypatch `vault_reader.VAULT_PATH` without patching `vault.VAULT_PATH`.
+            import nexus.shared_tools.vault_reader as _vault_reader
+
+            canonical_rel_path = resolved_path.relative_to(_vault_reader.VAULT_PATH.resolve()).as_posix()
+
+        return NoteContentResponse(path=canonical_rel_path, content=content)
     except HTTPException:
         raise
     except Exception as e:

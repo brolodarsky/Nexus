@@ -8,7 +8,7 @@ import { apiFetch } from "./client";
 // Interface representing a pending file modification in the HITL transaction queue
 export interface Transaction {
   id: number;                 // Auto-incrementing primary key in hitl.db
-  agent_name: string;         // Display role/label of the proposing agent (e.g. "Commander (strong)")
+  agent_name: string;         // Display role/label of the proposing agent (e.g. "Head Agent (strong)")
   action_type: string;        // Type of modification ("modify" | "create" | "move" | "delete")
   target_file: string;        // Vault-relative path to target file (or source file for moves)
   destination_file?: string | null; // Destination Vault-relative path (for "move" action_type)
@@ -20,7 +20,8 @@ export interface Transaction {
   conversation_id?: string | null; // Chat conversation UUID that triggered the edit
   thread_id?: string | null;       // LangGraph checkpointer or subagent thread ID (e.g. "<conv_id>:subagent-1")
   agent_id?: string | null;        // Machine identifier of the executing agent ("nexus" | "subagent-1")
-  agent_role?: string | null;      // Human-readable role ("Commander (strong)" | "Subagent #1 (low)")
+  agent_role?: string | null;      // Human-readable role ("Head Agent (strong)" | "Subagent #1 (low)")
+  run_id?: string | null;          // 8-char execution run ID linking this ticket to `runs` & `/audit`
   rejection_reason?: string | null; // Optional human feedback attached when rejecting the card
   resolved_at?: string | null;      // ISO-8601 UTC timestamp when approved, rejected, or rolled back
 }
@@ -37,6 +38,7 @@ export interface HitlOutcome {
   thread_id?: string | null;
   agent_id?: string | null;
   agent_role?: string | null;
+  run_id?: string | null;          // 8-char execution run ID that staged the parent transaction
   detail?: string | null;          // Optional rejection reason or conflict/commit summary
   forced: number;                  // 1 if force-overridden over disk drift, else 0
   created_at: string;
@@ -73,6 +75,7 @@ export interface HitlRevision {
   thread_id?: string | null;
   agent_id?: string | null;
   agent_role?: string | null;
+  run_id?: string | null;          // 8-char execution run ID that staged the transaction
 }
 
 // Result returned by approve / rollback
@@ -85,7 +88,7 @@ export interface HitlCommitResult {
   forced: boolean;            // True only if a real conflict was overridden with force
 }
 
-// Lists all uncommitted changes awaiting human approval in the HITL panel
+// Lists all uncommitted changes awaiting human approval in the HITL panel (oldest-first / FIFO)
 export async function getPendingHitl(): Promise<Transaction[]> {
   return apiFetch<Transaction[]>("/api/hitl/pending");
 }
@@ -141,4 +144,23 @@ export async function rebaseHitl(id: number): Promise<{ status: string; rebased:
 export async function getRecentRevisions(limit = 10): Promise<HitlRevision[]> {
   return apiFetch<HitlRevision[]>(`/api/hitl/revisions/recent?limit=${limit}`);
 }
+
+// Custom DOM event name broadcast whenever the HITL pending queue count changes so `Sidebar.tsx` updates in 0ms without polling lag
+export const HITL_QUEUE_UPDATED_EVENT = "nexus:hitl-updated";
+
+// Payload shape carried inside `CustomEvent<HitlQueueUpdatedDetail>`
+export interface HitlQueueUpdatedDetail {
+  pendingCount?: number; // Exact pending transaction count when already known by the caller (`/hitl`)
+}
+
+// Dispatches a cross-component browser event notifying the global navigation rail that HITL pending count changed
+export function dispatchHitlQueueUpdated(pendingCount?: number): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent<HitlQueueUpdatedDetail>(HITL_QUEUE_UPDATED_EVENT, {
+      detail: { pendingCount },
+    })
+  );
+}
+
 

@@ -6,11 +6,14 @@ page geometry metrics parsing, and document asset downloads for the Nexus Tools 
 
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+import yaml
 
 # ── Directory Layout & Anchors ────────────────────────────────────────────────
 # PROJECT_ROOT: Resolves 5 directory levels up from resume_engine/ to the workspace root
@@ -58,6 +61,84 @@ def _save_metrics_cache(cache: Dict[str, Any]) -> None:
         METRICS_CACHE_FILE.write_text(json.dumps(cache, indent=2), encoding="utf-8")
     except Exception as e:
         print(f"[ResumeEngine] Warning: Could not write metrics cache: {e}", file=sys.stderr)
+
+
+# ── Output Filename Resolution & Validation ───────────────────────────────────
+
+# _FRONTMATTER_RE: Matches optional UTF-8 BOM (\ufeff) + leading YAML block delimited by ---
+_FRONTMATTER_RE = re.compile(r"^\ufeff?---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.DOTALL)
+# _EXT_SUFFIX_RE: Strips accidental .pdf/.docx suffix if user included one in output_filename
+_EXT_SUFFIX_RE = re.compile(r"\.(?:pdf|docx)$", re.IGNORECASE)
+# _INVALID_FILENAME_CHARS_RE: Rejects path separators, Windows-illegal chars, and ASCII control chars
+_INVALID_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def resolve_output_stem(md_path: Path, markdown_content: Optional[str] = None) -> str:
+    """Resolve the compiled PDF/DOCX filename stem from YAML frontmatter `output_filename`.
+
+    Falls back to `md_path.stem` when `output_filename` is absent, malformed, or unsafe
+    (e.g., path traversal or illegal filename characters), keeping Vault `.md` names intact.
+
+    Args:
+        md_path: Path to the source Markdown document.
+        markdown_content: Optional pre-loaded Markdown text to avoid re-reading disk.
+
+    Returns:
+        Validated filename stem (without `.pdf`/`.docx` extension).
+    """
+    fallback = md_path.stem
+    text = markdown_content
+    if text is None:
+        if not md_path.exists():
+            return fallback
+        try:
+            text = md_path.read_text(encoding="utf-8")
+        except Exception:
+            return fallback
+
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
+        return fallback
+
+    try:
+        frontmatter = yaml.safe_load(match.group(1))
+    except Exception as exc:
+        print(
+            f"[ResumeEngine] Warning: Invalid YAML frontmatter in {md_path.name} ({exc}); using source stem.",
+            file=sys.stderr,
+        )
+        return fallback
+
+    if not isinstance(frontmatter, dict):
+        return fallback
+
+    raw_name = frontmatter.get("output_filename")
+    if raw_name is None:
+        return fallback
+    if not isinstance(raw_name, str):
+        print(
+            f"[ResumeEngine] Warning: Non-string output_filename in {md_path.name}; using source stem.",
+            file=sys.stderr,
+        )
+        return fallback
+
+    # Strip whitespace and any accidental .pdf/.docx suffix before validating filename safety
+    candidate = _EXT_SUFFIX_RE.sub("", raw_name.strip()).strip()
+    if (
+        not candidate
+        or candidate in {".", ".."}
+        or ".." in candidate
+        or candidate.startswith(".")
+        or candidate.endswith(".")
+        or _INVALID_FILENAME_CHARS_RE.search(candidate)
+    ):
+        print(
+            f"[ResumeEngine] Warning: Unsafe output_filename {raw_name!r} in {md_path.name}; falling back to {fallback!r}.",
+            file=sys.stderr,
+        )
+        return fallback
+
+    return candidate
 
 
 # ── Path Validation & Safety Boundary ─────────────────────────────────────────
@@ -123,8 +204,10 @@ def list_documents() -> List[Dict[str, Any]]:
                 continue
 
             base_name = md_file.stem
-            pdf_sibling = directory / f"{base_name}.pdf"
-            docx_sibling = directory / f"{base_name}.docx"
+            # Resolve exported PDF/DOCX stem (frontmatter `output_filename` or source stem)
+            output_stem = resolve_output_stem(md_file)
+            pdf_sibling = directory / f"{output_stem}.pdf"
+            docx_sibling = directory / f"{output_stem}.docx"
 
             stat = md_file.stat()
             mod_dt = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
@@ -135,12 +218,13 @@ def list_documents() -> List[Dict[str, Any]]:
             pdf_stat = pdf_sibling.stat() if has_pdf else None
             docx_stat = docx_sibling.stat() if has_docx else None
 
-            # Retrieve cached metrics if previously rendered
+            # Retrieve cached metrics if previously rendered (always keyed by source .md stem)
             cached_metric = cache.get(base_name)
 
             documents.append({
                 "id": str(md_file.relative_to(PORTFOLIO_DIR)).replace("\\", "/"),
                 "name": base_name,
+                "output_filename": output_stem,
                 "category": category_key,
                 "category_label": category_label,
                 "path": str(md_file),
@@ -185,6 +269,7 @@ def get_document(target_path: str) -> Dict[str, Any]:
     content = safe_path.read_text(encoding="utf-8")
     stat = safe_path.stat()
     base_name = safe_path.stem
+    output_stem = resolve_output_stem(safe_path, content)
 
     # Text metrics calculation for quick editorial insight
     lines = content.splitlines()
@@ -194,12 +279,13 @@ def get_document(target_path: str) -> Dict[str, Any]:
     cache = _load_metrics_cache()
     cached_metric = cache.get(base_name)
 
-    pdf_sibling = safe_path.parent / f"{base_name}.pdf"
-    docx_sibling = safe_path.parent / f"{base_name}.docx"
+    pdf_sibling = safe_path.parent / f"{output_stem}.pdf"
+    docx_sibling = safe_path.parent / f"{output_stem}.docx"
 
     return {
         "id": str(safe_path.relative_to(PORTFOLIO_DIR)).replace("\\", "/"),
         "name": base_name,
+        "output_filename": output_stem,
         "path": str(safe_path),
         "relative_path": str(safe_path.relative_to(PROJECT_ROOT)).replace("\\", "/"),
         "content": content,
@@ -334,19 +420,21 @@ def render_documents(
 
     for path_item in resolved_paths:
         base_name = path_item.stem
-        pdf_file = path_item.parent / f"{base_name}.pdf"
-        docx_file = path_item.parent / f"{base_name}.docx"
+        output_stem = resolve_output_stem(path_item)
+        pdf_file = path_item.parent / f"{output_stem}.pdf"
+        docx_file = path_item.parent / f"{output_stem}.docx"
 
         rendered_records.append({
             "name": base_name,
+            "output_filename": output_stem,
             "path": str(path_item),
             "relative_path": str(path_item.relative_to(PROJECT_ROOT)).replace("\\", "/"),
             "pdf_exists": pdf_file.exists(),
             "docx_exists": docx_file.exists(),
             "pdf_path": str(pdf_file) if pdf_file.exists() else None,
             "docx_path": str(docx_file) if docx_file.exists() else None,
-            "downloads_pdf": str(downloads_dir / f"{base_name}.pdf"),
-            "downloads_docx": str(downloads_dir / f"{base_name}.docx"),
+            "downloads_pdf": str(downloads_dir / f"{output_stem}.pdf"),
+            "downloads_docx": str(downloads_dir / f"{output_stem}.docx"),
             "metrics": metric_lookup.get(base_name) or cache.get(base_name),
         })
 
@@ -375,14 +463,15 @@ def resolve_document_file(target_path: str, format_type: str = "pdf") -> Tuple[P
         FileNotFoundError: If the compiled file does not exist on disk.
     """
     safe_path = _validate_safe_path(target_path)
-    base_name = safe_path.stem
+    # Honor frontmatter `output_filename` when given a source .md path; use stem directly for compiled paths
+    output_stem = resolve_output_stem(safe_path) if safe_path.suffix.lower() == ".md" else safe_path.stem
     parent_dir = safe_path.parent
 
     ext = ".pdf" if format_type.lower() == "pdf" else ".docx"
     mime = "application/pdf" if ext == ".pdf" else "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
-    candidate = parent_dir / f"{base_name}{ext}"
+    candidate = parent_dir / f"{output_stem}{ext}"
     if not candidate.exists():
-        raise FileNotFoundError(f"Compiled {ext} file does not exist yet for {base_name}. Please render it first.")
+        raise FileNotFoundError(f"Compiled {ext} file does not exist yet for {output_stem}. Please render it first.")
 
-    return candidate, mime, f"{base_name}{ext}"
+    return candidate, mime, f"{output_stem}{ext}"

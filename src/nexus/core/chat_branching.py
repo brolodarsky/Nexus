@@ -514,7 +514,17 @@ def spawn_seeded_conversation(
             raw_section = raw_section[len("Vault/"):]
         clean_section = raw_section.rstrip("/") or None
         if clean_section:
-            tree_output = get_directory_tree(path=clean_section, show_files=True)
+            # Cap seeded `target_section` snapshots to `max_depth=2` and `max_files_per_dir=15` (or `max_depth=1`
+            # for root `.` aliases) so deep `Archive/YYYY/` trees and bulk `Saved Job Listings/` folders collapse
+            # cleanly instead of baking 10K+ chars of historical filenames into every LLM turn of the new thread.
+            is_root_alias = clean_section in (".", "/")
+            snapshot_depth = 1 if is_root_alias else 2
+            tree_output = get_directory_tree(
+                path=None if is_root_alias else clean_section,
+                show_files=True,
+                max_depth=snapshot_depth,
+                max_files_per_dir=15,
+            )
             if tree_output.startswith("Error:"):
                 section_warning = (
                     f"[SYSTEM WARNING: Could not snapshot target_section '{target_section}': {tree_output}]"

@@ -641,7 +641,7 @@ def process_telegram_message(message: dict[str, Any], token: Optional[str] = Non
             f"*How to use:*\n"
             f"1. *Speak (Gboard STT)* or *Hold Mic (Voice Note)* — starts a new `📱` chat thread.\n"
             f"2. *Swipe-to-Reply* on any bot message — continues that existing thread.\n"
-            f"3. `/fast <prompt>` or `/strong <prompt>` — override model tier.\n"
+            f"3. `/fast <prompt>`, `/strong <prompt>`, or `/ultra <prompt>` — override model tier.\n"
             f"4. `/continue <prompt>` — append to your latest mobile chat.\n"
             f"5. `/hitl` — inspect pending HITL file edits."
         )
@@ -740,7 +740,7 @@ def process_telegram_message(message: dict[str, Any], token: Optional[str] = Non
         stop_typing.set()
         return {"status": "ignored", "reason": "empty_message"}
 
-    # ── Phase 3: Parse Optional Tier / Thread Directives (`/fast`, `/strong`, `/continue`) ──
+    # ── Phase 3: Parse Optional Tier / Thread Directives (`/fast`, `/strong`, `/ultra`, `/continue`) ──
     requested_tier: Optional[str] = live_settings.telegram_default_tier or None
     force_continue = False
     force_new = False
@@ -752,8 +752,11 @@ def process_telegram_message(message: dict[str, Any], token: Optional[str] = Non
         if cmd in ("/fast", "/low"):
             requested_tier = "low"
             effective_query = rest
-        elif cmd in ("/strong", "/neon", "/argon", "/opus"):
+        elif cmd in ("/strong", "/neon", "/argon", "/opus", "/sol"):
             requested_tier = "strong"
+            effective_query = rest
+        elif cmd in ("/ultra", "/carbon", "/fable", "/astra"):
+            requested_tier = "ultra"
             effective_query = rest
         elif cmd in ("/continue", "/c"):
             force_continue = True

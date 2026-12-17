@@ -34,6 +34,7 @@ class DocumentSummary(BaseModel):
     """Summary record for a single resume or cover letter discovered in the portfolio."""
     id: str = Field(..., description="Relative identifier from portfolio root")
     name: str = Field(..., description="Human-readable document title")
+    output_filename: Optional[str] = Field(None, description="Resolved compiled output filename stem (without extension)")
     category: str = Field(..., description="Semantic category: 'resume' or 'cover_letter'")
     category_label: str = Field(..., description="Formatted display badge label")
     path: str = Field(..., description="Absolute physical disk path")
@@ -61,6 +62,7 @@ class DocumentDetailResponse(BaseModel):
     """Detailed view of a single resume or cover letter including full markdown content."""
     id: str
     name: str
+    output_filename: Optional[str] = None
     path: str
     relative_path: str
     content: str = Field(..., description="Raw markdown source text")
@@ -90,6 +92,7 @@ class RenderRequest(BaseModel):
 class RenderResultRecord(BaseModel):
     """Per-document result summary after compiler execution finishes."""
     name: str
+    output_filename: Optional[str] = None
     path: str
     relative_path: str
     pdf_exists: bool

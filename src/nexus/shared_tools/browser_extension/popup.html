@@ -57,6 +57,69 @@
       font-size: 11.5px;
       line-height: 1.4;
     }
+    .profile-card {
+      margin: 8px 0 10px;
+      padding: 9px 10px;
+      border-radius: 6px;
+      background: #1e293b;
+      border: 1px solid #334155;
+    }
+    .profile-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 6px;
+      font-size: 11.5px;
+      color: #cbd5e1;
+    }
+    .profile-meta .pid {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: #94a3b8;
+      font-size: 11px;
+    }
+    .profile-form {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .profile-form input {
+      flex: 1;
+      min-width: 0;
+      box-sizing: border-box;
+      padding: 5px 8px;
+      border-radius: 5px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: #f8fafc;
+      font-size: 12px;
+      outline: none;
+    }
+    .profile-form input:focus {
+      border-color: #38bdf8;
+    }
+    .profile-form button {
+      margin-top: 0;
+      width: auto;
+      padding: 5px 10px;
+      background: #0369a1;
+      font-size: 11.5px;
+      flex-shrink: 0;
+    }
+    .profile-form button:hover {
+      background: #0284c7;
+    }
+    .save-status {
+      margin-top: 4px;
+      min-height: 14px;
+      font-size: 11px;
+      color: #94a3b8;
+    }
+    .save-status.saved {
+      color: #34d399;
+    }
+    .save-status.error {
+      color: #f87171;
+    }
     button {
       margin-top: 10px;
       width: 100%;
@@ -78,6 +141,23 @@
   <div class="header">
     <span class="title">Nexus Browser Bridge</span>
     <span id="status-badge" class="badge">Checking...</span>
+  </div>
+  <div class="profile-card">
+    <div class="profile-meta">
+      <span>Profile Label <strong id="profile-saved-label" class="val">—</strong></span>
+      <span id="profile-id-short" class="pid">id: —</span>
+    </div>
+    <div class="profile-form">
+      <input
+        id="profile-label-input"
+        type="text"
+        maxlength="64"
+        placeholder="e.g. Bill, Mom"
+        aria-label="Chrome profile label"
+      />
+      <button id="save-profile-btn" type="button">Save</button>
+    </div>
+    <div id="profile-save-status" class="save-status"></div>
   </div>
   <div class="row">
     <span>Mode:</span>

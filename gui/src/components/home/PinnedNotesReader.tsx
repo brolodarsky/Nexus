@@ -15,6 +15,8 @@ import React, { useState, useCallback } from "react";
 import Link from "next/link";
 import MarkdownMessage from "@/components/MarkdownMessage";
 import NoteFrontmatter, { splitNoteFrontmatter } from "@/components/NoteFrontmatter";
+import ColumnResizeHandle, { useResizableColumn } from "@/components/ColumnResizeHandle";
+import { NoteLineNumberToggle, useNoteLineNumbers } from "@/components/NoteLineNumberToggle";
 import type { PinnedNotesReaderProps } from "./types";
 
 /**
@@ -45,21 +47,45 @@ export default function PinnedNotesReader({
   // expandedPath: track which note path currently has its frontmatter expanded (default null = all auto-collapsed)
   // By matching against activeReaderPath, any note switch automatically starts in the collapsed state
   const [expandedPath, setExpandedPath] = useState<string | null>(null);
+  // showLineNumbers: persistent toggle for Preview source-line gutter synchronized via localStorage
+  const { showLineNumbers, toggleLineNumbers } = useNoteLineNumbers();
+  // readerResize: drag-resizable Pinned Notes list column persisted in browser `localStorage` (`nexus_home_reader_width`)
+  const readerResize = useResizableColumn({
+    storageKey: "nexus_home_reader_width",
+    defaultWidth: 320,
+    minWidth: 210,
+    maxWidth: 560,
+    minRemainingViewport: 340,
+  });
   const isFrontmatterExpanded = activeReaderPath ? expandedPath === activeReaderPath : false;
   const toggleFrontmatter = useCallback(() => {
     if (!activeReaderPath) return;
     setExpandedPath((prev) => (prev === activeReaderPath ? null : activeReaderPath));
   }, [activeReaderPath]);
 
-  // Normalize note text (stripping any BOM or legacy tool wrappers) and separate YAML frontmatter
-  const { cleanContent, frontmatterRaw, markdownBody } = splitNoteFrontmatter(activeNote?.content || "");
+  // Normalize note text (stripping any BOM or legacy tool wrappers) and separate YAML frontmatter + body start offset
+  const { cleanContent, frontmatterRaw, markdownBody, bodyStartLine } = splitNoteFrontmatter(activeNote?.content || "");
   const wordCount = markdownBody ? markdownBody.split(/\s+/).filter(Boolean).length : 0;
 
   return (
     <div className="flex-1 flex flex-col lg:flex-row gap-5 min-h-[600px]">
-      {/* ── Left Rail: Pinned Note Selector List ──────────────────────────── */}
-      <aside className="lg:w-80 flex flex-col glass-card border border-border-subtle rounded-2xl overflow-hidden shrink-0">
-        <div className="p-3 border-b border-border-subtle bg-bg-secondary/30 flex items-center justify-between">
+      {/* ── Left Rail: Drag-Resizable Pinned Note Selector List ──────────── */}
+      <aside
+        style={readerResize.panelStyle}
+        className={`relative w-full lg:w-[var(--panel-width)] flex flex-col shrink-0 ${
+          readerResize.isResizing ? "select-none transition-none" : "transition-[width] duration-200 ease-in-out"
+        }`}
+      >
+        <ColumnResizeHandle
+          resize={readerResize}
+          minWidth={210}
+          maxWidth={560}
+          breakpoint="lg"
+          offsetClass="-right-3.5"
+          ariaLabel="Resize Pinned Notes list"
+        />
+        <div className="flex-1 flex flex-col glass-card border border-border-subtle rounded-2xl overflow-hidden">
+          <div className="p-3 border-b border-border-subtle bg-bg-secondary/30 flex items-center justify-between">
           <span className="text-xs font-semibold text-text-primary">Pinned Notes</span>
           <span className="text-[0.65rem] text-text-muted">{pinnedPaths.length} notes</span>
         </div>
@@ -106,15 +132,16 @@ export default function PinnedNotesReader({
           })}
         </div>
 
-        <div className="p-2.5 border-t border-border-subtle/60 bg-bg-secondary/20">
-          <button
-            type="button"
-            onClick={onOpenPinModal}
-            className="w-full py-2 rounded-xl border border-dashed border-border-subtle hover:border-accent-cyan/40 text-text-muted hover:text-accent-cyan text-xs font-medium transition-all flex items-center justify-center gap-1.5 cursor-pointer"
-          >
-            <span>+</span>
-            <span>Pin Another Note</span>
-          </button>
+          <div className="p-2.5 border-t border-border-subtle/60 bg-bg-secondary/20">
+            <button
+              type="button"
+              onClick={onOpenPinModal}
+              className="w-full py-2 rounded-xl border border-dashed border-border-subtle hover:border-accent-cyan/40 text-text-muted hover:text-accent-cyan text-xs font-medium transition-all flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <span>+</span>
+              <span>Pin Another Note</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -136,6 +163,13 @@ export default function PinnedNotesReader({
               </div>
 
               <div className="flex items-center flex-wrap gap-2 shrink-0">
+                {/* Toggle Source Line Numbers */}
+                <NoteLineNumberToggle
+                  showLineNumbers={showLineNumbers}
+                  onToggle={toggleLineNumbers}
+                  compact
+                />
+
                 {/* Copy Markdown */}
                 <button
                   type="button"
@@ -206,6 +240,8 @@ export default function PinnedNotesReader({
                   {/* Rendered Document Body */}
                   <MarkdownMessage
                     content={markdownBody || "_Note is empty._"}
+                    showLineNumbers={showLineNumbers}
+                    lineNumberOffset={bodyStartLine - 1}
                   />
                 </div>
               )}

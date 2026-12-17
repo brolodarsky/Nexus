@@ -9,7 +9,7 @@ Standing Architectural Directives:
 - Uses token_gmail.json (default) and token_gmail_<account>.json to isolate accounts and calendar tokens.
 - Search uses native Gmail query syntax (e.g. 'from:recruiter newer_than:7d is:unread'), defaulting to `in:inbox` (all inbox mail regardless of labels; `--include-archived` expands to archived non-inbox mail).
 - Supports --account <alias> and --account all for multi-account querying and aggregation.
-- No send function by design: outbound mail is drafted, then sent by a human (Playbook HITL).
+- No third-party send function by design: external mail stays draft-only (`create_draft`, reviewed and sent by a human), while self-only HTML digests (`send_self_email` / `--send-self`) are strictly locked to the primary self mailbox (`default`).
 
 Usage:
     python -m nexus.shared_tools.gmail_engine --accounts
@@ -20,6 +20,7 @@ Usage:
     python -m nexus.shared_tools.gmail_engine --thread <THREAD_ID> [--account <ALIAS>]
     python -m nexus.shared_tools.gmail_engine --list-send-as [--account <ALIAS|all>]
     python -m nexus.shared_tools.gmail_engine --draft "to@x.com" "Subject" "Body" [--reply-to <MESSAGE_ID>] [--account <ALIAS|all>] [--send-as <EMAIL>]
+    python -m nexus.shared_tools.gmail_engine --send-self "Subject" "Markdown body" [--no-html]
 """
 
 import argparse
@@ -27,10 +28,14 @@ import base64
 import email as email_lib
 import email.header
 import html
+import io
 import json
+import mimetypes
 import os
 import re
 import sys
+import xml.etree.ElementTree as ET
+import zipfile
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr
@@ -57,6 +62,12 @@ from nexus.core.google_auth import get_google_credentials
 # gmail.modify = read + labels + archive + trash + drafts. Excludes permanent delete (needs full mail.google.com scope).
 GMAIL_SCOPES: list[str] = ["https://www.googleapis.com/auth/gmail.modify"]
 SECRETS_DIR: str = str(PROJECT_ROOT / ".secrets")
+# Gitignored local staging root (`logs/` is excluded in `.gitignore`) for downloaded email attachments and inline photos
+ATTACHMENT_CACHE_DIR: str = str(PROJECT_ROOT / "logs" / "email_attachments")
+# Cap in-memory document parsing at Gmail's 25 MB attachment ceiling to prevent OOM on malformed payloads
+MAX_ATTACHMENT_PARSE_BYTES: int = 25 * 1024 * 1024
+# Inline images smaller than 2 KB (e.g., 1x1 beacons, social icons) are skipped during disk staging
+MIN_INLINE_IMAGE_SAVE_BYTES: int = 2048
 DEFAULT_TOKEN_FILENAME: str = "token_gmail.json"  # Primary cache; custom accounts use token_gmail_<email>.json
 ACCOUNTS_MAP_FILE: str = os.path.join(SECRETS_DIR, "gmail_accounts.json")
 USER_ID: str = "me"  # Gmail API alias for "the authenticated account" (no EMAIL_ADDRESS env var needed)
@@ -666,17 +677,327 @@ def _extract_body(msg: email_lib.message.Message) -> str:
     return body
 
 
+# Common extension fallback when `mimetypes.guess_extension()` returns legacy values or None
+_MIME_EXTENSION_OVERRIDES: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "application/pdf": ".pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+    "text/csv": ".csv",
+    "text/plain": ".txt",
+    "text/calendar": ".ics",
+    "message/rfc822": ".eml",
+}
+
+
+# Signature breakdown for _sanitize_attachment_filename:
+# - filename: Raw decoded filename from the MIME Content-Disposition/Content-Type header.
+# - index: 1-based non-text MIME part counter preventing name collisions within the same message.
+# - mime_type: Lowercase MIME type used to synthesize an extension when unnamed or missing.
+# - Returns str: Safe single-segment filename prefixed with `<index:02d>_` (never contains `/` or `..`).
+def _sanitize_attachment_filename(filename: str, index: int, mime_type: str = "") -> str:
+    """Normalize an attachment filename into a collision-free, traversal-safe single path segment."""
+    # Split on both POSIX and Windows separators so `../../foo.csv` or `C:\bar\foo.csv` reduces strictly to `foo.csv`
+    base_name = (filename or "").replace("\\", "/").split("/")[-1].strip()
+    if base_name in ("", ".", "..", "(unnamed)"):
+        base_name = "attachment"
+
+    # Replace characters unsafe on Windows/POSIX filesystems while keeping dots, hyphens, spaces, and alphanumerics
+    cleaned = re.sub(r"[^\w.\- ]+", "_", base_name).strip(" .")
+    if not cleaned:
+        cleaned = "attachment"
+
+    # Append a deterministic extension when missing so image/PDF viewers and multimodal readers recognize the file type
+    if "." not in cleaned:
+        mt_lower = (mime_type or "").lower()
+        guessed_ext = _MIME_EXTENSION_OVERRIDES.get(mt_lower) or mimetypes.guess_extension(mt_lower) or ".bin"
+        cleaned = f"{cleaned}{guessed_ext}"
+
+    return f"{index:02d}_{cleaned}"
+
+
+# Signature breakdown for _extract_pdf_bytes_to_markdown:
+# - data: Raw PDF bytes decoded from the MIME attachment part.
+# - filename: Attachment filename for diagnostic headers when pages are empty or scanned.
+# - Returns str: Page-delimited Markdown with GFM tables and scanned-page image flags.
+def _extract_pdf_bytes_to_markdown(data: bytes, filename: str) -> str:
+    """Extract text and GFM tables from in-memory PDF bytes via PyMuPDF with Windows SEH table safety."""
+    import pymupdf
+
+    # Open directly from `bytes` via `stream=data` so no temporary file is required on disk
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        total_pages = len(doc)
+        if total_pages == 0:
+            return f"[Empty PDF attachment: {filename} (0 pages)]"
+
+        page_sections: list[str] = []
+        for page_idx in range(total_pages):
+            page = doc[page_idx]
+            page_num = page_idx + 1
+
+            # CRITICAL WINDOWS SEH SAFETY: Always pass `use_layout=False` to `find_tables()`.
+            # PyMuPDF's native layout analyzer (`use_layout=True`) can trigger an uncatchable C++ access violation
+            # (`0xc0000005` in `mupdfcpp64.dll`) on certain receipt/banking vector streams (see `vault_reader.py`).
+            table_entries: list[tuple[tuple[float, float, float, float], str]] = []
+            try:
+                tabs = page.find_tables(use_layout=False)
+                if tabs and tabs.tables:
+                    for tab in tabs:
+                        try:
+                            md_tab = tab.to_markdown()
+                            if md_tab and md_tab.strip():
+                                table_entries.append((tab.bbox, md_tab.strip()))
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+            page_items: list[tuple[float, str]] = []
+            try:
+                blocks = page.get_text("blocks", sort=True)
+            except Exception:
+                blocks = []
+
+            for b in blocks:
+                # Tuple shape: `(x0, y0, x1, y1, text, block_no, block_type)` where `0` is text
+                is_text_block = b[6] == 0 if len(b) > 6 else True
+                if len(b) >= 5 and is_text_block:
+                    block_text = b[4].strip()
+                    if not block_text:
+                        continue
+                    block_rect = pymupdf.Rect(b[:4])
+                    # Skip blocks inside a detected table box so tabular cells aren't duplicated as loose text
+                    if not any(block_rect.intersects(pymupdf.Rect(t_bbox)) for t_bbox, _ in table_entries):
+                        page_items.append((b[1], block_text))
+
+            for t_bbox, t_markdown in table_entries:
+                page_items.append((t_bbox[1], t_markdown))
+
+            page_items.sort(key=lambda item: item[0])
+            page_text = "\n\n".join(item[1] for item in page_items if item[1])
+
+            # Flag scanned/image-only PDF pages so callers know to stage/inspect via multimodal vision
+            if len(page_text.strip()) < 50:
+                try:
+                    img_count = len(page.get_images())
+                except Exception:
+                    img_count = 0
+                if img_count > 0:
+                    page_text = (
+                        f"[Page {page_num}: Scanned/image PDF page ({img_count} embedded image(s), "
+                        "low text layer density) — inspect saved file with multimodal vision.]"
+                        + (f"\n\n{page_text}" if page_text.strip() else "")
+                    )
+
+            page_sections.append(
+                f"--- Page {page_num} of {total_pages} ---\n\n{page_text if page_text.strip() else '[No text on page]'}"
+            )
+
+        return "\n\n".join(page_sections)
+
+
+# Signature breakdown for _extract_docx_bytes_to_markdown:
+# - data: Raw `.docx` ZIP/XML payload bytes decoded from the email attachment.
+# - filename: Attachment filename for fallback diagnostics.
+# - Returns str: Markdown rendering paragraphs and Word tables in original document order.
+def _extract_docx_bytes_to_markdown(data: bytes, filename: str) -> str:
+    """Extract paragraphs and GFM tables from in-memory Word `.docx` bytes using `python-docx`."""
+    import docx
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
+    doc = docx.Document(io.BytesIO(data))
+    parts: list[str] = []
+
+    # `iter_inner_content()` yields `Paragraph` and `Table` objects in exact document reading order
+    for block in doc.iter_inner_content():
+        if isinstance(block, Paragraph):
+            text = (block.text or "").strip()
+            if text:
+                parts.append(text)
+        elif isinstance(block, Table):
+            rows_md: list[str] = []
+            for row in block.rows:
+                # Escape pipe characters and collapse multi-line cells so GFM table syntax stays intact
+                cells = [
+                    re.sub(r"\s+", " ", (cell.text or "")).strip().replace("|", "\\|")
+                    for cell in row.cells
+                ]
+                if not any(cells):
+                    continue
+                rows_md.append("| " + " | ".join(cells) + " |")
+                if len(rows_md) == 1:
+                    rows_md.append("| " + " | ".join(["---"] * len(cells)) + " |")
+            if rows_md:
+                parts.append("\n".join(rows_md))
+
+    return "\n\n".join(parts) if parts else f"[Empty DOCX attachment: {filename}]"
+
+
+# Signature breakdown for _extract_xlsx_bytes_to_markdown:
+# - data: Raw `.xlsx` OpenXML archive bytes decoded from the email attachment.
+# - filename: Attachment filename for empty-workbook diagnostics.
+# - Returns str: Per-sheet Markdown tables parsed via stdlib `zipfile` + `ElementTree` (zero extra deps).
+def _extract_xlsx_bytes_to_markdown(data: bytes, filename: str) -> str:
+    """Extract worksheet tables from an in-memory `.xlsx` archive using stdlib `zipfile` and `ElementTree`."""
+    # XML namespace URIs used in OOXML SpreadsheetML parts
+    main_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+
+    def _col_ref_to_idx(cell_ref: str) -> int:
+        # Convert column letters in cell reference (e.g. 'AB12' -> 27) into 0-based column index
+        letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+        col_idx = 0
+        for ch in letters:
+            col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
+        return max(0, col_idx - 1)
+
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        names = set(zf.namelist())
+
+        # 1. Load shared string table (`xl/sharedStrings.xml`) referenced by `t="s"` cells
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.findall(f"{main_ns}si"):
+                shared_strings.append("".join(t_el.text or "" for t_el in si.iter(f"{main_ns}t")))
+
+        # 2. Resolve ordered `(sheet_name, zip_member_path)` pairs from `workbook.xml` + `.rels`
+        sheet_targets: list[tuple[str, str]] = []
+        rels_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rels_root:
+                rid = rel.attrib.get("Id", "")
+                target = rel.attrib.get("Target", "").lstrip("/")
+                if target and not target.startswith("xl/"):
+                    target = f"xl/{target}"
+                if rid and target:
+                    rels_map[rid] = target
+
+        if "xl/workbook.xml" in names:
+            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+            for idx, sheet_el in enumerate(wb_root.findall(f".//{main_ns}sheet"), start=1):
+                s_name = sheet_el.attrib.get("name") or f"Sheet{idx}"
+                rid = sheet_el.attrib.get(f"{rel_ns}id", "")
+                target = rels_map.get(rid) or f"xl/worksheets/sheet{idx}.xml"
+                if target in names:
+                    sheet_targets.append((s_name, target))
+
+        if not sheet_targets:
+            ws_paths = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+            sheet_targets = [(os.path.basename(p), p) for p in ws_paths]
+
+        rendered_sheets: list[str] = []
+        for s_name, ws_path in sheet_targets:
+            ws_root = ET.fromstring(zf.read(ws_path))
+            parsed_rows: list[list[str]] = []
+            max_cols = 0
+
+            for row_el in ws_root.findall(f".//{main_ns}row"):
+                row_cells: dict[int, str] = {}
+                for cell_el in row_el.findall(f"{main_ns}c"):
+                    ref = cell_el.attrib.get("r", "")
+                    col_idx = _col_ref_to_idx(ref) if ref else (max(row_cells.keys(), default=-1) + 1)
+                    cell_type = cell_el.attrib.get("t", "")
+                    val_str = ""
+
+                    if cell_type == "inlineStr":
+                        val_str = "".join(t_el.text or "" for t_el in cell_el.iter(f"{main_ns}t"))
+                    else:
+                        v_el = cell_el.find(f"{main_ns}v")
+                        raw_val = (v_el.text or "") if v_el is not None else ""
+                        if cell_type == "s" and raw_val.isdigit():
+                            s_idx = int(raw_val)
+                            val_str = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else raw_val
+                        elif cell_type == "b":
+                            val_str = "TRUE" if raw_val == "1" else "FALSE"
+                        else:
+                            val_str = raw_val
+
+                    cleaned_val = re.sub(r"\s+", " ", val_str).strip().replace("|", "\\|")
+                    if cleaned_val:
+                        row_cells[col_idx] = cleaned_val
+
+                if row_cells:
+                    row_width = max(row_cells.keys()) + 1
+                    max_cols = max(max_cols, row_width)
+                    parsed_rows.append([row_cells.get(c, "") for c in range(row_width)])
+
+            if not parsed_rows:
+                continue
+
+            # Pad ragged trailing cells so every Markdown table row has identical column count
+            md_lines: list[str] = [f"#### Sheet: {s_name}"]
+            for r_i, r_vals in enumerate(parsed_rows):
+                padded = r_vals + [""] * (max_cols - len(r_vals))
+                md_lines.append("| " + " | ".join(padded) + " |")
+                if r_i == 0:
+                    md_lines.append("| " + " | ".join(["---"] * max_cols) + " |")
+            rendered_sheets.append("\n".join(md_lines))
+
+        return "\n\n".join(rendered_sheets) if rendered_sheets else f"[Empty XLSX attachment: {filename}]"
+
+
+# Signature breakdown for _extract_attachment_text:
+# - data: Raw decoded bytes of an attachment MIME part.
+# - filename: Decoded attachment filename used alongside `mime_type` to dispatch the right parser.
+# - mime_type: Lowercase MIME content type string (e.g. `'application/pdf'`).
+# - Returns Optional[str]: Extracted Markdown/text for supported document formats, or None for images/binaries.
+def _extract_attachment_text(data: bytes, filename: str, mime_type: str) -> Optional[str]:
+    """Extract readable Markdown/text from PDF, DOCX, XLSX, and plain/CSV email attachments in memory."""
+    if not data or len(data) > MAX_ATTACHMENT_PARSE_BYTES:
+        return None
+
+    ct = (mime_type or "").lower()
+    ext = os.path.splitext((filename or "").lower())[1]
+
+    # Skip raw images/audio/video binaries (stage them via `save_attachments_dir` for multimodal vision instead)
+    if ct.startswith(("image/", "audio/", "video/")):
+        return None
+
+    try:
+        if ct == "application/pdf" or ext == ".pdf":
+            return _extract_pdf_bytes_to_markdown(data, filename or "attachment.pdf")
+        if ct == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" or ext == ".docx":
+            return _extract_docx_bytes_to_markdown(data, filename or "attachment.docx")
+        if ct == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" or ext == ".xlsx":
+            return _extract_xlsx_bytes_to_markdown(data, filename or "attachment.xlsx")
+        if (
+            ct in ("text/plain", "text/csv", "text/tab-separated-values", "application/json", "text/markdown")
+            or ext in (".txt", ".csv", ".tsv", ".json", ".md", ".log")
+        ):
+            return data.decode("utf-8", errors="replace").strip() or None
+    except Exception as exc:
+        return f"[Attachment text extraction failed for '{filename or '(unnamed)'}': {exc}]"
+
+    return None
+
+
 # Signature breakdown:
 # - msg: email.message.Message parsed RFC 822 MIME tree.
+# - extract_text: When True, extracts text/Markdown from PDF, DOCX, XLSX, and CSV/TXT attachments in-memory.
+# - save_dir: Optional directory path; when provided, saves attachments and non-pixel inline media to disk.
 # - Returns dict with `attachments` (list[dict]), `inline_media` (list[dict]), and `cid_map` (dict[str, dict]).
-def _inspect_non_text_parts(msg: email_lib.message.Message) -> dict[str, Any]:
+def _inspect_non_text_parts(
+    msg: email_lib.message.Message,
+    *,
+    extract_text: bool = True,
+    save_dir: Optional[str] = None,
+) -> dict[str, Any]:
     """
     Walk the MIME tree and inventory every attachment, inline media part, and unnamed non-text part
-    (e.g. PDFs, images, audio, calendar invites `text/calendar`, forwarded `message/rfc822`).
+    (e.g. PDFs, DOCX, XLSX, images, audio, calendar invites `text/calendar`, forwarded `message/rfc822`),
+    optionally extracting document text and staging binary/image payloads to `save_dir`.
     """
     attachments: list[dict[str, Any]] = []
     inline_media: list[dict[str, Any]] = []
     cid_map: dict[str, dict[str, Any]] = {}
+    part_index = 0
 
     for part in msg.walk():
         ct = (part.get_content_type() or "").lower()
@@ -696,14 +1017,19 @@ def _inspect_non_text_parts(msg: email_lib.message.Message) -> dict[str, Any]:
         if ct in ("text/plain", "text/html") and cd != "attachment" and not filename:
             continue
 
-        # Compute decoded payload byte size; message/rfc822 containers return None from get_payload(decode=True)
+        part_index += 1
+
+        # Compute decoded payload bytes; message/rfc822 containers return None from get_payload(decode=True)
         payload = part.get_payload(decode=True)
         if isinstance(payload, (bytes, bytearray)):
-            size_bytes = len(payload)
+            raw_bytes = bytes(payload)
+            size_bytes = len(raw_bytes)
         else:
             try:
-                size_bytes = len(part.as_bytes())
+                raw_bytes = part.as_bytes()
+                size_bytes = len(raw_bytes)
             except Exception:
+                raw_bytes = b""
                 size_bytes = 0
 
         entry: dict[str, Any] = {
@@ -716,12 +1042,34 @@ def _inspect_non_text_parts(msg: email_lib.message.Message) -> dict[str, Any]:
         if content_id:
             entry["content_id"] = content_id
 
+        # Inline media (explicit inline, non-attachment, or Content-ID-linked media) goes to `inline_media`
+        is_inline_media = ct.startswith(("image/", "audio/", "video/")) and (cd != "attachment" or bool(content_id))
+
+        # Extract readable text/tables from document attachments directly in memory
+        if extract_text and not is_inline_media and isinstance(payload, (bytes, bytearray)):
+            extracted = _extract_attachment_text(raw_bytes, filename or "(unnamed)", ct)
+            if extracted:
+                entry["extracted_text"] = extracted
+
+        # Stage non-pixel attachments and inline photos to disk when `save_dir` is requested
+        if save_dir and raw_bytes:
+            is_tiny_inline_pixel = is_inline_media and ct.startswith("image/") and (
+                size_bytes < MIN_INLINE_IMAGE_SAVE_BYTES
+                or (filename and filename.lower() in _TRACKING_PIXEL_NAMES)
+            )
+            if not is_tiny_inline_pixel:
+                os.makedirs(save_dir, exist_ok=True)
+                safe_fname = _sanitize_attachment_filename(filename or "(unnamed)", part_index, ct)
+                dest_path = os.path.abspath(os.path.join(save_dir, safe_fname))
+                with open(dest_path, "wb") as f:
+                    f.write(raw_bytes)
+                entry["saved_path"] = dest_path
+
         # Always index Content-ID references so HTML cid: tags resolve even if a mailer omitted/altered disposition
         if content_id:
             cid_map[content_id.lower()] = entry
 
-        # Inline media (explicit inline, non-attachment, or Content-ID-linked media) goes to `inline_media`
-        if ct.startswith(("image/", "audio/", "video/")) and (cd != "attachment" or bool(content_id)):
+        if is_inline_media:
             inline_media.append(entry)
         else:
             attachments.append(entry)
@@ -977,6 +1325,9 @@ def get_message(
     message_id: str,
     account: str = "default",
     service: Optional[Resource] = None,
+    *,
+    extract_attachments: bool = True,
+    save_attachments_dir: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Fetch a full message and convert its body into clean markdown.
@@ -984,6 +1335,8 @@ def get_message(
     // message_id: Gmail message ID (hex string from list_messages, e.g. '18f2a9c3d4e5b6a7').
     // account: Account email or alias owning this message (or 'all' to probe all configured accounts).
     // service: Optional pre-built Resource client.
+    // extract_attachments: Extract text/Markdown from PDF, DOCX, XLSX, and CSV/TXT attachments in-memory.
+    // save_attachments_dir: Optional root directory; stages raw attachments/inline photos under `<dir>/<message_id>/`.
 
     Returns:
         dict: id, account, thread_id, date, sender, to, cc, subject, labels, attachments, body (markdown).
@@ -996,7 +1349,13 @@ def get_message(
             for acc in available:
                 try:
                     svc = get_gmail_service(account=acc)
-                    return get_message(message_id, account=acc, service=svc)
+                    return get_message(
+                        message_id,
+                        account=acc,
+                        service=svc,
+                        extract_attachments=extract_attachments,
+                        save_attachments_dir=save_attachments_dir,
+                    )
                 except Exception as exc:
                     last_exc = exc
             if last_exc:
@@ -1011,8 +1370,18 @@ def get_message(
     raw = service.users().messages().get(userId=USER_ID, id=message_id, format="raw").execute()
     msg = email_lib.message_from_bytes(base64.urlsafe_b64decode(raw["raw"]))
 
+    # Scope staged attachment files to a per-message directory so filenames across emails never overwrite
+    msg_save_dir: Optional[str] = None
+    if save_attachments_dir:
+        safe_msg_id = re.sub(r"[^\w.\-]+", "_", str(raw.get("id") or message_id)).strip(".") or "msg"
+        msg_save_dir = os.path.join(save_attachments_dir, safe_msg_id)
+
     # Inventory non-text MIME parts first so cid: images in HTML resolve against filename/type/size metadata
-    mime_parts = _inspect_non_text_parts(msg)
+    mime_parts = _inspect_non_text_parts(
+        msg,
+        extract_text=extract_attachments,
+        save_dir=msg_save_dir,
+    )
     body, html_media = _extract_body_and_media(msg, cid_map=mime_parts["cid_map"])
     non_text_notice = _build_non_text_notice(
         attachments=mime_parts["attachments"],
@@ -1045,6 +1414,9 @@ def get_thread(
     thread_id: str,
     account: str = "default",
     service: Optional[Resource] = None,
+    *,
+    extract_attachments: bool = True,
+    save_attachments_dir: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """
     Fetch every message in a conversation thread (oldest first), each with a markdown body.
@@ -1052,6 +1424,8 @@ def get_thread(
     // thread_id: Gmail thread ID (the 'thread_id' field from list_messages/get_message).
     // account: Account email or alias owning this thread (or 'all' to probe configured accounts).
     // service: Optional pre-built Resource client.
+    // extract_attachments: Extract text/Markdown from PDF, DOCX, XLSX, and CSV/TXT attachments in-memory.
+    // save_attachments_dir: Optional root directory for staging attachments/inline photos under `<dir>/<message_id>/`.
     """
     if service is None:
         if account.lower() == "all":
@@ -1060,7 +1434,13 @@ def get_thread(
             for acc in available:
                 try:
                     svc = get_gmail_service(account=acc)
-                    return get_thread(thread_id, account=acc, service=svc)
+                    return get_thread(
+                        thread_id,
+                        account=acc,
+                        service=svc,
+                        extract_attachments=extract_attachments,
+                        save_attachments_dir=save_attachments_dir,
+                    )
                 except Exception as exc:
                     last_exc = exc
             if last_exc:
@@ -1070,7 +1450,32 @@ def get_thread(
 
     # threads.get has no 'raw' format, so grab IDs cheaply ('minimal') then reuse get_message's MIME parser
     thread = service.users().threads().get(userId=USER_ID, id=thread_id, format="minimal").execute()
-    return [get_message(m["id"], account=account, service=service) for m in thread.get("messages", [])]
+    return [
+        get_message(
+            m["id"],
+            account=account,
+            service=service,
+            extract_attachments=extract_attachments,
+            save_attachments_dir=save_attachments_dir,
+        )
+        for m in thread.get("messages", [])
+    ]
+
+
+def save_message_attachments(
+    message_id: str,
+    account: str = "default",
+    output_dir: Optional[str] = None,
+    service: Optional[Resource] = None,
+) -> dict[str, Any]:
+    """Convenience helper to stage all non-pixel attachments and inline media for `message_id` onto disk."""
+    return get_message(
+        message_id,
+        account=account,
+        service=service,
+        extract_attachments=True,
+        save_attachments_dir=output_dir or ATTACHMENT_CACHE_DIR,
+    )
 
 
 def list_labels(
@@ -1377,11 +1782,167 @@ def create_draft(
     return result
 
 
+# Inline CSS rules keyed by lowercase HTML tag name.
+# Email clients (especially Gmail Web and mobile) strip `<style>` blocks or class selectors,
+# so injecting explicit inline `style="..."` attributes guarantees consistent table/link formatting.
+_EMAIL_INLINE_STYLES: dict[str, str] = {
+    "h1": "margin:0 0 12px 0;font-size:20px;line-height:1.3;color:#111827;",
+    "h2": "margin:20px 0 10px 0;font-size:16px;line-height:1.35;color:#111827;border-bottom:1px solid #e5e7eb;padding-bottom:4px;",
+    "h3": "margin:16px 0 8px 0;font-size:14px;line-height:1.4;color:#1f2937;",
+    "p": "margin:0 0 12px 0;line-height:1.55;color:#1f2937;",
+    "ul": "margin:0 0 12px 0;padding-left:20px;color:#1f2937;",
+    "ol": "margin:0 0 12px 0;padding-left:20px;color:#1f2937;",
+    "li": "margin:0 0 5px 0;line-height:1.5;",
+    "blockquote": "margin:12px 0;padding:10px 14px;border-left:4px solid #2563eb;background-color:#f8fafc;color:#1e293b;",
+    "code": "font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;background-color:#f3f4f6;padding:1px 5px;border-radius:3px;",
+    "hr": "border:none;border-top:1px solid #e5e7eb;margin:16px 0;",
+    "a": "color:#2563eb;text-decoration:underline;font-weight:500;",
+    "table": "width:100%;border-collapse:collapse;margin:14px 0;font-size:13px;line-height:1.45;",
+    "thead": "background-color:#111827;",
+    "th": "padding:9px 10px;text-align:left;font-weight:600;color:#ffffff;background-color:#111827;border:1px solid #1f2937;",
+    "td": "padding:8px 10px;text-align:left;vertical-align:top;color:#1f2937;border:1px solid #e5e7eb;",
+}
+
+# Precompiled regex matching HTML opening tags (`<tag ...>`) to inject inline styles without an external DOM library
+_EMAIL_TAG_RE = re.compile(r"<(h1|h2|h3|p|ul|ol|li|blockquote|code|hr|a|table|thead|th|td)(\b[^>]*)>", re.IGNORECASE)
+
+
+# Signature breakdown:
+# - markdown_text: str Markdown source (GFM tables, headings, lists, blockquotes, links).
+# - title: Optional str used as `<title>` metadata inside the HTML `<head>` shell.
+# - Returns str: Self-contained responsive HTML email document with inline styles and escaped raw HTML.
+def render_markdown_email_html(markdown_text: str, title: str = "") -> str:
+    """Render Markdown (including GFM tables) to a Gmail-safe HTML document with inline CSS."""
+    from markdown_it import MarkdownIt
+
+    # `html=False` escapes raw `<script>` / HTML blocks in Markdown so untrusted text cannot inject markup
+    md = MarkdownIt("commonmark", {"html": False, "linkify": False}).enable(["table", "strikethrough"])
+    body_html = md.render(markdown_text or "")
+
+    # Track alternating `<tr>` striping inside `<tbody>` while skipping header rows inside `<thead>`
+    def _inject_inline_styles(fragment: str) -> str:
+        def _replace_tag(match: re.Match[str]) -> str:
+            tag = match.group(1).lower()
+            attrs = match.group(2) or ""
+            style = _EMAIL_INLINE_STYLES.get(tag, "")
+            if not style:
+                return match.group(0)
+            # Avoid duplicating `style=` if markdown-it ever emits one on a tag
+            if 'style="' in attrs.lower():
+                return match.group(0)
+            return f'<{tag}{attrs} style="{style}">'
+
+        styled = _EMAIL_TAG_RE.sub(_replace_tag, fragment)
+        # Apply subtle zebra background striping to `<tbody>` rows (`<tr>`) for easier table scanning on desktop/mobile
+        in_tbody = False
+        row_idx = 0
+        out_parts: list[str] = []
+        for token in re.split(r"(</?tbody\b[^>]*>|<tr\b[^>]*>)", styled, flags=re.IGNORECASE):
+            lower = token.lower()
+            if lower.startswith("<tbody"):
+                in_tbody = True
+                row_idx = 0
+            elif lower.startswith("</tbody"):
+                in_tbody = False
+            elif lower.startswith("<tr") and in_tbody:
+                bg = "#ffffff" if row_idx % 2 == 0 else "#f9fafb"
+                row_idx += 1
+                if 'style="' not in lower:
+                    token = f'<tr{token[3:-1]} style="background-color:{bg};">'
+            out_parts.append(token)
+        return "".join(out_parts)
+
+    styled_body = _inject_inline_styles(body_html)
+    escaped_title = html.escape(title or "Nexus Digest", quote=True)
+    return (
+        "<!DOCTYPE html>"
+        "<html><head><meta charset=\"utf-8\">"
+        f"<title>{escaped_title}</title>"
+        "</head>"
+        "<body style=\"margin:0;padding:16px;background-color:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#111827;\">"
+        "<div style=\"max-width:860px;margin:0 auto;background-color:#ffffff;border:1px solid #e5e7eb;border-radius:8px;padding:22px 24px;\">"
+        f"{styled_body}"
+        "</div></body></html>"
+    )
+
+
+# Signature breakdown:
+# - subject: str email subject line.
+# - body: str Markdown (or plain-text) content; always sent as the `text/plain` MIME fallback part.
+# - account: str target account alias (must resolve to the primary `"default"` token file; secondary accounts are rejected).
+# - service: Optional[Resource] pre-authenticated Gmail v1 client (reused in tests or callers).
+# - html_body: Optional[str] explicit pre-rendered HTML body override (skips `render_markdown_email_html` when provided).
+# - render_markdown: bool = True automatically renders `body` into Gmail-safe HTML when `html_body` is omitted.
+# - Returns dict[str, Any]: `{account, to, subject, message_id, thread_id, label_ids, format}`.
+def send_self_email(
+    subject: str,
+    body: str,
+    account: str = "default",
+    service: Optional[Resource] = None,
+    html_body: Optional[str] = None,
+    render_markdown: bool = True,
+) -> dict[str, Any]:
+    """Send an email strictly to the primary authenticated self mailbox (third-party recipients disallowed by design)."""
+    # Guard 1: Reject multi-account selector `'all'` so self-sends are always anchored to one concrete primary mailbox
+    if _is_reserved_account_alias(account):
+        raise ValueError("send_self_email() cannot target reserved alias 'all'; omit account or use 'default'.")
+
+    # Guard 2: Lock outbound sending exclusively to the primary `"default"` token so secondary mailboxes remain draft-only
+    primary_token = get_token_filename("default")
+    requested_token = get_token_filename(account)
+    if requested_token != primary_token:
+        primary_display = resolve_account_display_name("default", primary_token)
+        raise ValueError(
+            f"send_self_email is restricted to the primary self mailbox ({primary_display}); "
+            "secondary and third-party accounts remain draft-only."
+        )
+
+    service = service or get_gmail_service(account=account)
+    self_email = resolve_account_display_name(account, requested_token)
+    # Fallback to Gmail `getProfile` when the local account map only holds an alias like `'default'`
+    if "@" not in self_email:
+        profile = service.users().getProfile(userId=USER_ID).execute()
+        self_email = str(profile.get("emailAddress", "")).strip()
+    if "@" not in self_email:
+        raise ValueError("Could not resolve a verified self email address for the primary Gmail account.")
+
+    mime = EmailMessage()
+    mime["From"] = self_email
+    mime["To"] = self_email
+    mime["Subject"] = subject
+    mime.set_content(body)
+
+    final_html: Optional[str] = None
+    if html_body and html_body.strip():
+        final_html = html_body
+    elif render_markdown:
+        final_html = render_markdown_email_html(body, title=subject)
+
+    if final_html:
+        # Multipart/alternative places plain text first and rich HTML second per RFC 2046
+        mime.add_alternative(final_html, subtype="html")
+
+    raw_message = base64.urlsafe_b64encode(mime.as_bytes()).decode()
+    sent = service.users().messages().send(userId=USER_ID, body={"raw": raw_message}).execute()
+    return {
+        "account": self_email,
+        "to": self_email,
+        "subject": subject,
+        "message_id": sent.get("id"),
+        "thread_id": sent.get("threadId"),
+        "label_ids": sent.get("labelIds", []),
+        "format": "html+text" if final_html else "text",
+    }
+
+
 # ── Formatting ────────────────────────────────────────────────────────────────
 def _format_attachment_item(att: Any) -> str:
     """Format a structured attachment dict (or legacy filename string) for Markdown rendering."""
     if isinstance(att, dict):
-        return f"{att.get('filename', '(unnamed)')} ({att.get('mime_type', 'application/octet-stream')}, {att.get('size', '?')})"
+        base = f"{att.get('filename', '(unnamed)')} ({att.get('mime_type', 'application/octet-stream')}, {att.get('size', '?')})"
+        if att.get("saved_path"):
+            return f"{base} -> saved: {att['saved_path']}"
+        return base
     return str(att)
 
 
@@ -1389,9 +1950,23 @@ def message_to_markdown(msg: dict[str, Any]) -> str:
     """Render a get_message() dict as a Vault-ready markdown block."""
     raw_attachments = msg.get("attachments", [])
     attachments = ", ".join(_format_attachment_item(a) for a in raw_attachments) or "None"
+    saved_inline = [m for m in msg.get("inline_media", []) if isinstance(m, dict) and m.get("saved_path")]
+    saved_inline_line = (
+        f"**Saved Inline Media:** {', '.join(_format_attachment_item(m) for m in saved_inline)}  \n"
+        if saved_inline
+        else ""
+    )
     notice_line = f"**Non-Text Notice:** {msg['non_text_notice']}  \n" if msg.get("non_text_notice") else ""
     account_line = f"**Account:** {msg['account']}  \n" if msg.get("account") else ""
     cc_line = f"**Cc:** {msg['cc']}  \n" if msg.get("cc") else ""
+
+    extracted_blocks: list[str] = []
+    for att in raw_attachments:
+        if isinstance(att, dict) and att.get("extracted_text"):
+            extracted_blocks.append(
+                f"\n\n### Extracted Attachment: {att.get('filename', '(unnamed)')}\n\n{att['extracted_text']}"
+            )
+
     return (
         f"# {msg['subject']}\n\n"
         f"**From:** {msg['sender']}  \n"
@@ -1401,9 +1976,11 @@ def message_to_markdown(msg: dict[str, Any]) -> str:
         f"**Date:** {msg['date']}  \n"
         f"**Gmail ID:** {msg['id']} (thread {msg['thread_id']})  \n"
         f"**Attachments:** {attachments}  \n"
+        f"{saved_inline_line}"
         f"{notice_line}\n"
         f"---\n\n"
         f"{msg['body']}"
+        + "".join(extracted_blocks)
     )
 
 
@@ -1502,11 +2079,30 @@ def main():
     )
     parser.add_argument("--read", metavar="MESSAGE_ID", help="Print a full message as markdown")
     parser.add_argument("--thread", metavar="THREAD_ID", help="Print every message in a thread as markdown")
+    parser.add_argument(
+        "--save-attachments",
+        nargs="?",
+        const=ATTACHMENT_CACHE_DIR,
+        default=None,
+        metavar="DIR",
+        help="Save raw attachments and non-pixel inline media to DIR (defaults to logs/email_attachments/)",
+    )
     parser.add_argument("--labels", action="store_true", help="List all label names and IDs")
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of tables/markdown")
     parser.add_argument("-o", "--output", help="Save --read/--thread markdown to this path")
     # Write (HITL)
     parser.add_argument("--draft", nargs=3, metavar=("TO", "SUBJECT", "BODY"), help="Create a draft (never sends)")
+    parser.add_argument(
+        "--send-self",
+        nargs=2,
+        metavar=("SUBJECT", "BODY"),
+        help="Send a self-only digest email to the primary authenticated mailbox (renders Markdown to HTML by default)",
+    )
+    parser.add_argument(
+        "--no-html",
+        action="store_true",
+        help="Send --send-self as plain text only (skip Markdown-to-HTML rendering)",
+    )
     parser.add_argument("--reply-to", metavar="MESSAGE_ID", help="Thread the --draft as a reply to this message")
     parser.add_argument(
         "--send-as",
@@ -1567,12 +2163,12 @@ def main():
         return
 
     if args.read:
-        msg = get_message(args.read, account=args.account)
+        msg = get_message(args.read, account=args.account, save_attachments_dir=args.save_attachments)
         _emit(json.dumps(msg, indent=2, ensure_ascii=False) if args.json else message_to_markdown(msg))
         return
 
     if args.thread:
-        msgs = get_thread(args.thread, account=args.account)
+        msgs = get_thread(args.thread, account=args.account, save_attachments_dir=args.save_attachments)
         if args.json:
             _emit(json.dumps(msgs, indent=2, ensure_ascii=False))
         else:
@@ -1601,6 +2197,22 @@ def main():
         )
         from_suffix = f" as '{res['send_as']}'" if res.get("send_as") else ""
         print(f"[Nexus] Draft created for account '{res.get('account', args.account)}'{from_suffix} (draft {res['draft_id']}, thread {res['thread_id']}). Review and send in Gmail.")
+        return
+
+    if args.send_self:
+        subject, body = args.send_self
+        res = send_self_email(
+            subject=subject,
+            body=body,
+            account=args.account,
+            render_markdown=not args.no_html,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"[Nexus] Self-email sent to {res['to']} ({res['format']}, message {res['message_id']}, thread {res['thread_id']})."
+            )
         return
 
     if args.modify:

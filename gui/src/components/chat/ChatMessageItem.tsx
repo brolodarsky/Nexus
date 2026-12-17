@@ -281,11 +281,13 @@ const ChatMessageItem = memo(function ChatMessageItem({
             {modelBadgeLabel && (
               <span
                 className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[0.65rem] font-mono font-medium uppercase tracking-wider border ${
-                  message.modelTier === "strong"
-                    ? "bg-accent-violet/15 border-accent-violet/30 text-purple-300"
-                    : message.modelTier === "medium"
-                      ? "bg-accent-cyan/10 border-accent-cyan/25 text-accent-cyan"
-                      : "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                  message.modelTier === "ultra"
+                    ? "bg-rose-500/15 border-rose-500/35 text-rose-300"
+                    : message.modelTier === "strong"
+                      ? "bg-accent-violet/15 border-accent-violet/30 text-purple-300"
+                      : message.modelTier === "medium"
+                        ? "bg-accent-cyan/10 border-accent-cyan/25 text-accent-cyan"
+                        : "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
                 }`}
                 title={`Executed on ${message.modelName ?? message.modelTier} (${message.modelTier ?? "default"} tier)`}
               >
@@ -370,13 +372,14 @@ const ChatMessageItem = memo(function ChatMessageItem({
                 })}
               </div>
             )}
-            {/* User prompt text: rendered with full GFM + Wiki-Link Markdown support and AST-level soft line breaks
-                (avoiding CSS `whitespace-pre-wrap`, which renders hast `\n` nodes as blank lines and drops loose list markers onto their own line) */}
+            {/* User prompt text: rendered with full GFM + Wiki-Link Markdown support, AST-level soft line breaks,
+                and heuristic auto-fencing for raw unfenced code pastes (like LeetCode snippets) */}
             {message.content && (
               <MarkdownMessage
                 content={message.content}
                 openInNewTab={true}
                 preserveLineBreaks={true}
+                autoDetectCodeBlocks={true}
               />
             )}
           </div>

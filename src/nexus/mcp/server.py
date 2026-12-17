@@ -22,6 +22,11 @@ if __name__ == "__main__":
 from langchain_core.tools import BaseTool
 from mcp.server.fastmcp import FastMCP
 
+import nexus.core.hitl_queue as hitl_queue_mod
+from nexus.adapters.bridge import (
+    EXTERNAL_AGENT_ROLE,
+    resolve_active_external_session,
+)
 from nexus.agent.graph import TOOLS
 from nexus.core.engine_constitution import inject_root_instructions
 from nexus.core.hitl_queue import (
@@ -35,8 +40,12 @@ from nexus.core.logger import setup_logger
 mcp = FastMCP(
     "nexus",
     instructions=(
-        "Unified Nexus Agentic Engine, Obsidian Vault, HITL queue, Gmail, Google Calendar, "
-        "Chrome Browser Bridge, Tavily web search, YouTube/media transcription, and portfolio tools."
+        "Unified Nexus Agentic Engine MCP server (Obsidian Vault search/HITL, Gmail, Google Calendar, "
+        "Chrome Browser Bridge, Tavily web search, cache:// captures, YouTube/media transcription, and portfolio tools). "
+        "IDE agents with native filesystem tools should use native tools for Engine code and local Vault reads "
+        "(backed by the External Agent Adapter hook for HITL overlays and instruction sync), and route Vault writes "
+        "(`modify_file`, `create_file`, `move_file`, `delete_file`) through this server so changes stage into the "
+        "Nexus HITL GUI for review."
     ),
 )
 
@@ -55,15 +64,32 @@ def _register_langchain_tool(mcp_server: FastMCP, lc_tool: BaseTool) -> None:
     # so `FastMCP` generates the exact same JSON schema parameters as LangChain's `.bind_tools(TOOLS)`.
     @functools.wraps(raw_fn)
     def _mcp_wrapper(*args: Any, **kwargs: Any) -> Any:
-        # Ensure an execution context exists so `conversation_cache` and `hitl_queue` scope cleanly per MCP session
+        # Ensure an execution context exists so `conversation_cache` and `hitl_queue` scope cleanly per MCP session.
+        # Resolution priority: explicit `NEXUS_CONVERSATION_ID` env -> active External Agent Adapter session cursor
+        # in `hitl.db` -> generic `"mcp_session"` fallback, all stamped with universal `"External Agent"` provenance.
         current_ctx = get_hitl_execution_context()
         ctx_token = None
         if not current_ctx.get("conversation_id"):
+            env_conv = os.environ.get("NEXUS_CONVERSATION_ID", "").strip()
+            if env_conv:
+                session_id = env_conv
+                ext_agent_id = os.environ.get("NEXUS_AGENT_ID", "").strip() or "external:mcp"
+                ext_agent_role = os.environ.get("NEXUS_AGENT_ROLE", "").strip() or EXTERNAL_AGENT_ROLE
+            else:
+                active_ext = resolve_active_external_session(db_path=hitl_queue_mod.DB_PATH)
+                if active_ext is not None:
+                    session_id = active_ext["conversation_id"]
+                    ext_agent_id = active_ext["agent_id"]
+                    ext_agent_role = active_ext["agent_role"]
+                else:
+                    session_id = "mcp_session"
+                    ext_agent_id = "external:mcp"
+                    ext_agent_role = EXTERNAL_AGENT_ROLE
             ctx_token = set_hitl_execution_context(
-                conversation_id="mcp_session",
-                thread_id="mcp_session",
-                agent_id="mcp_client",
-                agent_role="MCP Client",
+                conversation_id=session_id,
+                thread_id=session_id,
+                agent_id=ext_agent_id,
+                agent_role=ext_agent_role,
             )
         try:
             # Redirect any stray `print()` calls inside underlying tool libraries to stderr so stdio JSON-RPC never corrupts

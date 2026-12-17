@@ -15,11 +15,11 @@ Nexus runs ONE universal agent that:
      sustaining high provider KV prompt-cache hit rates (83.5% across 748 measured runs; 90–95% on static prefixes).
 """
 # Typing primitives:
-# - TypedDict: Enforces key-value types for the LangGraph state dictionary
 # - Annotated: Attaches reducer metadata (`add_messages`) to state keys
 # - Sequence: Immutable ordered sequence of LangChain `BaseMessage` objects
 # - Literal: Constrains conditional edge return strings to an explicit set of node names
 from typing import Annotated, Literal, Sequence, TypedDict
+import uuid
 
 # BaseMessage: Abstract parent class for all LangChain chat messages
 from langchain_core.messages import BaseMessage
@@ -123,6 +123,8 @@ def call_model(state: NexusAgentState, config: RunnableConfig | None = None) -> 
     # Record active provider scoped to active_convo_id so parallel subagents match their exact turn's provider family
     set_active_turn_provider(active_provider, thread_id=active_convo_id)
 
+    # Generate a correlation ID (`llm_<8-hex>`) grouping this LLM round-trip across llm_call -> info -> llm_thinking -> llm_response
+    llm_call_id = f"llm_{uuid.uuid4().hex[:8]}"
     # Resolve `get_chat_model(tier=requested_tier)` dynamically on each turn so UI model switches and `.env` edits apply immediately
     call_manifest, call_summary = build_llm_call_manifest(
         messages=messages_for_llm,
@@ -131,6 +133,7 @@ def call_model(state: NexusAgentState, config: RunnableConfig | None = None) -> 
     )
     nexus_tracer.llm_call(
         metadata={
+            "llm_call_id": llm_call_id,
             "model_tier": effective_tier,
             "model_name": active_model_name,
             "context_manifest": call_manifest,
@@ -191,22 +194,33 @@ def call_model(state: NexusAgentState, config: RunnableConfig | None = None) -> 
         raise InterruptedError(f"Turn execution for thread '{active_thread_id}' stopped by user.")
 
     # Log input tokens, cached prompt tokens (`cache_read`), output tokens, and estimated cost to console and SSE trace bus
-    _log_token_usage(nexus_tracer, response, model_name=active_model_name, tier=effective_tier)
+    _log_token_usage(
+        nexus_tracer,
+        response,
+        model_name=active_model_name,
+        tier=effective_tier,
+        llm_call_id=llm_call_id,
+    )
 
     # Emit visible model thinking/reasoning summary (when returned by Gemini/Anthropic) before tool calls or final text
     thinking_text = extract_message_thinking(response)
     if thinking_text:
         nexus_tracer.llm_thinking(
             thinking_text,
-            metadata={"model_tier": effective_tier, "model_name": active_model_name},
+            metadata={
+                "llm_call_id": llm_call_id,
+                "model_tier": effective_tier,
+                "model_name": active_model_name,
+            },
         )
 
-    # Refresh HITL execution provenance so any tool calls executed next by `traced_tool_node` record exact session/agent metadata
+    # Refresh HITL execution provenance so any tool calls executed next by `traced_tool_node` record exact session/agent/run metadata
     set_hitl_execution_context(
         conversation_id=active_convo_id,
         thread_id=active_thread_id,
         agent_id="nexus",
-        agent_role=f"Commander ({effective_tier})",
+        agent_role=f"Head Agent ({effective_tier})",
+        run_id=get_trace_run_id(),
     )
 
     # 3. Emit trace telemetry for either tool invocations or final conversational text
@@ -214,11 +228,17 @@ def call_model(state: NexusAgentState, config: RunnableConfig | None = None) -> 
         # If the LLM emitted reasoning/text alongside its tool calls, emit that text first so no thought is hidden
         intermediate_text = extract_message_text(response).strip()
         if intermediate_text:
-            nexus_tracer.llm_response(intermediate_text, metadata={"intermediate": True})
+            nexus_tracer.llm_response(
+                intermediate_text,
+                metadata={"intermediate": True, "llm_call_id": llm_call_id},
+            )
         for tc in response.tool_calls:
             nexus_tracer.tool_call(tc.get("name", "unknown"), tc.get("args", {}), call_id=tc.get("id"))
     else:
-        nexus_tracer.llm_response(extract_message_text(response))
+        nexus_tracer.llm_response(
+            extract_message_text(response),
+            metadata={"llm_call_id": llm_call_id},
+        )
 
     return {"messages": [response]}
 

@@ -8,7 +8,7 @@ Covers:
 4. `stdio` JSON-RPC safety (`NEXUS_STDIO_MCP=1` routes Loguru to `stderr`, tool `print()` stays off `stdout`).
 5. `mcp.call_tool(...)` and `mcp.read_resource("nexus://instructions/master")` execution.
 6. Unit tests for newly promoted tools (`read_webpage`, `get_youtube_transcript`, `modify_emails`,
-   `trash_emails`, `create_email_draft`, `render_resume_documents`, `ingest_phone_chat`, `export_agent_conversation`).
+   `trash_emails`, `create_email_draft`, `send_self_email`, `render_resume_documents`, `ingest_phone_chat`, `export_agent_conversation`).
 """
 import asyncio
 import importlib.util
@@ -31,13 +31,13 @@ from nexus.shared_tools import shared as shared_mod
 
 
 def test_unified_mcp_and_agent_tool_parity() -> None:
-    """`FastMCP` and `NexusAgent` (`TOOLS`) expose the exact same 32 tools, with legacy splits removed."""
+    """`FastMCP` and `NexusAgent` (`TOOLS`) expose the exact same 33 tools, with legacy splits removed."""
     agent_names = [t.name for t in TOOLS]
     mcp_tools = mcp._tool_manager.list_tools()
     mcp_names = [t.name for t in mcp_tools]
 
-    assert len(CORE_TOOLS) == 31
-    assert len(TOOLS) == 32
+    assert len(CORE_TOOLS) == 32
+    assert len(TOOLS) == 33
     assert agent_names == mcp_names
 
     # Retired tools/modules must not exist
@@ -53,6 +53,7 @@ def test_unified_mcp_and_agent_tool_parity() -> None:
         "modify_emails",
         "trash_emails",
         "create_email_draft",
+        "send_self_email",
         "render_resume_documents",
         "ingest_phone_chat",
         "export_agent_conversation",
@@ -62,22 +63,26 @@ def test_unified_mcp_and_agent_tool_parity() -> None:
 
 
 def test_slimmed_tool_descriptions_budget() -> None:
-    """All 32 unified tool descriptions stay compact (< 20,000 chars) after docstring slimming."""
+    """All 33 unified tool descriptions stay compact (< 20,000 chars) after docstring slimming."""
     total_desc_chars = sum(len(t.description) for t in TOOLS)
     assert total_desc_chars < 20_000
 
 
 def test_mcp_stdio_safety_and_resource(monkeypatch: pytest.MonkeyPatch) -> None:
-    """MCP wrappers redirect stray `print()` to stderr, route Loguru off stdout, and serve Master Instructions."""
+    """MCP wrappers redirect stray `print()` to stderr, route Loguru off stdout, honor session env, and serve Master Instructions."""
     from mcp.server.fastmcp import FastMCP
+    from nexus.core.hitl_queue import get_hitl_execution_context
+
+    assert "IDE agents with native filesystem tools" in (mcp.instructions or "")
 
     temp_mcp = FastMCP("test-stdio")
 
     @tool
     def noisy_tool(value: str) -> str:
-        """Test tool that prints to stdout."""
+        """Test tool that prints to stdout and inspects HITL execution context."""
         print("stray stdout noise")
-        return f"clean:{value}"
+        ctx = get_hitl_execution_context()
+        return f"clean:{value}:{ctx.get('conversation_id')}"
 
     _register_langchain_tool(temp_mcp, noisy_tool)
 
@@ -89,7 +94,13 @@ def test_mcp_stdio_safety_and_resource(monkeypatch: pytest.MonkeyPatch) -> None:
     result = asyncio.run(temp_mcp.call_tool("noisy_tool", {"value": "ok"}))
     assert captured_stdout.getvalue() == ""
     assert "stray stdout noise" in captured_stderr.getvalue()
-    assert "clean:ok" in str(result)
+    assert "clean:ok:mcp_session" in str(result)
+
+    # Verify NEXUS_CONVERSATION_ID overrides the generic "mcp_session" fallback cleanly
+    monkeypatch.setenv("NEXUS_CONVERSATION_ID", "agy-conv-42")
+    env_result = asyncio.run(temp_mcp.call_tool("noisy_tool", {"value": "scoped"}))
+    assert "clean:scoped:agy-conv-42" in str(env_result)
+    monkeypatch.delenv("NEXUS_CONVERSATION_ID", raising=False)
 
     # Verify NEXUS_STDIO_MCP=1 switches Loguru console sink to stderr without crashing
     monkeypatch.setenv("NEXUS_STDIO_MCP", "1")
@@ -127,6 +138,18 @@ def test_promoted_gmail_mutation_and_draft_tools(monkeypatch: pytest.MonkeyPatch
         "create_draft",
         lambda **kwargs: {"account": kwargs["account"], "draft_id": "d1", "message_id": "m1", "thread_id": "t1"},
     )
+    monkeypatch.setattr(
+        gmail_engine,
+        "send_self_email",
+        lambda **kwargs: {
+            "account": "williamvolodarsky@gmail.com",
+            "to": "williamvolodarsky@gmail.com",
+            "subject": kwargs["subject"],
+            "message_id": "m_self_1",
+            "thread_id": "t_self_1",
+            "format": "html+text" if kwargs.get("render_markdown", True) else "text",
+        },
+    )
 
     mod_res = json.loads(
         shared_mod.modify_emails.invoke(
@@ -146,6 +169,15 @@ def test_promoted_gmail_mutation_and_draft_tools(monkeypatch: pytest.MonkeyPatch
         )
     )
     assert draft_res["draft_id"] == "d1"
+
+    self_res = json.loads(
+        shared_mod.send_self_email.invoke(
+            {"subject": "Radar", "body": "| A |\n|---|\n| B |", "render_markdown": True}
+        )
+    )
+    assert self_res["to"] == "williamvolodarsky@gmail.com"
+    assert self_res["message_id"] == "m_self_1"
+    assert self_res["format"] == "html+text"
 
 
 def test_promoted_resume_adb_and_export_tools(

@@ -47,6 +47,7 @@ export const RETIRED_MODEL_REPLACEMENTS: Record<string, string> = {
   "claude-opus-4.5": "claude-opus-5-5",
   "gemini-4-hydrogen": "medium",
   "gemini-4-argon": "strong",
+  "gemini-3.8-flash": "low",
 };
 
 // Local calendar cutoff for Gemini 4 Argon promotional pricing expiry (2026-12-01)
@@ -54,6 +55,13 @@ const ARGON_PROMO_END_MS = new Date(2026, 11, 1).getTime();
 
 function isArgonStandardPricingActive(): boolean {
   return Date.now() >= ARGON_PROMO_END_MS;
+}
+
+// Local calendar cutoff for legacy Gemini 3.8 Flash promotional pricing expiry (2027-01-01)
+const FLASH_38_PROMO_END_MS = new Date(2027, 0, 1).getTime();
+
+function isFlash38StandardPricingActive(): boolean {
+  return Date.now() >= FLASH_38_PROMO_END_MS;
 }
 
 // LocalStorage key for preserving unsubmitted chat prompt drafts across Nexus tab navigation and reloads (legacy single-draft key)
@@ -149,6 +157,23 @@ export const CHAT_INPUT_COLLAPSED_KEY = "nexus_chat_input_collapsed";
 // Immediate fallback catalog rendered before GET /api/agents/models resolves (mirrors `constants.py` & `cost.py`)
 export const FALLBACK_MODELS: ModelOption[] = [
   {
+    id: "ultra",
+    tier: "ultra",
+    provider: "gemini",
+    model_name: "gemini-4-carbon",
+    label: "Gemini 4 Carbon",
+    short_label: "Carbon",
+    description:
+      "Sustained frontier reasoning, complex architecture, and deep verification loops.",
+    pricing: {
+      input_per_m: 4.0,
+      output_per_m: 20.0,
+      cached_per_m: 0.2,
+      summary: "$4 / $20",
+      note: null,
+    },
+  },
+  {
     id: "strong",
     tier: "strong",
     provider: "gemini",
@@ -186,17 +211,34 @@ export const FALLBACK_MODELS: ModelOption[] = [
     id: "low",
     tier: "low",
     provider: "gemini",
-    model_name: "gemini-3.8-flash",
-    label: "Gemini 3.8 Flash",
-    short_label: "Flash",
+    model_name: "gemini-3.5-flash-lite",
+    label: "Gemini 3.5 Flash-Lite",
+    short_label: "Flash-Lite",
     description:
-      "Quick lookups, routine summaries, and fast multimodal tasks on Gemini.",
+      "Ultra-fast, low-cost lookups, routine summaries, and multimodal extraction.",
     pricing: {
-      input_per_m: 0.75,
-      output_per_m: 3.75,
-      cached_per_m: 0.075,
-      summary: "$0.75 / $3.75",
-      note: "$1.50/$7.50 Jan 1",
+      input_per_m: 0.3,
+      output_per_m: 2.5,
+      cached_per_m: 0.03,
+      summary: "$0.30 / $2.50",
+      note: null,
+    },
+  },
+  {
+    id: "claude-fable-5-2",
+    tier: "ultra",
+    provider: "anthropic",
+    model_name: "claude-fable-5-2",
+    label: "Claude Fable 5.2",
+    short_label: "Fable 5.2",
+    description:
+      "Maximum-depth autonomous reasoning, long-horizon engineering, and hard research.",
+    pricing: {
+      input_per_m: 8.0,
+      output_per_m: 40.0,
+      cached_per_m: 0.2,
+      summary: "$8 / $40",
+      note: null,
     },
   },
   {
@@ -253,8 +295,8 @@ export const FALLBACK_MODELS: ModelOption[] = [
 ];
 
 // RunModelRef: lightweight metadata describing an active or fallback turn's model selection
-// - tier: normalized capability tier ("strong" | "medium" | "low") or dropdown option ID (e.g. "claude-haiku-5-5")
-// - name: concrete backend model identifier (e.g. "claude-haiku-5-5", "gemini-3.8-flash")
+// - tier: normalized capability tier ("ultra" | "strong" | "medium" | "low") or dropdown option ID (e.g. "claude-haiku-5-5")
+// - name: concrete backend model identifier (e.g. "claude-haiku-5-5", "gemini-3.5-flash-lite")
 // - label: optional server-formatted display label (e.g. "Fast · claude-haiku-5-5")
 export interface RunModelRef {
   tier?: string | null;
@@ -387,10 +429,13 @@ export function resolveLiveModelLabel(
 // Human-readable display labels for retired or non-catalog model identifiers stored in historical message records
 const LEGACY_MODEL_LABELS: Record<string, string> = {
   "gemini-4-argon": "Gemini 4 Argon",
+  "gemini-3.8-flash": "Gemini 3.8 Flash",
   "claude-opus-4-5": "Claude Opus 4.5",
   "claude-sonnet-4-5": "Claude Sonnet 4.5",
+  "gpt-6-astra": "GPT-6 Astra",
   "gpt-5.6-sol": "GPT-5.6 Sol",
   "gpt-5.6-terra": "GPT-5.6 Terra",
+  "gpt-6-luna": "GPT-6 Luna",
   "gpt-5.4-mini": "GPT-5.4 Mini",
 };
 
@@ -522,17 +567,27 @@ export function extractTurnCost(
   // Calculate from accumulated tokens if explicit cost wasn't logged in legacy trace
   if (totalIn > 0 || totalOut > 0) {
     const lowerName = (modelName || "").toLowerCase();
+    const isFable = lowerName.includes("fable");
     const isOpus45 = lowerName.includes("opus-4") || lowerName.includes("opus 4");
     const isOpus = lowerName.includes("opus");
     const isSonnet45 = lowerName.includes("sonnet-4") || lowerName.includes("sonnet 4");
     const isSonnet = lowerName.includes("sonnet");
     const isHaiku = lowerName.includes("haiku");
-    // Default active "low" tier to Gemini 3.8 Flash ($0.75/$0.075/$3.75), "medium" to Hydrogen ($1.50/$0.075/$7.50),
-    // and "strong" to Neon ($3/$0.15/$15), while preserving legacy Argon rates (promo $2/$0.10/$10 before Dec 1, 2026; standard $4/$0.20/$20 starting Dec 1).
+    // Default active "low" tier to Gemini 3.5 Flash-Lite ($0.30/$0.03/$2.50), "medium" to Hydrogen ($1.50/$0.075/$7.50),
+    // "strong" to Neon ($3/$0.15/$15), and "ultra" to Carbon ($4/$0.20/$20), while preserving legacy 3.8 Flash and Argon rates.
+    const isCarbon =
+      lowerName.includes("carbon") ||
+      (!lowerName && modelTier === "ultra");
     const isHydrogen =
       lowerName.includes("hydrogen") ||
       (!lowerName && modelTier === "medium");
-    const isFlash = lowerName.includes("flash") || (modelTier === "low" && !isHydrogen && !isSonnet && !isOpus && !isHaiku);
+    const isFlash38 =
+      lowerName.includes("3.8-flash") || lowerName.includes("3-8-flash");
+    const isFlashLite =
+      !isFlash38 &&
+      (lowerName.includes("flash-lite") ||
+        lowerName.includes("flash") ||
+        (modelTier === "low" && !isHydrogen && !isSonnet && !isOpus && !isFable && !isHaiku));
     const isArgon = lowerName.includes("argon");
 
     // Claude Haiku 5.5 steps up 5x above 100k input tokens ($0.10/$0.01/$0.50 -> $0.50/$0.05/$2.50)
@@ -543,11 +598,14 @@ export function extractTurnCost(
     const argonInRate = isArgonStandardPricingActive() ? 4.00 : 2.00;
     const argonCachedRate = isArgonStandardPricingActive() ? 0.20 : 0.10;
     const argonOutRate = isArgonStandardPricingActive() ? 20.00 : 10.00;
+    const flash38InRate = isFlash38StandardPricingActive() ? 1.50 : 0.75;
+    const flash38CachedRate = isFlash38StandardPricingActive() ? 0.15 : 0.075;
+    const flash38OutRate = isFlash38StandardPricingActive() ? 7.50 : 3.75;
 
     // Resolve per-million-token pricing across Anthropic Claude and Google Gemini model families (defaulting Strong fallback to Gemini 4 Neon $3/$0.15/$15)
-    const inRate = isOpus45 ? 5.00 : isOpus ? 4.00 : isSonnet45 ? 3.00 : isSonnet ? 2.00 : isHaiku ? haikuInRate : isFlash ? 0.75 : isHydrogen ? 1.50 : isArgon ? argonInRate : 3.00;
-    const cachedRate = isOpus45 ? 0.50 : isOpus ? 0.20 : isSonnet45 ? 0.30 : isSonnet ? 0.10 : isHaiku ? haikuCachedRate : isFlash ? 0.075 : isHydrogen ? 0.075 : isArgon ? argonCachedRate : 0.15;
-    const outRate = isOpus45 ? 25.00 : isOpus ? 20.00 : isSonnet45 ? 15.00 : isSonnet ? 10.00 : isHaiku ? haikuOutRate : isFlash ? 3.75 : isHydrogen ? 7.50 : isArgon ? argonOutRate : 15.00;
+    const inRate = isFable ? 8.00 : isOpus45 ? 5.00 : isOpus ? 4.00 : isSonnet45 ? 3.00 : isSonnet ? 2.00 : isHaiku ? haikuInRate : isFlash38 ? flash38InRate : isFlashLite ? 0.30 : isHydrogen ? 1.50 : isCarbon ? 4.00 : isArgon ? argonInRate : 3.00;
+    const cachedRate = isFable ? 0.20 : isOpus45 ? 0.50 : isOpus ? 0.20 : isSonnet45 ? 0.30 : isSonnet ? 0.10 : isHaiku ? haikuCachedRate : isFlash38 ? flash38CachedRate : isFlashLite ? 0.03 : isHydrogen ? 0.075 : isCarbon ? 0.20 : isArgon ? argonCachedRate : 0.15;
+    const outRate = isFable ? 40.00 : isOpus45 ? 25.00 : isOpus ? 20.00 : isSonnet45 ? 15.00 : isSonnet ? 10.00 : isHaiku ? haikuOutRate : isFlash38 ? flash38OutRate : isFlashLite ? 2.50 : isHydrogen ? 7.50 : isCarbon ? 20.00 : isArgon ? argonOutRate : 15.00;
 
     const uncachedIn = Math.max(0, totalIn - totalCached);
     const cost = ((uncachedIn * inRate) + (totalCached * cachedRate) + (totalOut * outRate)) / 1000000;
@@ -594,60 +652,28 @@ export function mapHistoryEntriesToMessages(history: ChatHistoryEntry[]): Messag
 }
 
 /**
- * Formats a UUID or numeric database ID for compact display inside menu items.
- * - id: string | number — Full conversation UUID or numeric SQLite message ID.
- * - maxLen: number — Maximum character prefix before appending an ellipsis (`…`).
- * - Returns: Unchanged string if `<= maxLen`, otherwise `<prefix>…`.
+ * Formats a UUID, numeric database ID, or composite thread ID (`<uuid>:<suffix>`) for compact display.
+ * When a colon suffix is present (e.g. `"6419ce02-...:subagent-1"`), only the prefix is truncated while
+ * preserving `:${suffix}` so subagent origin remains legible (`"6419ce02…:subagent-1"`).
+ * - id: string | number — Full conversation UUID, numeric SQLite message ID, or composite thread ID.
+ * - maxLen: number — Maximum prefix length before appending an ellipsis (`…`).
+ * - Returns: Formatted compact string (`<prefix>…` or `<prefix>…:<suffix>` when longer than `maxLen`).
  */
 export function formatShortId(id: string | number, maxLen: number = 8): string {
   const raw = String(id);
+  const colonIdx = raw.indexOf(":");
+  if (colonIdx !== -1) {
+    // Split at the first colon only so suffixes like `:subagent-1` stay intact
+    const prefix = raw.slice(0, colonIdx);
+    const suffix = raw.slice(colonIdx + 1);
+    const shortPrefix = prefix.length <= maxLen ? prefix : `${prefix.slice(0, maxLen)}…`;
+    return `${shortPrefix}:${suffix}`;
+  }
   return raw.length <= maxLen ? raw : `${raw.slice(0, maxLen)}…`;
 }
 
-/**
- * Copies text to the system clipboard with a legacy `execCommand` fallback.
- * Why: `navigator.clipboard` requires a secure context (HTTPS or localhost), so plain HTTP
- * LAN / Tailscale sessions (`http://192.168.x.x:3000`, `http://100.x.x.x:3000`) fall back to an
- * offscreen `<textarea>` selection.
- * - text: string — Exact raw ID or text string to place on the clipboard.
- * - Returns: `Promise<boolean>` resolving to `true` if either copy strategy succeeded.
- */
-export async function copyTextToClipboard(text: string): Promise<boolean> {
-  // Primary path: modern async Clipboard API (`Promise<void>` on secure contexts)
-  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // Fall through to offscreen textarea fallback if permissions or origin checks fail
-    }
-  }
-
-  // Fallback path: mount an offscreen textarea outside viewport to copy without layout shift
-  if (typeof document === "undefined") return false;
-  const textarea = document.createElement("textarea");
-  textarea.value = text;
-  textarea.setAttribute("readonly", "");
-  textarea.style.position = "fixed";
-  textarea.style.top = "-9999px";
-  textarea.style.left = "-9999px";
-  textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
-
-  // Preserve previously focused element so keyboard focus is not stolen during copy
-  const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  try {
-    textarea.focus();
-    textarea.select();
-    textarea.setSelectionRange(0, textarea.value.length);
-    return document.execCommand("copy");
-  } catch {
-    return false;
-  } finally {
-    document.body.removeChild(textarea);
-    activeEl?.focus();
-  }
-}
+// Re-export shared clipboard helper from `@/lib/clipboard` so existing `@/components/chat` imports stay intact
+export { copyTextToClipboard } from "@/lib/clipboard";
 
 
 

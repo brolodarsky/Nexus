@@ -119,7 +119,7 @@ const MessageBranchTrigger = memo(function MessageBranchTrigger({
                   🔀 Full History Fork
                 </div>
                 <p className="text-[0.68rem] text-text-muted mt-0.5 leading-snug">
-                  Clones all messages up to this turn verbatim into a new parallel thread.
+                  Clones all messages up to this turn verbatim into a new parallel conversation.
                 </p>
               </button>
             </div>

@@ -21,6 +21,8 @@ import re
 import threading
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import nexus.core.hitl_queue as hitl_queue
+from nexus.adapters.bridge import clear_external_seen_reads, get_external_seen_reads
 from nexus.core.constants import IGNORE_DIRS
 from nexus.core.hitl_queue import get_hitl_execution_context, get_pending_for_file, get_pending_transactions
 from nexus.shared_tools import vault_reader
@@ -138,6 +140,12 @@ def clear_seen_instructions(scope_or_prefix: Optional[str] = None) -> None:
         ]
         for bk in matching_batches:
             del _BATCH_EMITTED_SECTIONS[bk]
+
+    # Clear persisted external-adapter read records alongside in-process state so test/session resets stay atomic.
+    try:
+        clear_external_seen_reads(scope_or_prefix, db_path=hitl_queue.DB_PATH)
+    except Exception:
+        pass
 
 
 def _normalize_rel_vault_path(path_str: str) -> str:
@@ -330,6 +338,35 @@ def _find_target_start_line(source_text: str, target_text: str) -> Optional[int]
     return None
 
 
+# Signature: `(scope_id: str, vault_path: Optional[Path] = None) -> None` syncs external IDE/CLI reads into `_SEEN_RULES`.
+def _hydrate_external_seen_reads(scope_id: str, vault_path: Optional[Path] = None) -> None:
+    """Hydrate `Vault/` reads recorded by external adapter hooks into this process's `_SEEN_RULES` ledger."""
+    try:
+        rows = get_external_seen_reads(scope_id, db_path=hitl_queue.DB_PATH)
+    except Exception:
+        return
+
+    for row in rows:
+        rel_path = str(row.get("rel_path") or "").strip()
+        if not rel_path:
+            continue
+        raw_text = read_raw_vault_text_with_hitl(rel_path, vault_path=vault_path)
+        # Invalidate automatically if the file changed on disk/HITL since the external agent read it.
+        if raw_text is None or _digest(raw_text) != row.get("content_digest"):
+            continue
+        s_line = int(row.get("start_line") or 0) or None
+        e_line = int(row.get("end_line") or 0) or None
+        # `prehydrated=True` marks the read as seen prior to any active batch so first MCP writes pass cleanly.
+        record_read_instructions(
+            rel_path,
+            raw_text,
+            start_line=s_line,
+            end_line=e_line,
+            prehydrated=True,
+            scope_id=scope_id,
+        )
+
+
 # `working_base: Optional[str]` is the unbannered baseline note text (`None` for brand-new `create_file`).
 # `target_text: Optional[str]` is the contiguous `target` snippet passed to `modify_file` (`None` for `create_file`).
 # `target_line_1idx: Optional[int]` supplies an already-disambiguated 1-indexed line (e.g. from `section_heading`).
@@ -354,6 +391,9 @@ def check_write_instruction_gate(
     resolved_vault = _resolve_vault_root(vault_path)
     effective_scope = (scope_id or "").strip() or get_active_instruction_scope_id()
     current_batch_id = get_instruction_batch_id()
+
+    # Sync any native IDE/CLI Vault reads recorded by the External Agent Adapter before checking `_SEEN_RULES`.
+    _hydrate_external_seen_reads(effective_scope, vault_path=resolved_vault)
 
     # Phase 1: Collect candidate rules from disk/HITL before acquiring `_SEEN_RULES_LOCK`.
     candidate_sections: List[Tuple[str, Tuple[str, str, str], str]] = []

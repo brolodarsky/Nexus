@@ -141,11 +141,11 @@ def _infer_message_provider(msg: BaseMessage) -> Optional[str]:
     # 2. Fallback to model name substrings when older checkpoints omitted `model_provider`
     model_name = str(rm.get("model_name") or rm.get("model") or "").strip().lower()
     if model_name:
-        if any(tok in model_name for tok in ("gemini", "neon", "argon", "hydrogen")):
+        if any(tok in model_name for tok in ("gemini", "carbon", "neon", "argon", "hydrogen", "flash")):
             return "gemini"
-        if any(tok in model_name for tok in ("claude", "opus", "sonnet", "haiku")):
+        if any(tok in model_name for tok in ("claude", "fable", "opus", "sonnet", "haiku")):
             return "anthropic"
-        if any(tok in model_name for tok in ("gpt", "o1", "o3", "o4")):
+        if any(tok in model_name for tok in ("gpt", "astra", "luna", "sol", "terra", "o1", "o3", "o4")):
             return "openai"
 
     # 3. Structural marker fallback for checkpoints lacking `response_metadata`

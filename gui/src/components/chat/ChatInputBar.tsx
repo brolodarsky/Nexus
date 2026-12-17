@@ -12,6 +12,7 @@
 import { useState, useEffect, useRef, memo } from "react";
 import type { ModelOption } from "@/lib/api";
 import { uploadImage, resolveImageUrl } from "@/lib/api";
+import { inferCodeLanguage } from "@/components/MarkdownMessage";
 import ModelSelectorDropdown from "./ModelSelectorDropdown";
 
 // Height bounds (in pixels) for the auto-expanding multiline chat textarea
@@ -26,6 +27,47 @@ function syncTextareaHeight(el: HTMLTextAreaElement | null): void {
   el.style.height = "auto";
   const nextHeight = Math.min(Math.max(el.scrollHeight, MIN_TEXTAREA_HEIGHT), MAX_TEXTAREA_HEIGHT);
   el.style.height = `${nextHeight}px`;
+}
+
+/**
+ * insertCodeFenceAtSelection: Pure helper that inserts an empty fenced code block at the caret
+ * (placing the cursor on the inner line) or wraps the active selection in a language-tagged fence.
+ */
+export function insertCodeFenceAtSelection(
+  value: string,
+  selectionStart: number,
+  selectionEnd: number,
+  detectedLang = ""
+): { nextValue: string; nextCursor: number } {
+  const start = Math.max(0, Math.min(selectionStart, value.length));
+  const end = Math.max(start, Math.min(selectionEnd, value.length));
+  const before = value.slice(0, start);
+  const selected = value.slice(start, end);
+  const after = value.slice(end);
+
+  // Separate new fence cleanly from surrounding prose without stacking redundant blank lines
+  const prefix = before.length === 0 || before.endsWith("\n\n") ? "" : before.endsWith("\n") ? "\n" : "\n\n";
+  const suffix = after.length === 0 || after.startsWith("\n") ? "" : "\n";
+
+  // Pick a fence length longer than any triple-backtick sequence inside the wrapped text
+  const backtickRuns = selected.match(/`{3,}/g) ?? [];
+  const maxBackticks = backtickRuns.reduce((max, run) => Math.max(max, run.length), 2);
+  const fence = "`".repeat(maxBackticks + 1);
+
+  const trimmedSelection = selected.replace(/^\r?\n+|\r?\n+$/g, "");
+  if (start === end || trimmedSelection === "") {
+    const block = `${prefix}${fence}\n\n${fence}${suffix}`;
+    const nextValue = `${before}${block}${after}`;
+    const nextCursor = before.length + prefix.length + fence.length + 1;
+    return { nextValue, nextCursor };
+  }
+
+  const lang = detectedLang.trim();
+  const openFence = `${fence}${lang}`;
+  const block = `${prefix}${openFence}\n${trimmedSelection}\n${fence}${suffix}`;
+  const nextValue = `${before}${block}${after}`;
+  const nextCursor = before.length + prefix.length + openFence.length + 1 + trimmedSelection.length + 1 + fence.length;
+  return { nextValue, nextCursor };
 }
 
 // ChatInputBarProps: defines controlled/synchronized input state, model options, and event handlers for the chat composer
@@ -199,10 +241,39 @@ const ChatInputBar = memo(function ChatInputBar({
     onChangeInput(nextValue);
   };
 
+  // Inserts an empty code fence at the caret or wraps the active textarea selection in a tagged code block
+  const handleInsertCodeBlock = () => {
+    if (loading) return;
+    const el = inputRef.current;
+    const selStart = el?.selectionStart ?? localInput.length;
+    const selEnd = el?.selectionEnd ?? localInput.length;
+    const selectedSlice = localInput.slice(Math.min(selStart, selEnd), Math.max(selStart, selEnd));
+    const detectedLang = selectedSlice.trim() ? inferCodeLanguage(selectedSlice.split(/\r?\n/)) : "";
+
+    const { nextValue, nextCursor } = insertCodeFenceAtSelection(localInput, selStart, selEnd, detectedLang);
+    setLocalInput(nextValue);
+    onChangeInput(nextValue);
+
+    // Restore focus, caret position, and auto-expanded height after React flushes the controlled value
+    requestAnimationFrame(() => {
+      const target = inputRef.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(nextCursor, nextCursor);
+      syncTextareaHeight(target);
+    });
+  };
+
   // Keyboard shortcut handler for multiline chat textarea:
   // - Enter (without Shift) triggers immediate submission if prompt text or pending images exist
   // - Shift+Enter inserts a newline, allowing the user to type structured multi-paragraph prompts
+  // - Ctrl+Alt+C / Cmd+Alt+C inserts or wraps selection in a fenced code block
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && e.altKey && e.key.toLowerCase() === "c") {
+      e.preventDefault();
+      handleInsertCodeBlock();
+      return;
+    }
     if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       const hasContent = Boolean(localInput.trim()) || pendingImages.length > 0;
@@ -214,7 +285,8 @@ const ChatInputBar = memo(function ChatInputBar({
 
   const selectedModelOpt =
     modelOptions.find((m) => m.id === selectedModelTier) ?? modelOptions[0];
-  const isStrongSelected = selectedModelOpt?.tier === "strong";
+  const isBoostEligible = selectedModelOpt?.tier === "strong" || selectedModelOpt?.tier === "ultra";
+  const tierDisplayLabel = selectedModelOpt?.tier === "ultra" ? "Ultra" : "Strong";
 
   // Render compact collapsed bottom rail if minimized by the user
   if (isCollapsed) {
@@ -417,16 +489,16 @@ const ChatInputBar = memo(function ChatInputBar({
               onSelect={onSelectModelTier}
             />
 
-            {/* Single-Turn Strong Boost toggle (`C3`): prevents sticky expensive Strong/Opus spend across follow-up turns */}
-            {isStrongSelected && onToggleSingleTurnBoost && (
+            {/* Single-Turn Strong/Ultra Boost toggle (`C3`): prevents sticky expensive Strong/Ultra spend across follow-up turns */}
+            {isBoostEligible && onToggleSingleTurnBoost && (
               <button
                 type="button"
                 disabled={loading}
                 onClick={onToggleSingleTurnBoost}
                 title={
                   singleTurnBoost
-                    ? `1× Boost active: automatically reverts to ${revertModelLabel ?? "default fast model"} after this turn. Click to pin Strong for this thread.`
-                    : `Strong tier pinned (${selectedModelOpt?.pricing?.summary ?? "high cost"} per 1M). Click to enable 1× Boost auto-revert after one turn.`
+                    ? `1× Boost active: automatically reverts to ${revertModelLabel ?? "default fast model"} after this turn. Click to pin ${tierDisplayLabel} for this conversation.`
+                    : `${tierDisplayLabel} tier pinned (${selectedModelOpt?.pricing?.summary ?? "high cost"} per 1M). Click to enable 1× Boost auto-revert after one turn.`
                 }
                 className={`px-2 py-1 rounded-lg text-[0.7rem] font-medium border transition-colors shrink-0 disabled:opacity-50 ${
                   singleTurnBoost
@@ -436,12 +508,36 @@ const ChatInputBar = memo(function ChatInputBar({
               >
                 {singleTurnBoost
                   ? `⚡ 1× Boost → ${revertModelLabel ?? "Medium"}`
-                  : `📌 Sticky Strong${selectedModelOpt?.pricing?.summary ? ` (${selectedModelOpt.pricing.summary})` : ""}`}
+                  : `📌 Sticky ${tierDisplayLabel}${selectedModelOpt?.pricing?.summary ? ` (${selectedModelOpt.pricing.summary})` : ""}`}
               </button>
             )}
           </div>
 
           <div className="flex items-center gap-2 ml-auto shrink-0">
+            {/* Insert / Wrap Code Block button (`onMouseDown` prevents blurring textarea so selection stays intact) */}
+            <button
+              type="button"
+              disabled={loading}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handleInsertCodeBlock}
+              title="Insert or wrap selection in a code block (Ctrl+Alt+C)"
+              aria-label="Insert code block"
+              className="flex items-center justify-center w-10 h-10 md:w-9 md:h-9 rounded-xl text-text-muted hover:text-accent-cyan hover:bg-accent-cyan/10 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                className="w-4 h-4"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={2}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <polyline points="16 18 22 12 16 6" />
+                <polyline points="8 6 2 12 8 18" />
+              </svg>
+            </button>
+
             {/* Hidden file input invoked by the paperclip attachment button */}
             <input
               ref={fileInputRef}

@@ -65,6 +65,7 @@ from nexus.shared_tools.shared import (
     render_resume_documents,
     search_vault,
     search_web,
+    send_self_email,
     send_telegram_notification,
     spawn_conversation,
     transcribe_media,
@@ -268,6 +269,7 @@ CORE_TOOLS = [
     modify_emails,
     trash_emails,
     create_email_draft,
+    send_self_email,
     get_calendar_schedule,
     create_calendar_event,
     update_calendar_event,
@@ -380,6 +382,7 @@ def _log_token_usage(
     ai_msg: BaseMessage,
     model_name: Optional[str] = None,
     tier: Optional[str] = None,
+    llm_call_id: Optional[str] = None,
 ) -> dict[str, Any]:
     """Extracts and logs prompt token counts, cached token hits (`cache_read`), output tokens, and estimated USD cost from an AIMessage."""
     usage = getattr(ai_msg, "usage_metadata", None)
@@ -412,6 +415,8 @@ def _log_token_usage(
             "model_name": model_name,
             "model_tier": tier,
         }
+        if llm_call_id:
+            info_data["llm_call_id"] = llm_call_id
         if reasoning_tok > 0:
             info_data["reasoning_tokens"] = reasoning_tok
         tracer.info(

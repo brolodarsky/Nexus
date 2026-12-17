@@ -11,67 +11,73 @@
 
 const fs = require("fs");
 const path = require("path");
+const vm = require("vm");
 
-const bgPath = path.resolve(__dirname, "../src/nexus/shared_tools/browser_extension/background.js");
-if (!fs.existsSync(bgPath)) {
-  console.error("background.js not found at " + bgPath);
-  process.exit(1);
+const extDir = path.resolve(__dirname, "../src/nexus/shared_tools/browser_extension");
+const bgPath = path.join(extDir, "background.js");
+const domExtractorPath = path.join(extDir, "dom_extractor.js");
+const tabActionsPath = path.join(extDir, "tab_actions.js");
+const formFillerPath = path.join(extDir, "form_filler.js");
+
+for (const reqFile of [bgPath, domExtractorPath, tabActionsPath, formFillerPath]) {
+  if (!fs.existsSync(reqFile)) {
+    console.error("Browser extension file not found at " + reqFile);
+    process.exit(1);
+  }
 }
 
-const bgCode = fs.readFileSync(bgPath, "utf-8");
-const startIdx = bgCode.indexOf("function extractTabMarkdownReadOnly(");
-const endIdx = bgCode.indexOf("async function handleReadTabs(");
+const { extractTabMarkdownReadOnly } = require(domExtractorPath);
+const { clickElementByRefInFrame, scrollTabViewportInFrame } = require(tabActionsPath);
+const { fillFormFieldsInFrame } = require(formFillerPath);
+const {
+  BRIDGE_VERSION,
+  MAX_CLOSE_TABS,
+  getOrCreateProfileIdentity,
+  setProfileLabel,
+  handleListTabs,
+  handleCloseTabs,
+  handleReadTabs,
+} = require(bgPath);
 
-if (startIdx === -1 || endIdx === -1) {
-  console.error("Could not locate extractTabMarkdownReadOnly in background.js");
-  process.exit(1);
-}
-
-const funcCode = bgCode.slice(startIdx, endIdx).trim();
-
-const fillStartIdx = bgCode.indexOf("function fillFormFieldsInFrame(");
-const fillEndIdx = bgCode.indexOf("async function handleFillForm(");
-if (fillStartIdx === -1 || fillEndIdx === -1) {
-  console.error("Could not locate fillFormFieldsInFrame in background.js");
-  process.exit(1);
-}
-const fillFuncCode = bgCode.slice(fillStartIdx, fillEndIdx).trim();
-
-const closeStartIdx = bgCode.indexOf("async function handleCloseTabs(");
-if (closeStartIdx === -1 || closeStartIdx > fillStartIdx) {
-  console.error("Could not locate handleCloseTabs in background.js");
-  process.exit(1);
-}
-const closeFuncCode = bgCode.slice(closeStartIdx, fillStartIdx).trim();
-const versionMatch = bgCode.match(/const BRIDGE_VERSION\s*=\s*"([^"]+)"/);
-const maxCloseMatch = bgCode.match(/const MAX_CLOSE_TABS\s*=\s*(\d+)/);
-if (!versionMatch || !maxCloseMatch) {
-  console.error("Could not locate BRIDGE_VERSION or MAX_CLOSE_TABS in background.js");
-  process.exit(1);
-}
-const closeEnvHeader = `const BRIDGE_VERSION = ${JSON.stringify(versionMatch[1])}; const MAX_CLOSE_TABS = ${Number(maxCloseMatch[1])};`;
+// Bind imported functions for tests below
+const evalFunc = extractTabMarkdownReadOnly;
+const evalFillFunc = fillFormFieldsInFrame;
+const evalCloseTabs = handleCloseTabs;
+const evalClick = clickElementByRefInFrame;
+const evalScroll = scrollTabViewportInFrame;
 
 // Lightweight Mock DOM for Node.js
 class MockNode {
   constructor(tag, attrs = {}, text = "") {
     this.tagName = tag.toUpperCase();
-    this.nodeType = 1;
+    this.nodeType = attrs.nodeType || 1;
     this.attrs = { ...attrs };
     this.className = attrs.class || "";
     this.id = attrs.id || "";
+    this.host = attrs.host || null;
     this.children = [];
     this.parentElement = null;
+    this.parentNode = null;
     this.shadowRoot = null;
     this._text = text;
     this._dispatchedEvents = [];
+    this._dispatchedEventObjects = [];
     this.style = attrs.style && typeof attrs.style === "object" ? { ...attrs.style } : {};
     if (attrs.value !== undefined) this.value = String(attrs.value);
-    if (attrs.checked !== undefined) this.checked = Boolean(attrs.checked);
-    if (attrs.selected !== undefined) this.selected = Boolean(attrs.selected);
-    if (attrs.required !== undefined) this.required = Boolean(attrs.required);
-    if (attrs.multiple !== undefined) this.multiple = Boolean(attrs.multiple);
-    if (attrs.disabled !== undefined) this.disabled = Boolean(attrs.disabled);
-    if (attrs.readOnly !== undefined) this.readOnly = Boolean(attrs.readOnly);
+    for (const boolAttr of ["checked", "selected", "required", "multiple", "disabled", "readOnly"]) {
+      if (attrs[boolAttr] !== undefined) {
+        this[boolAttr] = Boolean(attrs[boolAttr]);
+        if (!this[boolAttr]) {
+          delete this.attrs[boolAttr];
+        }
+      }
+    }
+    if (attrs.scrollTop !== undefined) this.scrollTop = Number(attrs.scrollTop);
+    if (attrs.scrollHeight !== undefined) this.scrollHeight = Number(attrs.scrollHeight);
+    if (attrs.clientHeight !== undefined) this.clientHeight = Number(attrs.clientHeight);
+    if (typeof attrs.checkVisibility === "function") {
+      this.checkVisibility = attrs.checkVisibility;
+    }
     if (attrs.rect && typeof attrs.rect === "object") {
       this.getBoundingClientRect = () => ({ ...attrs.rect });
     }
@@ -85,10 +91,50 @@ class MockNode {
   hasAttribute(name) { return name in this.attrs; }
   focus() {}
   dispatchEvent(evt) {
-    if (evt && evt.type) this._dispatchedEvents.push(evt.type);
+    if (evt && evt.type) {
+      this._dispatchedEvents.push(evt.type);
+      this._dispatchedEventObjects.push({
+        type: evt.type,
+        bubbles: Boolean(evt.bubbles),
+        composed: Boolean(evt.composed),
+      });
+      if (evt.bubbles) {
+        if (this.parentElement && typeof this.parentElement.dispatchEvent === "function") {
+          this.parentElement.dispatchEvent(evt);
+        } else if (this.parentNode && typeof this.parentNode.dispatchEvent === "function") {
+          this.parentNode.dispatchEvent(evt);
+        } else if (this.nodeType === 11 && this.host && evt.composed && typeof this.host.dispatchEvent === "function") {
+          this.host.dispatchEvent(evt);
+        }
+      }
+    }
     return true;
   }
+  attachShadow(opts = { mode: "open" }) {
+    if (opts && opts.mode === "closed") return null;
+    const sr = new MockNode("#shadow-root", { host: this, nodeType: 11 });
+    sr.getElementById = (id) => sr.querySelector(`#${id}`);
+    this.shadowRoot = sr;
+    return sr;
+  }
+  getRootNode(options = {}) {
+    let curr = this;
+    while (curr) {
+      if (!options.composed && curr.nodeType === 11 && curr.host) return curr;
+      if (curr.parentElement) {
+        curr = curr.parentElement;
+      } else if (curr.parentNode) {
+        curr = curr.parentNode;
+      } else if (options.composed && curr.host) {
+        curr = curr.host;
+      } else {
+        return curr;
+      }
+    }
+    return this;
+  }
   click() {
+    this._dispatchedEvents.push("click");
     const t = (this.getAttribute("type") || "").toLowerCase();
     if (this.tagName === "INPUT" && (t === "checkbox" || t === "radio")) {
       this.checked = t === "radio" ? true : !this.checked;
@@ -111,7 +157,8 @@ class MockNode {
     }
   }
   appendChild(child) {
-    child.parentElement = this;
+    child.parentElement = this.nodeType === 1 ? this : null;
+    child.parentNode = this;
     this.children.push(child);
     return child;
   }
@@ -142,7 +189,7 @@ class MockNode {
         idMatch = idParts.every(id => this.id === id.slice(1));
         s = s.replace(/#[\w-]+/g, "");
       }
-      const tagPart = s.match(/^[a-zA-Z0-9]+/);
+      const tagPart = s.match(/^[a-zA-Z0-9-]+/);
       if (tagPart) {
         tagMatch = this.tagName.toLowerCase() === tagPart[0].toLowerCase();
         s = s.slice(tagPart[0].length);
@@ -259,6 +306,14 @@ class MockTextNode {
     this.nodeValue = text;
     this.textContent = text;
     this.parentElement = null;
+    this.parentNode = null;
+  }
+  getRootNode(options = {}) {
+    return this.parentNode && typeof this.parentNode.getRootNode === "function"
+      ? this.parentNode.getRootNode(options)
+      : this.parentElement && typeof this.parentElement.getRootNode === "function"
+      ? this.parentElement.getRootNode(options)
+      : this;
   }
 }
 
@@ -317,8 +372,7 @@ body.appendChild(new MockNode("div", { role: "dialog", class: "cookie-consent-ba
 
 global.document = attachDocumentHelpers(root, "Senior AI Engineer Job", body);
 
-// Evaluate extractTabMarkdownReadOnly
-const evalFunc = new Function(`${funcCode}; return extractTabMarkdownReadOnly;`)();
+// Execute extractTabMarkdownReadOnly
 const result1 = evalFunc(20000);
 
 // Assertions on result 1
@@ -613,7 +667,6 @@ if (result9.markdown.includes("SuperSecret99!") || !result9.markdown.includes("(
 }
 
 // ── Test 10: includeRefs=true stamps data-nexus-ref on form controls (skipping password), reuses modal refs ──
-const evalFillFunc = new Function(`${fillFuncCode}; return fillFormFieldsInFrame;`)();
 const root10 = new MockNode("html");
 const body10 = root10.appendChild(new MockNode("body"));
 const main10 = body10.appendChild(new MockNode("main"));
@@ -767,8 +820,6 @@ if ("f0_999" in fillRes13) {
 }
 
 // ── Test 14: handleCloseTabs closes normal tabs, protects pinned by default, deduplicates, and handles missing IDs ──
-const evalCloseTabs = new Function(`${closeEnvHeader}\n${closeFuncCode}; return handleCloseTabs;`)();
-
 async function runCloseTabsTests() {
   const mockTabs = new Map([
     [101, { id: 101, title: "Docs Tab", url: "https://example.com/docs", pinned: false }],
@@ -838,7 +889,908 @@ async function runCloseTabsTests() {
 }
 
 runCloseTabsTests()
-  .then(() => {
+  .then(async () => {
+    // ── Test 17: Google Messages SPA Inbox + Active Thread + Attachments + Non-Submit Button Refs ──
+    const origHref = global.window.location.href;
+    global.window.location.href = "https://messages.google.com/web/conversations/CghGd93jDh0tWhIBMg";
+
+    const msgRoot = new MockNode("html");
+    const msgBody = msgRoot.appendChild(new MockNode("body"));
+
+    const navList = msgBody.appendChild(new MockNode("nav"));
+    const convList = navList.appendChild(new MockNode("mws-conversations-list"));
+    const conv1 = convList.appendChild(
+      new MockNode("mws-conversation-list-item", { "data-e2e-is-unread": "true" })
+    );
+    const conv1Anchor = conv1.appendChild(new MockNode("a", { href: "/web/conversations/CghGd93jDh0tWhIBMg" }));
+    conv1Anchor.appendChild(new MockNode("h2", { "data-e2e-conversation-name": "" }, "Kathleen McMahon"));
+    conv1Anchor.appendChild(new MockNode("mws-relative-timestamp", {}, "10:00 PM"));
+    conv1Anchor.appendChild(new MockNode("mws-conversation-snippet", {}, "Still no HBO"));
+
+    const conv2 = convList.appendChild(new MockNode("mws-conversation-list-item"));
+    const conv2Anchor = conv2.appendChild(new MockNode("a", { href: "/web/conversations/thread-2" }));
+    conv2Anchor.appendChild(new MockNode("h2", { "data-e2e-conversation-name": "" }, "Kanishk"));
+    conv2Anchor.appendChild(new MockNode("mws-relative-timestamp", {}, "Yesterday"));
+    conv2Anchor.appendChild(new MockNode("mws-conversation-snippet", {}, "Sounds good"));
+
+    const msgMain = msgBody.appendChild(
+      new MockNode("main", { scrollTop: 400, scrollHeight: 1200, clientHeight: 600, rect: { left: 0, width: 800 } })
+    );
+    msgMain.appendChild(new MockNode("h2", { "data-e2e-header-title": "" }, "Kathleen McMahon"));
+    const loadMoreBtn = msgMain.appendChild(new MockNode("button", { type: "button" }, "Load more messages"));
+
+    const threadWrap = msgMain.appendChild(
+      new MockNode("div", { scrollTop: 300, scrollHeight: 900, clientHeight: 450 })
+    );
+    threadWrap.appendChild(new MockNode("mws-tombstone", {}, "Today · 7:50 PM"));
+
+    const w1 = threadWrap.appendChild(
+      new MockNode("mws-message-wrapper", {
+        "aria-label": "Kathleen McMahon said: HBO still not working",
+        "is-outgoing": "false",
+      })
+    );
+    w1.appendChild(new MockNode("mws-text-message-part", {}, "HBO still not working"));
+    w1.appendChild(new MockNode("mws-absolute-timestamp", {}, "7:50 PM"));
+    const msgImg = w1.appendChild(
+      new MockNode("img", { src: "blob:https://messages.google.com/img-1", alt: "TV screen photo" })
+    );
+
+    const w2 = threadWrap.appendChild(
+      new MockNode("mws-message-wrapper", {
+        "aria-label": "You said: Try switching HDMI 2",
+        "is-outgoing": "true",
+      })
+    );
+    w2.appendChild(new MockNode("mws-text-message-part", {}, "Try switching HDMI 2"));
+    w2.appendChild(new MockNode("mws-absolute-timestamp", {}, "7:52 PM"));
+
+    const composeBox = msgMain.appendChild(
+      new MockNode("div", { contenteditable: "true", "aria-placeholder": "Text message" })
+    );
+    const sendBtn = msgMain.appendChild(
+      new MockNode("button", { type: "button", "data-e2e-send-text-button": "", "aria-label": "Send SMS" }, "Send")
+    );
+
+    global.document = attachDocumentHelpers(msgRoot, "Google Messages for web: Conversations", msgBody);
+    const res17 = evalFunc(20000, true);
+    if (!res17.markdown.includes("## Inbox Conversations (2 visible)")) {
+      throw new Error("Test 17 missing Inbox Conversations sidebar block");
+    }
+    if (!res17.markdown.includes("**[UNREAD]** [Kathleen McMahon](https://messages.google.com/web/conversations/CghGd93jDh0tWhIBMg)")) {
+      throw new Error(`Test 17 missing unread link with resolved URL: ${res17.markdown}`);
+    }
+    if (!res17.markdown.includes("**[Kathleen McMahon · 7:50 PM]:** HBO still not working")) {
+      throw new Error(`Test 17 missing incoming speaker attribution: ${res17.markdown}`);
+    }
+    if (!res17.markdown.includes("📷 [Image Attachment #1: TV screen photo]")) {
+      throw new Error("Test 17 missing image attachment marker");
+    }
+    if (!msgImg.getAttribute("data-nexus-media-id")) {
+      throw new Error("Test 17 failed to stamp data-nexus-media-id on message image");
+    }
+    if (!res17.markdown.includes("**[You · 7:52 PM]:** Try switching HDMI 2")) {
+      throw new Error("Test 17 missing outgoing 'You' attribution");
+    }
+    const loadRef = loadMoreBtn.getAttribute("data-nexus-ref");
+    const compRef = composeBox.getAttribute("data-nexus-ref");
+    if (!loadRef || !res17.markdown.includes(`ref=${loadRef}`)) {
+      throw new Error("Test 17 failed to stamp ref on 'Load more messages' button");
+    }
+    if (!compRef || !res17.markdown.includes(`ref=${compRef}`)) {
+      throw new Error("Test 17 failed to stamp ref on compose box");
+    }
+    if (sendBtn.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 17 MUST NOT stamp data-nexus-ref on Send button");
+    }
+    if (!res17.viewport || res17.viewport.container !== "messages-thread" || res17.viewport.scroll_percent !== 67) {
+      throw new Error(`Test 17 unexpected viewport metrics: ${JSON.stringify(res17.viewport)}`);
+    }
+
+    // ── Test 18: Hover-Hidden External Link Preservation & checkVisibility() Filtering ──
+    global.window.location.href = origHref;
+    const hRoot = new MockNode("html");
+    const hBody = hRoot.appendChild(new MockNode("body"));
+    const hMain = hBody.appendChild(new MockNode("main"));
+    hMain.appendChild(new MockNode("h1", {}, "Senior AI Engineer"));
+    hMain.appendChild(new MockNode("p", {}, "Full job description text long enough to exceed priority selector minimum content length easily across this card listing."));
+    hMain.appendChild(
+      new MockNode("a", { href: "https://jobs.lever.co/acme/123", style: { opacity: "0" } }, "Apply Directly")
+    );
+    const hiddenModalInput = hMain.appendChild(
+      new MockNode("input", {
+        type: "text",
+        name: "hidden_reg",
+        checkVisibility: () => false,
+      })
+    );
+    const visibleInput = hMain.appendChild(new MockNode("input", { type: "text", name: "full_name", required: true }));
+
+    global.document = attachDocumentHelpers(hRoot, "Job Listing", hBody);
+    const res18 = evalFunc(20000, true);
+    if (!res18.markdown.includes("[Apply Directly](https://jobs.lever.co/acme/123)")) {
+      throw new Error("Test 18 failed to preserve opacity-0 hover-hidden external apply link");
+    }
+    if (hiddenModalInput.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 18 must skip hidden input where checkVisibility() === false");
+    }
+    if (!visibleInput.getAttribute("data-nexus-ref") || res18.form_stats.empty_required !== 1) {
+      throw new Error(`Test 18 unexpected form_stats: ${JSON.stringify(res18.form_stats)}`);
+    }
+
+    // ── Test 19: clickElementByRefInFrame (allow Load More, block Send/Delete) & scrollTabViewportInFrame ──
+    global.document = attachDocumentHelpers(msgRoot, "Google Messages", msgBody);
+    const sendBlockedBtn = msgMain.appendChild(
+      new MockNode("button", { type: "button", "data-nexus-ref": "f0_send_blocked" }, "Send")
+    );
+    const delBlockedBtn = msgMain.appendChild(
+      new MockNode("button", { type: "button", "data-nexus-ref": "f0_del_blocked" }, "Delete conversation")
+    );
+    const okClick = evalClick(loadRef);
+    if (!okClick || okClick.status !== "clicked" || !loadMoreBtn._dispatchedEvents.includes("click")) {
+      throw new Error(`Test 19 expected Load More click to succeed: ${JSON.stringify(okClick)}`);
+    }
+    const blkSend = evalClick("f0_send_blocked");
+    const blkDel = evalClick("f0_del_blocked");
+    if (blkSend.status !== "blocked" || blkDel.status !== "blocked") {
+      throw new Error("Test 19 failed to block Send or Delete button click");
+    }
+    if (sendBlockedBtn._dispatchedEvents.includes("click") || delBlockedBtn._dispatchedEvents.includes("click")) {
+      throw new Error("Test 19 dispatched click on blocked button");
+    }
+
+    const scrollRes = await evalScroll("up", 2);
+    if (scrollRes.container !== "messages-thread" || !scrollRes.at_top || scrollRes.scroll_percent !== 0) {
+      throw new Error(`Test 19 unexpected scroll result: ${JSON.stringify(scrollRes)}`);
+    }
+
+    // ── Test 20: v1.4.1 Google Messages Live DOM Polish (Untyped Button, Timestamps, Link Preview & column-reverse) ──
+    global.window.location.href = "https://messages.google.com/web/conversations/live-polish";
+    const pRoot = new MockNode("html");
+    const pBody = pRoot.appendChild(new MockNode("body"));
+
+    // Taller left sidebar scroller (0% at top) containing an untyped `<button>Load more conversations</button>`
+    const pNav = pBody.appendChild(
+      new MockNode("nav", {
+        scrollTop: 0,
+        scrollHeight: 3000,
+        clientHeight: 600,
+        style: { overflowY: "auto" },
+      })
+    );
+    const pConvList = pNav.appendChild(new MockNode("mws-conversations-list"));
+    const pConv1 = pConvList.appendChild(new MockNode("mws-conversation-list-item"));
+    const pConv1A = pConv1.appendChild(new MockNode("a", { href: "/web/conversations/t1" }));
+    pConv1A.appendChild(new MockNode("h2", { "data-e2e-conversation-name": "" }, "Alex Sapienza"));
+    pConv1A.appendChild(new MockNode("mws-relative-timestamp", {}, "FridayFri"));
+    pConv1A.appendChild(new MockNode("mws-conversation-snippet", {}, "See this"));
+
+    const pConv2 = pConvList.appendChild(new MockNode("mws-conversation-list-item"));
+    const pConv2A = pConv2.appendChild(new MockNode("a", { href: "/web/conversations/t2" }));
+    pConv2A.appendChild(new MockNode("h2", { "data-e2e-conversation-name": "" }, "Liz"));
+    const pTs2 = pConv2A.appendChild(new MockNode("mws-relative-timestamp"));
+    pTs2.appendChild(new MockNode("span", { class: "cdk-visually-hidden" }, "Sunday"));
+    pTs2.appendChild(new MockNode("span", { "aria-hidden": "true" }, "Sun"));
+    pConv2A.appendChild(new MockNode("mws-conversation-snippet", {}, "Joking"));
+
+    // Untyped `<button>` outside `<form>` has HTML5 default `type === "submit"` without an attribute
+    const pLoadMoreConvs = pConvList.appendChild(new MockNode("button", {}, "Load more conversations"));
+    pLoadMoreConvs.type = "submit";
+
+    // Right thread pane with `<mws-bottom-anchored>` flex `column-reverse` scroller (scrollTop: 0 === visual bottom)
+    const pPane = pBody.appendChild(new MockNode("div"));
+    pPane.appendChild(new MockNode("h2", { "data-e2e-header-title": "" }, "Kathleen McMahon"));
+    const pThreadLoadMore = pPane.appendChild(new MockNode("button", {}, "Load older messages"));
+    pThreadLoadMore.type = "submit";
+
+    const pThreadScroller = pPane.appendChild(
+      new MockNode("mws-bottom-anchored", {
+        scrollTop: 0,
+        scrollHeight: 1500,
+        clientHeight: 500,
+        style: { overflowY: "auto", flexDirection: "column-reverse" },
+      })
+    );
+    const pw1 = pThreadScroller.appendChild(
+      new MockNode("mws-message-wrapper", {
+        "aria-label": "You said: Check this short",
+        "is-outgoing": "true",
+      })
+    );
+    const pw1Content = pw1.appendChild(new MockNode("div", { "data-e2e-message-content": "" }));
+    const pw1Text = pw1Content.appendChild(new MockNode("mws-text-message-part"));
+    pw1Text.appendChild(new MockNode("a", { href: "https://youtube.com/shorts/abc" }, "https://youtube.com/shorts/abc"));
+    const pw1Preview = pw1Content.appendChild(new MockNode("mws-link-preview"));
+    pw1Preview.appendChild(new MockNode("a", { href: "https://youtube.com/shorts/abc" }, "Baby Video Preview"));
+    pw1Preview.appendChild(new MockNode("img", { src: "https://i.ytimg.com/vi/abc/hqdefault.jpg", width: "120" }));
+
+    // Untyped `<button>` inside `<form>` MUST still be treated as submit and blocked
+    const pForm = pPane.appendChild(new MockNode("form"));
+    const pFormSubmitBtn = pForm.appendChild(new MockNode("button", {}, "Save draft"));
+    pFormSubmitBtn.type = "submit";
+
+    global.document = attachDocumentHelpers(pRoot, "Google Messages", pBody);
+    const res20 = evalFunc(20000, true);
+
+    const [sidebarPart, threadPart] = res20.markdown.split("---");
+    const convsBtnRef = pLoadMoreConvs.getAttribute("data-nexus-ref");
+    const olderMsgsRef = pThreadLoadMore.getAttribute("data-nexus-ref");
+    if (!convsBtnRef || !sidebarPart.includes(`\`[Button: Load more conversations, ref=${convsBtnRef}]\``)) {
+      throw new Error(`Test 20 expected Load more conversations button with ref inside sidebar: ${sidebarPart}`);
+    }
+    if (!threadPart || threadPart.includes("Load more conversations")) {
+      throw new Error(`Test 20 leaked sidebar pagination button into thread section: ${threadPart}`);
+    }
+    if (!olderMsgsRef || !threadPart.includes(`\`[Button: Load older messages, ref=${olderMsgsRef}]\``)) {
+      throw new Error(`Test 20 expected Load older messages ref in thread section: ${threadPart}`);
+    }
+    if (pFormSubmitBtn.getAttribute("data-nexus-ref") !== null || res20.markdown.includes("Save draft, ref=")) {
+      throw new Error("Test 20 must NOT stamp ref on form-owned untyped submit button");
+    }
+    if (!sidebarPart.includes("(Friday)") || sidebarPart.includes("FridayFri")) {
+      throw new Error(`Test 20 failed to normalize 'FridayFri' timestamp: ${sidebarPart}`);
+    }
+    if (!sidebarPart.includes("(Sunday)") || sidebarPart.includes("SundaySun")) {
+      throw new Error(`Test 20 failed to normalize screen-reader/aria-hidden 'SundaySun' timestamp: ${sidebarPart}`);
+    }
+    const msgLines = threadPart.split("\n").filter((l) => l.includes("**[You]:**"));
+    if (msgLines.length !== 1) {
+      throw new Error(`Test 20 unexpected message line count: ${JSON.stringify(msgLines)}`);
+    }
+    if ((threadPart.match(/\[https:\/\/youtube\.com\/shorts\/abc\]/g) || []).length !== 1) {
+      throw new Error(`Test 20 duplicated link-preview URL message body: ${threadPart}`);
+    }
+    if (res20.media_count !== 0 || threadPart.includes("[Image Attachment")) {
+      throw new Error(`Test 20 wrongly treated link-preview thumbnail as MMS attachment: ${threadPart}`);
+    }
+    if (
+      !res20.viewport ||
+      res20.viewport.container !== "messages-thread" ||
+      res20.viewport.scroll_percent !== 100 ||
+      !res20.viewport.at_bottom ||
+      res20.viewport.at_top
+    ) {
+      throw new Error(`Test 20 unexpected column-reverse initial viewport metrics: ${JSON.stringify(res20.viewport)}`);
+    }
+
+    pFormSubmitBtn.setAttribute("data-nexus-ref", "f0_form_submit_blocked");
+    const convBtnClick = evalClick(convsBtnRef);
+    const formSubmitClick = evalClick("f0_form_submit_blocked");
+    if (!convBtnClick || convBtnClick.status !== "clicked") {
+      throw new Error(`Test 20 failed clicking non-form untyped button: ${JSON.stringify(convBtnClick)}`);
+    }
+    if (!formSubmitClick || formSubmitClick.status !== "blocked") {
+      throw new Error(`Test 20 failed blocking form-owned untyped submit button: ${JSON.stringify(formSubmitClick)}`);
+    }
+
+    const crUp = await evalScroll("up", 1);
+    if (
+      crUp.container !== "messages-thread" ||
+      pThreadScroller.scrollTop !== -400 ||
+      crUp.scroll_percent !== 60 ||
+      pNav.scrollTop !== 0
+    ) {
+      throw new Error(`Test 20 unexpected column-reverse scroll up result: ${JSON.stringify({ crUp, top: pThreadScroller.scrollTop, navTop: pNav.scrollTop })}`);
+    }
+    const crTop = await evalScroll("top", 1);
+    if (pThreadScroller.scrollTop !== -1000 || crTop.scroll_percent !== 0 || !crTop.at_top) {
+      throw new Error(`Test 20 unexpected column-reverse scroll top result: ${JSON.stringify({ crTop, top: pThreadScroller.scrollTop })}`);
+    }
+    const crBottom = await evalScroll("bottom", 1);
+    if (pThreadScroller.scrollTop !== 0 || crBottom.scroll_percent !== 100 || !crBottom.at_bottom) {
+      throw new Error(`Test 20 unexpected column-reverse scroll bottom result: ${JSON.stringify({ crBottom, top: pThreadScroller.scrollTop })}`);
+    }
+
+    // ── Test 21: MV3 Classic Service Worker importScripts Global-Scope Verification ──
+    const swContext = {
+      console,
+      setTimeout,
+      clearTimeout,
+      fetch: async () => ({ ok: false }),
+      WebSocket: class {},
+      navigator: { userAgent: "MockChrome" },
+      URL,
+      Node: global.Node,
+      importScripts: (...files) => {
+        for (const f of files) {
+          const src = fs.readFileSync(path.join(extDir, f), "utf-8");
+          vm.runInContext(src, swContext, { filename: f });
+        }
+      },
+    };
+    vm.createContext(swContext);
+    vm.runInContext(fs.readFileSync(bgPath, "utf-8"), swContext, { filename: "background.js" });
+    for (const fnName of [
+      "extractTabMarkdownReadOnly",
+      "clickElementByRefInFrame",
+      "scrollTabViewportInFrame",
+      "extractStampedMediaBlobsInFrame",
+      "fillFormFieldsInFrame",
+      "checkSpaDomReadyInFrame",
+      "handleReadTabs",
+    ]) {
+      if (typeof swContext[fnName] !== "function") {
+        throw new Error(`Test 21 missing global function '${fnName}' after MV3 importScripts load`);
+      }
+    }
+    const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
+    if (swConsts.BRIDGE_VERSION !== "1.5.0" || BRIDGE_VERSION !== "1.5.0" || swConsts.MAX_CLOSE_TABS !== 20) {
+      throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
+    }
+
+    // ── Test 22: Read-Only <form method="get"> Submit Exemption vs. Strict Mutation/Sensitive Blocks ──
+    const gRoot = new MockNode("html");
+    const gBody = gRoot.appendChild(new MockNode("body"));
+    const gMain = gBody.appendChild(new MockNode("main"));
+    gMain.appendChild(new MockNode("h1", {}, "Library Study Room Availability"));
+    gMain.appendChild(
+      new MockNode(
+        "p",
+        {},
+        "Filter available library study rooms by date, seat capacity, and branch location across the next seven days using the exposed filter controls below."
+      )
+    );
+
+    // 22a: Explicit <form method="get"> with benign <input type="submit" value="Apply"> & <button type="submit">Filter</button> -> ALLOWED
+    const getForm = gMain.appendChild(new MockNode("form", { method: "GET", id: "views-filter-form", action: "/reserve-room/time" }));
+    getForm.appendChild(new MockNode("input", { type: "text", name: "date", value: "2026-12-15" }));
+    const getApplyInput = getForm.appendChild(new MockNode("input", { type: "submit", value: "Apply" }));
+    const getFilterBtn = getForm.appendChild(new MockNode("button", { type: "submit" }, "Filter"));
+    const getResetInput = getForm.appendChild(new MockNode("input", { type: "reset", value: "Reset" }));
+    const getBlockedVerbBtn = getForm.appendChild(new MockNode("input", { type: "submit", value: "Submit" }));
+    const getDeleteVerbBtn = getForm.appendChild(new MockNode("button", { type: "submit" }, "Delete"));
+    const getPostOverrideBtn = getForm.appendChild(
+      new MockNode("button", { type: "submit", formmethod: "post" }, "Apply override")
+    );
+    // External GET submit referencing <form method="get" id="views-filter-form"> via form="..."
+    const extGetInput = gMain.appendChild(
+      new MockNode("input", { type: "submit", form: "views-filter-form", value: "Search Rooms" })
+    );
+
+    // 22b: <form method="post"> -> BLOCKED
+    const postForm = gMain.appendChild(new MockNode("form", { method: "post" }));
+    const postApplyInput = postForm.appendChild(new MockNode("input", { type: "submit", value: "Apply" }));
+
+    // 22c: <form> omitting `method` attribute -> BLOCKED
+    const implicitForm = gMain.appendChild(new MockNode("form"));
+    const implicitApplyBtn = implicitForm.appendChild(new MockNode("button", { type: "submit" }, "Apply"));
+
+    // 22d: <form method="get"> containing password or credit card field -> BLOCKED
+    const pwGetForm = gMain.appendChild(new MockNode("form", { method: "get" }));
+    pwGetForm.appendChild(new MockNode("input", { type: "password", name: "pin" }));
+    const pwApplyBtn = pwGetForm.appendChild(new MockNode("input", { type: "submit", value: "Apply" }));
+
+    const ccGetForm = gMain.appendChild(new MockNode("form", { method: "get" }));
+    ccGetForm.appendChild(new MockNode("input", { type: "text", autocomplete: "cc-number", name: "card" }));
+    const ccApplyBtn = ccGetForm.appendChild(new MockNode("input", { type: "submit", value: "Apply" }));
+
+    global.document = attachDocumentHelpers(gRoot, "LibraryCalendar", gBody);
+    gRoot.getElementById = (id) => gRoot.querySelector(`#${id}`);
+    global.document.getElementById = gRoot.getElementById;
+
+    const res22 = evalFunc(35000, true);
+    const getApplyRef = getApplyInput.getAttribute("data-nexus-ref");
+    const getFilterRef = getFilterBtn.getAttribute("data-nexus-ref");
+    const extGetRef = extGetInput.getAttribute("data-nexus-ref");
+
+    if (!getApplyRef || !res22.markdown.includes(`[Button: Apply, ref=${getApplyRef}]`)) {
+      throw new Error(`Test 22 failed to stamp ref on <form method="get"> <input type="submit" value="Apply">: ${res22.markdown}`);
+    }
+    if (!getFilterRef || !res22.markdown.includes(`[Button: Filter, ref=${getFilterRef}]`)) {
+      throw new Error("Test 22 failed to stamp ref on <form method=\"get\"> <button type=\"submit\">Filter</button>");
+    }
+    if (!extGetRef || !res22.markdown.includes(`[Button: Search Rooms, ref=${extGetRef}]`)) {
+      throw new Error("Test 22 failed to stamp ref on external form='views-filter-form' GET submit");
+    }
+    for (const [name, blockedNode] of [
+      ["reset", getResetInput],
+      ["Submit verb", getBlockedVerbBtn],
+      ["Delete verb", getDeleteVerbBtn],
+      ["formmethod=post", getPostOverrideBtn],
+      ["POST form", postApplyInput],
+      ["un-methoded form", implicitApplyBtn],
+      ["GET form with password", pwApplyBtn],
+      ["GET form with cc-number", ccApplyBtn],
+    ]) {
+      if (blockedNode.getAttribute("data-nexus-ref") !== null) {
+        throw new Error(`Test 22 must NOT stamp ref on blocked control: ${name}`);
+      }
+    }
+
+    // Verify clickElementByRefInFrame clicks safe GET submits and blocks unsafe stamped refs
+    const clickGetApply = evalClick(getApplyRef);
+    const clickGetFilter = evalClick(getFilterRef);
+    const clickExtGet = evalClick(extGetRef);
+    if (clickGetApply.status !== "clicked" || clickGetFilter.status !== "clicked" || clickExtGet.status !== "clicked") {
+      throw new Error(`Test 22 expected safe GET submits to click: ${JSON.stringify({ clickGetApply, clickGetFilter, clickExtGet })}`);
+    }
+    postApplyInput.setAttribute("data-nexus-ref", "f0_forced_post");
+    pwApplyBtn.setAttribute("data-nexus-ref", "f0_forced_pw");
+    getBlockedVerbBtn.setAttribute("data-nexus-ref", "f0_forced_verb");
+    if (
+      evalClick("f0_forced_post").status !== "blocked" ||
+      evalClick("f0_forced_pw").status !== "blocked" ||
+      evalClick("f0_forced_verb").status !== "blocked"
+    ) {
+      throw new Error("Test 22 clickElementByRefInFrame failed to block unsafe submit refs");
+    }
+
+    // Verify fillFormFieldsInFrame still strictly blocks stamped GET submit controls
+    const fillBlockedGet = evalFillFunc({ [getApplyRef]: "Apply", [getFilterRef]: "Filter" });
+    if (fillBlockedGet[getApplyRef].status !== "blocked" || fillBlockedGet[getFilterRef].status !== "blocked") {
+      throw new Error(`Test 22 fillFormFieldsInFrame must still block submit refs: ${JSON.stringify(fillBlockedGet)}`);
+    }
+
+    // ── Test 23: CSS `selector` Scoping & Error Handling ──
+    const sRoot = new MockNode("html");
+    const sBody = sRoot.appendChild(new MockNode("body"));
+    const sNav = sBody.appendChild(new MockNode("nav", { class: "top-nav" }));
+    sNav.appendChild(new MockNode("a", { href: "https://lib.example.org/home" }, "Library Home"));
+    const sMain = sBody.appendChild(new MockNode("main"));
+    sMain.appendChild(new MockNode("div", { class: "noise-banner" }, "Giant announcement banner text repeated ".repeat(20)));
+    const sCal = sMain.appendChild(new MockNode("section", { id: "tuesday-grid", class: "day-card" }));
+    sCal.appendChild(new MockNode("h3", {}, "Tue - 12/15"));
+    sCal.appendChild(new MockNode("p", {}, "Room 201: 1:00 PM - 3:00 PM Available"));
+    const sNested = sCal.appendChild(new MockNode("div", { class: "day-card" }));
+    sNested.appendChild(new MockNode("p", {}, "Room 202: Booked"));
+
+    global.document = attachDocumentHelpers(sRoot, "Room Schedule", sBody);
+    // Nested `.day-card` inside `#tuesday-grid.day-card` must be deduplicated, noise banner excluded
+    const selRes = evalFunc(20000, false, ".day-card", null);
+    if (!selRes.markdown.includes("Tue - 12/15") || !selRes.markdown.includes("Room 202: Booked")) {
+      throw new Error(`Test 23 selector extraction missing content: ${selRes.markdown}`);
+    }
+    if (selRes.markdown.includes("Giant announcement banner")) {
+      throw new Error("Test 23 selector failed to exclude unselected noise banner");
+    }
+    if ((selRes.markdown.match(/Room 202: Booked/g) || []).length !== 1) {
+      throw new Error("Test 23 failed to deduplicate nested CSS selector matches");
+    }
+    // Explicit selector targeting <nav> works even though <nav> is normally boilerplate-skipped
+    const navSelRes = evalFunc(20000, false, "nav.top-nav", null);
+    if (!navSelRes.markdown.includes("Library Home")) {
+      throw new Error("Test 23 explicit nav selector failed");
+    }
+    // Zero-match selector does NOT dump document.body
+    const emptySelRes = evalFunc(20000, false, ".does-not-exist", null);
+    if (!emptySelRes.markdown.includes("No visible elements matched CSS selector") || emptySelRes.markdown.includes("Giant announcement")) {
+      throw new Error(`Test 23 zero-match selector unexpectedly fell back to body: ${emptySelRes.markdown}`);
+    }
+
+    // ── Test 24: Pre-Truncation `textFilter` Heading Slicing, GFM Table Header Preservation & Zero-Match Hint ──
+    const calRoot = new MockNode("html");
+    const calBody = calRoot.appendChild(new MockNode("body"));
+    const calMain = calBody.appendChild(new MockNode("main"));
+    calMain.appendChild(new MockNode("h1", {}, "Weekly Room Calendar"));
+    const dayNames = ["Mon - 12/14", "Tue - 12/15", "Wed - 12/16", "Thu - 12/17", "Fri - 12/18", "Sat - 12/19", "Sun - 12/20"];
+    for (const dn of dayNames) {
+      calMain.appendChild(new MockNode("h3", {}, dn));
+      calMain.appendChild(
+        new MockNode("p", {}, `Schedule block for ${dn}: ` + "09:00-10:00 Study Room A Open. ".repeat(35))
+      );
+    }
+    // Add a table section with GFM row matching
+    calMain.appendChild(new MockNode("h2", {}, "Room Matrix"));
+    const tbl = calMain.appendChild(new MockNode("table"));
+    const trHead = tbl.appendChild(new MockNode("tr"));
+    trHead.appendChild(new MockNode("th", {}, "Room"));
+    trHead.appendChild(new MockNode("th", {}, "Status"));
+    const tr1 = tbl.appendChild(new MockNode("tr"));
+    tr1.appendChild(new MockNode("td", {}, "Quiet Pod Alpha"));
+    tr1.appendChild(new MockNode("td", {}, "Booked"));
+    const tr2 = tbl.appendChild(new MockNode("tr"));
+    tr2.appendChild(new MockNode("td", {}, "Collaboration Studio 3B"));
+    tr2.appendChild(new MockNode("td", {}, "Open 1:00 PM"));
+
+    global.document = attachDocumentHelpers(calRoot, "7-Day Calendar", calBody);
+    // Even with tight charBudget=1800, slicing "Sat - 12/19" happens BEFORE truncation so Sat survives intact!
+    const satSlice = evalFunc(1800, false, null, "Sat - 12/19");
+    if (satSlice.truncated || !satSlice.markdown.includes("### Sat - 12/19") || satSlice.markdown.includes("Mon - 12/14")) {
+      throw new Error(`Test 24 pre-truncation heading slice failed: ${JSON.stringify({ truncated: satSlice.truncated, len: satSlice.char_count })}`);
+    }
+    if (typeof satSlice.unfiltered_char_count !== "number" || satSlice.unfiltered_char_count <= satSlice.char_count) {
+      throw new Error("Test 24 missing unfiltered_char_count metadata");
+    }
+    // Leading `### ` in textFilter matches cleanly
+    const tueSlice = evalFunc(5000, false, null, "### Tue - 12/15");
+    if (!tueSlice.markdown.includes("### Tue - 12/15") || tueSlice.markdown.includes("Wed - 12/16")) {
+      throw new Error("Test 24 heading-prefix textFilter failed");
+    }
+    // GFM table row fallback keeps table header + separator + enclosing heading
+    const rowSlice = evalFunc(5000, false, null, "Collaboration Studio 3B");
+    if (!rowSlice.markdown.includes("| Room | Status |") || !rowSlice.markdown.includes("| --- | --- |") || !rowSlice.markdown.includes("Collaboration Studio 3B") || rowSlice.markdown.includes("Quiet Pod Alpha")) {
+      throw new Error(`Test 24 GFM table row slice failed: ${rowSlice.markdown}`);
+    }
+    // Zero-match returns concise diagnostic with available headings
+    const missSlice = evalFunc(5000, false, null, "Nonexistent Holiday");
+    if (!missSlice.markdown.includes("Available headings:") || !missSlice.markdown.includes("Tue - 12/15")) {
+      throw new Error(`Test 24 zero-match heading hint failed: ${missSlice.markdown}`);
+    }
+
+    // ── Test 25: Open Shadow DOM Web Components (Katana <kat-checkbox>, Slotted Text, Stale-Ref Cleanup, Deep Fill & Click) ──
+    const sdRoot = new MockNode("html");
+    const sdBody = sdRoot.appendChild(new MockNode("body"));
+    const sdMain = sdBody.appendChild(new MockNode("main"));
+    sdMain.appendChild(new MockNode("h1", {}, "Amazon Selling Partner Developer Registration"));
+    sdMain.appendChild(
+      new MockNode(
+        "p",
+        {},
+        "Select all Seller Partner API roles your organization will access and provide your primary developer contact details below."
+      )
+    );
+    const sdForm = sdMain.appendChild(new MockNode("form", { id: "sp-app-form" }));
+
+    // 25a: <kat-checkbox label="Direct-to-Consumer Orders"> (attribute-labeled open shadowRoot, stale ref pre-stamped)
+    const katHost1 = sdForm.appendChild(
+      new MockNode("kat-checkbox", { label: "Direct-to-Consumer Orders", checked: false })
+    );
+    const katSr1 = katHost1.attachShadow({ mode: "open" });
+    const katWrap1 = katSr1.appendChild(new MockNode("div", { part: "checkbox-container" }));
+    const katInput1 = katWrap1.appendChild(
+      new MockNode("input", { type: "checkbox", id: "kat-cb-1", "data-nexus-ref": "f0_stale_99" })
+    );
+    const katShadowLbl1 = katWrap1.appendChild(new MockNode("label", { for: "kat-cb-1" }));
+    katShadowLbl1.appendChild(new MockNode("slot"));
+
+    // 25b: <kat-checkbox aria-label="Amazon Warehousing & Distribution"> wrapped inside empty shadow <label><slot></slot></label>
+    const katHost2 = sdForm.appendChild(
+      new MockNode("kat-checkbox", { "aria-label": "Amazon Warehousing & Distribution", checked: true })
+    );
+    const katSr2 = katHost2.attachShadow({ mode: "open" });
+    const katWrapLbl2 = katSr2.appendChild(new MockNode("label"));
+    const katInput2 = katWrapLbl2.appendChild(new MockNode("input", { type: "checkbox", checked: true }));
+    katWrapLbl2.appendChild(new MockNode("slot"));
+
+    // 25c: Slotted light-DOM text on <kat-checkbox> (no label/aria-label attr, nested shadow component)
+    const katHost3 = sdForm.appendChild(new MockNode("kat-checkbox", { checked: false }));
+    katHost3.appendChild(new MockTextNode("Fulfillment by Amazon (FBA)"));
+    const katSr3 = katHost3.attachShadow({ mode: "open" });
+    const katInnerHost3 = katSr3.appendChild(new MockNode("kat-checkbox-core"));
+    const katInnerSr3 = katInnerHost3.attachShadow({ mode: "open" });
+    const katInput3 = katInnerSr3.appendChild(new MockNode("input", { type: "checkbox", checked: false }));
+
+    // 25d: <kat-input label="Developer Contact Email"> & disabled/sensitive shadow guards
+    const katTextHost = sdForm.appendChild(new MockNode("kat-input", { label: "Developer Contact Email" }));
+    const katTextSr = katTextHost.attachShadow({ mode: "open" });
+    const katTextInput = katTextSr.appendChild(new MockNode("input", { type: "email", placeholder: "dev@company.com" }));
+
+    const katDisabledHost = sdForm.appendChild(
+      new MockNode("kat-checkbox", { label: "Locked Admin Role", disabled: true })
+    );
+    const katDisabledSr = katDisabledHost.attachShadow({ mode: "open" });
+    const katDisabledInput = katDisabledSr.appendChild(new MockNode("input", { type: "checkbox" }));
+
+    const katCcHost = sdForm.appendChild(
+      new MockNode("kat-input", { label: "Credit Card Number", autocomplete: "cc-number" })
+    );
+    const katCcSr = katCcHost.attachShadow({ mode: "open" });
+    const katCcInput = katCcSr.appendChild(new MockNode("input", { type: "text" }));
+
+    // 25e: Custom ARIA switch inside Shadow DOM + Shadow DOM action & blocked submit buttons
+    const litSwitchHost = sdForm.appendChild(new MockNode("s-switch", { label: "Enable Sandbox Mode" }));
+    const litSwitchSr = litSwitchHost.attachShadow({ mode: "open" });
+    const litSwitchEl = litSwitchSr.appendChild(
+      new MockNode("div", { role: "switch", "aria-checked": "false", "data-nexus-ref": "f0_stale_switch" })
+    );
+
+    const katAddBtnHost = sdForm.appendChild(new MockNode("kat-button", { label: "Add Secondary Contact" }));
+    const katAddBtnSr = katAddBtnHost.attachShadow({ mode: "open" });
+    const katAddBtn = katAddBtnSr.appendChild(new MockNode("button", { type: "button" }));
+
+    const katSubBtnHost = sdForm.appendChild(new MockNode("kat-button", { label: "Submit Application" }));
+    const katSubBtnSr = katSubBtnHost.attachShadow({ mode: "open" });
+    const katSubBtn = katSubBtnSr.appendChild(new MockNode("button", { type: "button" }));
+
+    const katRadioHost = sdForm.appendChild(new MockNode("kat-radio", { label: "Private App (Single Seller)" }));
+    const katRadioSr = katRadioHost.attachShadow({ mode: "open" });
+    const katRadioInput = katRadioSr.appendChild(new MockNode("input", { type: "radio", name: "app_type", checked: false }));
+
+    global.document = attachDocumentHelpers(sdRoot, "Amazon SP Developer Console", sdBody);
+    sdRoot.getElementById = (id) => sdRoot.querySelector(`#${id}`);
+    global.document.getElementById = sdRoot.getElementById;
+
+    const sdExtract = evalFunc(20000, true);
+    const katRef1 = katInput1.getAttribute("data-nexus-ref");
+    const katRef2 = katInput2.getAttribute("data-nexus-ref");
+    const katRef3 = katInput3.getAttribute("data-nexus-ref");
+    const katTextRef = katTextInput.getAttribute("data-nexus-ref");
+    const katDisabledRef = katDisabledInput.getAttribute("data-nexus-ref");
+    const katCcRef = katCcInput.getAttribute("data-nexus-ref");
+    const litSwitchRef = litSwitchEl.getAttribute("data-nexus-ref");
+    const katAddBtnRef = katAddBtn.getAttribute("data-nexus-ref");
+    const katRadioRef = katRadioInput.getAttribute("data-nexus-ref");
+
+    // Verify stale shadow refs were cleared and replaced cleanly without collisions
+    if (!katRef1 || katRef1 === "f0_stale_99" || !katRef1.startsWith("f0_")) {
+      throw new Error(`Test 25 failed to clear/re-stamp stale Shadow DOM ref: ${katRef1}`);
+    }
+    if (!litSwitchRef || litSwitchRef === "f0_stale_switch") {
+      throw new Error(`Test 25 failed to clear stale Shadow DOM switch ref: ${litSwitchRef}`);
+    }
+    if (new Set([katRef1, katRef2, katRef3, katTextRef, litSwitchRef, katAddBtnRef, katRadioRef]).size !== 7) {
+      throw new Error("Test 25 produced colliding Shadow DOM ref IDs");
+    }
+
+    // Verify shadow-host labels appear inline (not blank `[ ] [ref=...]`) and slotted text is not duplicated
+    if (!sdExtract.markdown.includes(`[ ] [ref=${katRef1}] Direct-to-Consumer Orders`)) {
+      throw new Error(`Test 25 missing Katana host label attr on checkbox: ${sdExtract.markdown}`);
+    }
+    if (!sdExtract.markdown.includes(`[x] [ref=${katRef2}] Amazon Warehousing & Distribution`)) {
+      throw new Error(`Test 25 missing Katana host aria-label on checked checkbox: ${sdExtract.markdown}`);
+    }
+    if (!sdExtract.markdown.includes(`[ ] [ref=${katRef3}] Fulfillment by Amazon (FBA)`)) {
+      throw new Error(`Test 25 missing slotted light-DOM label across nested shadowRoot: ${sdExtract.markdown}`);
+    }
+    if (!sdExtract.markdown.includes(`[ ] [ref=${katRadioRef}] Private App (Single Seller)`)) {
+      throw new Error(`Test 25 missing Katana host label on radio button: ${sdExtract.markdown}`);
+    }
+    if ((sdExtract.markdown.match(/Fulfillment by Amazon \(FBA\)/g) || []).length !== 1) {
+      throw new Error(`Test 25 duplicated plain slotted label text: ${sdExtract.markdown}`);
+    }
+    if (!sdExtract.markdown.includes(`label="Developer Contact Email"`)) {
+      throw new Error(`Test 25 missing shadow-host label on <kat-input>: ${sdExtract.markdown}`);
+    }
+    if (!sdExtract.markdown.includes(`[ ] [ref=${litSwitchRef}] Enable Sandbox Mode`)) {
+      throw new Error(`Test 25 missing shadow-host label on ARIA switch: ${sdExtract.markdown}`);
+    }
+    if (!sdExtract.markdown.includes(`[Button: Add Secondary Contact, ref=${katAddBtnRef}]`)) {
+      throw new Error(`Test 25 missing shadow-host label on non-submit button: ${sdExtract.markdown}`);
+    }
+    if (katSubBtn.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 25 must NOT stamp ref on Shadow DOM 'Submit Application' button");
+    }
+    if (!sdExtract.has_form_controls || sdExtract.form_stats.total < 5 || sdExtract.form_stats.filled !== 1) {
+      throw new Error(`Test 25 unexpected Shadow DOM form_stats: ${JSON.stringify(sdExtract.form_stats)}`);
+    }
+
+    // Verify CSS selector scoping traverses open Shadow DOM too
+    const sdSel = evalFunc(20000, false, 'input[type="email"]', null);
+    if (!sdSel.markdown.includes('label="Developer Contact Email"')) {
+      throw new Error(`Test 25 CSS selector failed to match inside Shadow DOM: ${sdSel.markdown}`);
+    }
+
+    // Verify fillFormFieldsInFrame resolves Shadow DOM refs, toggles states, emits composed events, and enforces guards
+    const sdFillRes = evalFillFunc({
+      [katRef1]: true,
+      [katRef2]: false,
+      [katTextRef]: "api-team@acme.example",
+      [litSwitchRef]: true,
+      [katDisabledRef]: true,
+      [katCcRef]: "4111111111111111",
+    });
+    if (
+      !sdFillRes[katRef1] ||
+      sdFillRes[katRef1].status !== "filled" ||
+      sdFillRes[katRef1].label !== "Direct-to-Consumer Orders" ||
+      katInput1.checked !== true ||
+      katHost1.checked !== true
+    ) {
+      throw new Error(`Test 25 fillFormFieldsInFrame failed on <kat-checkbox> 1: ${JSON.stringify(sdFillRes[katRef1])}`);
+    }
+    if (
+      !sdFillRes[katRef2] ||
+      sdFillRes[katRef2].status !== "filled" ||
+      katInput2.checked !== false ||
+      katHost2.checked !== false
+    ) {
+      throw new Error(`Test 25 fillFormFieldsInFrame failed to uncheck <kat-checkbox> 2: ${JSON.stringify(sdFillRes[katRef2])}`);
+    }
+    if (
+      !sdFillRes[katTextRef] ||
+      sdFillRes[katTextRef].status !== "filled" ||
+      katTextInput.value !== "api-team@acme.example"
+    ) {
+      throw new Error(`Test 25 fillFormFieldsInFrame failed on <kat-input>: ${JSON.stringify(sdFillRes[katTextRef])}`);
+    }
+    if (
+      !sdFillRes[litSwitchRef] ||
+      sdFillRes[litSwitchRef].status !== "filled" ||
+      litSwitchEl.getAttribute("aria-checked") !== "true"
+    ) {
+      throw new Error(`Test 25 fillFormFieldsInFrame failed on Shadow DOM switch: ${JSON.stringify(sdFillRes[litSwitchRef])}`);
+    }
+    if (sdFillRes[katDisabledRef].status !== "blocked" || sdFillRes[katCcRef].status !== "blocked") {
+      throw new Error(`Test 25 failed to enforce disabled/sensitive host guards: ${JSON.stringify({ dis: sdFillRes[katDisabledRef], cc: sdFillRes[katCcRef] })}`);
+    }
+    // Verify composed: true input/change events crossed the shadow boundary onto katHost1 AND light-DOM sdForm
+    const host1ComposedTypes = katHost1._dispatchedEventObjects
+      .filter((e) => e.bubbles && e.composed)
+      .map((e) => e.type);
+    const formComposedTypes = sdForm._dispatchedEventObjects
+      .filter((e) => e.bubbles && e.composed)
+      .map((e) => e.type);
+    if (!host1ComposedTypes.includes("input") || !host1ComposedTypes.includes("change")) {
+      throw new Error(`Test 25 composed input/change events did not cross shadow boundary to katHost1: ${JSON.stringify(katHost1._dispatchedEventObjects)}`);
+    }
+    if (!formComposedTypes.includes("input") || !formComposedTypes.includes("change")) {
+      throw new Error(`Test 25 composed input/change events did not bubble to light-DOM form: ${JSON.stringify(sdForm._dispatchedEventObjects)}`);
+    }
+    if (katHost1.getAttribute("data-nexus-filled") !== "true") {
+      throw new Error("Test 25 failed to highlight filled shadow host element");
+    }
+
+    // Verify clickElementByRefInFrame resolves Shadow DOM refs, toggles with composed events, and blocks host Submit
+    katHost3._dispatchedEventObjects = [];
+    const katClick3 = evalClick(katRef3);
+    if (
+      !katClick3 ||
+      katClick3.status !== "clicked" ||
+      katClick3.label !== "Fulfillment by Amazon (FBA)" ||
+      katInput3.checked !== true ||
+      katHost3.checked !== true
+    ) {
+      throw new Error(`Test 25 clickElementByRefInFrame failed on nested <kat-checkbox>: ${JSON.stringify(katClick3)}`);
+    }
+    const host3ComposedTypes = katHost3._dispatchedEventObjects
+      .filter((e) => e.bubbles && e.composed)
+      .map((e) => e.type);
+    if (!host3ComposedTypes.includes("input") || !host3ComposedTypes.includes("change")) {
+      throw new Error(`Test 25 click_ref did not dispatch composed events across nested shadow roots: ${JSON.stringify(katHost3._dispatchedEventObjects)}`);
+    }
+    const addBtnClick = evalClick(katAddBtnRef);
+    if (!addBtnClick || addBtnClick.status !== "clicked" || addBtnClick.label !== "Add Secondary Contact") {
+      throw new Error(`Test 25 click_ref failed on Shadow DOM button: ${JSON.stringify(addBtnClick)}`);
+    }
+    katSubBtn.setAttribute("data-nexus-ref", "f0_forced_shadow_submit");
+    const subBtnClick = evalClick("f0_forced_shadow_submit");
+    if (!subBtnClick || subBtnClick.status !== "blocked") {
+      throw new Error(`Test 25 click_ref failed to block Shadow DOM Submit button: ${JSON.stringify(subBtnClick)}`);
+    }
+
+    // Verify MV3 `executeScript({ func })` serialization self-containment via isolated VM execution
+    const tabContext = vm.createContext({
+      window: global.window,
+      document: global.document,
+      Node: global.Node,
+      Event: global.Event,
+      URL,
+      console,
+    });
+    const serExtract = vm.runInContext(`(${evalFunc.toString()})(20000, true)`, tabContext);
+    const serRadioRef = katRadioInput.getAttribute("data-nexus-ref");
+    const serFill = vm.runInContext(
+      `(${evalFillFunc.toString()})(${JSON.stringify({ [serRadioRef]: true })})`,
+      tabContext
+    );
+    const serClick = vm.runInContext(
+      `(${evalClick.toString()})(${JSON.stringify(katAddBtn.getAttribute("data-nexus-ref"))})`,
+      tabContext
+    );
+    if (
+      !serExtract.markdown.includes(`[ ] [ref=${serRadioRef}] Private App (Single Seller)`) ||
+      !serFill[serRadioRef] ||
+      serFill[serRadioRef].status !== "filled" ||
+      katRadioInput.checked !== true ||
+      !serClick ||
+      serClick.status !== "clicked"
+    ) {
+      throw new Error("Test 25 isolated executeScript .toString() serialization check failed");
+    }
+
+    // ── Test 26: v1.5.0 Per-Profile Identity Persistence, Live Label Sync & Popup Status ──
+    const storageMem = {};
+    const sentFrames = [];
+    const onMessageListeners = [];
+    class MockLiveWs {
+      constructor(_url) {
+        this.readyState = 1; // WebSocket.OPEN
+        queueMicrotask(() => {
+          if (typeof this.onopen === "function") this.onopen();
+        });
+      }
+      send(raw) {
+        sentFrames.push(JSON.parse(raw));
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+    MockLiveWs.OPEN = 1;
+    MockLiveWs.CONNECTING = 0;
+
+    const profSwContext = {
+      console,
+      setTimeout,
+      clearTimeout,
+      AbortController: global.AbortController,
+      fetch: async () => ({ ok: true }),
+      WebSocket: MockLiveWs,
+      navigator: { userAgent: "MockChrome/1.5.0" },
+      URL,
+      Node: global.Node,
+      chrome: {
+        storage: {
+          local: {
+            get: async (keys) => {
+              const out = {};
+              for (const k of keys) {
+                if (k in storageMem) out[k] = storageMem[k];
+              }
+              return out;
+            },
+            set: async (obj) => {
+              Object.assign(storageMem, obj);
+            },
+          },
+        },
+        tabs: {
+          query: async () => [{ id: 101, windowId: 1, index: 0, title: "Availity", url: "https://apps.availity.com", active: true, groupId: -1 }],
+        },
+        tabGroups: {
+          query: async () => [],
+        },
+        offscreen: {
+          createDocument: async () => {},
+        },
+        runtime: {
+          onInstalled: { addListener: () => {} },
+          onStartup: { addListener: () => {} },
+          onMessage: { addListener: (fn) => onMessageListeners.push(fn) },
+        },
+      },
+      importScripts: (...files) => {
+        for (const f of files) {
+          const src = fs.readFileSync(path.join(extDir, f), "utf-8");
+          vm.runInContext(src, profSwContext, { filename: f });
+        }
+      },
+    };
+    vm.createContext(profSwContext);
+    vm.runInContext(fs.readFileSync(bgPath, "utf-8"), profSwContext, { filename: "background.js" });
+
+    const id1 = await profSwContext.getOrCreateProfileIdentity();
+    const id2 = await profSwContext.getOrCreateProfileIdentity();
+    if (!id1.profile_id || id1.profile_id !== id2.profile_id) {
+      throw new Error(`Test 26 profile_id not stable across calls: ${JSON.stringify({ id1, id2 })}`);
+    }
+    if (!id1.profile_label.startsWith("Profile ")) {
+      throw new Error(`Test 26 expected default 'Profile <short-id>' label, got: ${id1.profile_label}`);
+    }
+    if (storageMem.nexus_profile_id !== id1.profile_id) {
+      throw new Error("Test 26 failed to persist nexus_profile_id to chrome.storage.local");
+    }
+
+    // Trigger socket open + live label update via NEXUS_SET_PROFILE_LABEL message handler
+    const listener = onMessageListeners[0];
+    if (typeof listener !== "function") {
+      throw new Error("Test 26 missing runtime.onMessage listener");
+    }
+    // Wait briefly for initial connectEndpoint('api') fetch + ws.onopen hello
+    await new Promise((r) => setTimeout(r, 40));
+    const setResp = await new Promise((resolve) => {
+      listener({ type: "NEXUS_SET_PROFILE_LABEL", profile_label: "Mom" }, {}, resolve);
+    });
+    if (!setResp || !setResp.ok || setResp.profile_label !== "Mom" || storageMem.nexus_profile_label !== "Mom") {
+      throw new Error(`Test 26 NEXUS_SET_PROFILE_LABEL failed: ${JSON.stringify(setResp)}`);
+    }
+    const helloLabels = sentFrames.filter((f) => f.type === "hello").map((f) => f.profile_label);
+    if (!helloLabels.includes("Mom")) {
+      throw new Error(`Test 26 expected live re-sent hello with 'Mom', got: ${JSON.stringify(sentFrames)}`);
+    }
+
+    const popupResp = await new Promise((resolve) => {
+      listener({ type: "NEXUS_GET_POPUP_STATUS" }, {}, resolve);
+    });
+    if (!popupResp || popupResp.profile_id !== id1.profile_id || popupResp.profile_label !== "Mom") {
+      throw new Error(`Test 26 NEXUS_GET_POPUP_STATUS missing profile metadata: ${JSON.stringify(popupResp)}`);
+    }
+
+    const listedMom = await profSwContext.handleListTabs({});
+    if (
+      listedMom.profile_id !== id1.profile_id ||
+      listedMom.profile_label !== "Mom" ||
+      listedMom.tabs[0].profile_label !== "Mom"
+    ) {
+      throw new Error(`Test 26 handleListTabs missing profile metadata: ${JSON.stringify(listedMom)}`);
+    }
+
+    // Blank label resets back to default "Profile <short-id>"
+    const resetLabel = await profSwContext.setProfileLabel("   ");
+    if (!resetLabel.profile_label.startsWith("Profile ")) {
+      throw new Error(`Test 26 blank label did not reset cleanly: ${JSON.stringify(resetLabel)}`);
+    }
+
     console.log("All Node.js browser extension DOM tests passed successfully!");
   })
   .catch((err) => {

@@ -41,24 +41,64 @@ const PAGE_MARGIN_Y_PX = 43;
 const APPROX_BULLET_HEIGHT_PX = 46;
 
 // ---------------------------------------------------------------------------
+// Frontmatter Output Filename Resolution
+// Mirrors Python `service.resolve_output_stem()` without extra npm deps.
+// ---------------------------------------------------------------------------
+function resolveOutputStem(mdPath, markdownContent) {
+    const fallback = path.basename(mdPath, '.md');
+    const text = (markdownContent || '').replace(/^\uFEFF/, '');
+    const fmMatch = text.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+    if (!fmMatch) return fallback;
+
+    const fieldMatch = fmMatch[1].match(/^\s*output_filename\s*:\s*(.+?)\s*$/m);
+    if (!fieldMatch) return fallback;
+
+    let raw = fieldMatch[1].trim();
+    // Unwrap matching YAML quotes ('...' or "..."), or strip unquoted inline # comments
+    if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+        raw = raw.slice(1, -1).trim();
+    } else {
+        raw = raw.replace(/\s+#.*$/, '').trim();
+    }
+
+    // Strip accidental .pdf/.docx extension and enforce filename-only safety
+    const candidate = raw.replace(/\.(?:pdf|docx)$/i, '').trim();
+    if (
+        !candidate ||
+        candidate === '.' ||
+        candidate === '..' ||
+        candidate.includes('..') ||
+        candidate.startsWith('.') ||
+        candidate.endsWith('.') ||
+        /[<>:"/\\|?*\x00-\x1f]/.test(candidate)
+    ) {
+        console.warn(`  Warning: Unsafe output_filename '${raw}' in ${path.basename(mdPath)}; falling back to '${fallback}'.`);
+        return fallback;
+    }
+
+    return candidate;
+}
+
+// ---------------------------------------------------------------------------
 // Render a single markdown file to PDF and return page geometry metrics
 // ---------------------------------------------------------------------------
 async function renderToPdf(mdPath, browser) {
     const cssPath = path.resolve(__dirname, 'style.css');
     const markdownContent = fs.readFileSync(mdPath, 'utf-8');
+    // Resolve export filename before stripping YAML frontmatter; keep baseName for metrics_cache.json
+    const baseName = path.basename(mdPath, '.md');
+    const outputStem = resolveOutputStem(mdPath, markdownContent);
 
-    // Remove YAML frontmatter
-    const contentWithoutFrontmatter = markdownContent.replace(/^---[\s\S]*?---\r?\n/, '');
+    // Remove optional BOM + YAML frontmatter
+    const contentWithoutFrontmatter = markdownContent.replace(/^\uFEFF?---[\s\S]*?---\r?\n/, '');
 
     // Remove Obsidian navigation links ("Back to:" or "**Back to:**" / "**Related:**" lines)
     const contentClean = contentWithoutFrontmatter.replace(/^\*{0,2}(?:Back to|Related):\*{0,2}.*\r?\n?/m, '');
 
-    // Derive output filenames from source markdown stem
-    const baseName = path.basename(mdPath, '.md');
     const parentDir = path.dirname(mdPath);
 
-    const outputPath = path.join(parentDir, `${baseName}.pdf`);
-    const downloadsPath = path.join(process.env.USERPROFILE || '', 'Downloads', `${baseName}.pdf`);
+    const outputPath = path.join(parentDir, `${outputStem}.pdf`);
+    const downloadsPath = path.join(process.env.USERPROFILE || '', 'Downloads', `${outputStem}.pdf`);
 
     const htmlContent = marked.parse(contentClean);
 

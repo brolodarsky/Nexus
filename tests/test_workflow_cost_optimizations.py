@@ -76,19 +76,19 @@ def test_ultralow_tier_resolves_independently_of_parent_provider(monkeypatch: py
     oa_cfg = resolve_model_config("openai:ultralow")
     assert oa_cfg["tier"] == "ultralow"
     assert oa_cfg["provider"] == "openai"
-    assert oa_cfg["model_name"] == "gpt-5.4-mini"
+    assert oa_cfg["model_name"] == "gpt-6-luna"
 
     # Pricing fallback resolves ultralow to Haiku 5.5 rates ($0.10 / $0.01 / $0.50 <= 100k)
     rates = resolve_model_pricing(tier="ultralow", input_tokens=20_000)
     assert rates == {"input": 0.10, "cached": 0.01, "output": 0.50}
     assert calculate_token_cost(100_000, 10_000, cached_tokens=50_000, tier="ultralow") == pytest.approx(0.0105)
 
-    # When ANTHROPIC_API_KEY is absent, ultralow falls back to OpenAI mini -> Gemini Flash
+    # When ANTHROPIC_API_KEY is absent, ultralow falls back to OpenAI Luna -> Gemini Flash-Lite
     monkeypatch.setenv("ANTHROPIC_API_KEY", "")
     monkeypatch.setattr("nexus.core.constants.ANTHROPIC_API_KEY", None)
     fb_oa = resolve_model_config("ultralow")
     assert fb_oa["provider"] == "openai"
-    assert fb_oa["model_name"] == "gpt-5.4-mini"
+    assert fb_oa["model_name"] == "gpt-6-luna"
 
     # Verify spawn_subagent(model_tier="ultralow") ignores Gemini parent provider lock and uses Anthropic Haiku 5.5
     monkeypatch.setenv("ANTHROPIC_API_KEY", "ant-key")
@@ -210,6 +210,127 @@ def test_modify_file_duplicate_target_guard_multi_hunk_and_section_modes(
         assert "✅ Surgical modification" in ok_replace
         final_staged = hq.get_pending_for_file("Vault/Gameplan.md")["proposed_content"]
         assert "# Backlog\n\n## Tasks\n\n- [ ] Fresh backlog item" in final_staged
+    finally:
+        reset_hitl_execution_context(tok)
+
+
+def test_modify_file_rejects_mixed_edit_modes(isolated_vault: dict[str, Path]) -> None:
+    """Reject mixed `modify_file` modes (run 5e8ba4b5 / Tx #2147 regression) while tolerating empty defaults."""
+    vault = isolated_vault["vault"]
+    original_tasks = (
+        "# Priority: High\n"
+        "## One-Offs\n\n"
+        "- **Frier Levitt:** details\n"
+        "- **Other Task:** keep me\n"
+    )
+    tasks_path = _write(vault, "Tasks.md", original_tasks)
+
+    tok = set_hitl_execution_context(conversation_id="conv-mix", thread_id="conv-mix")
+    try:
+        shared_mod.read_file.invoke({"file_path": "Tasks.md"})
+
+        # 1. Exact run 5e8ba4b5 repro: `section_heading` + `section_mode="replace"` + `target` + `replacement`
+        repro_err = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "section_heading": "# Priority: High > ## One-Offs",
+                "section_mode": "replace",
+                "target": "- **Frier Levitt:**",
+                "replacement": "- **Get 2 New Car Key Copies:** details\n- **Frier Levitt:**",
+                "reasoning": "Add car key task",
+            }
+        )
+        assert repro_err.startswith("Error: Cannot combine `section_heading` with `target`")
+        assert hq.get_pending_transactions() == []
+        assert tasks_path.read_text(encoding="utf-8") == original_tasks
+
+        # 2. `section_heading` + `section_mode="append"` + `target`
+        append_mix_err = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "section_heading": "# Priority: High > ## One-Offs",
+                "section_mode": "append",
+                "target": "- **Frier Levitt:**",
+                "replacement": "- **New:** item",
+                "reasoning": "Mixed append + target",
+            }
+        )
+        assert append_mix_err.startswith("Error: Cannot combine `section_heading` with `target`")
+        assert hq.get_pending_transactions() == []
+
+        # 3. `section_heading` + `section_mode="replace"` + `edits=[...]`
+        sec_edits_err = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "section_heading": "# Priority: High > ## One-Offs",
+                "section_mode": "replace",
+                "edits": [{"target": "- **Other Task:** keep me", "replacement": "- **Other Task:** updated"}],
+                "reasoning": "Mixed section + edits",
+            }
+        )
+        assert sec_edits_err.startswith("Error: Cannot combine `section_heading` with `edits`")
+        assert hq.get_pending_transactions() == []
+
+        # 4. `edits=[...]` combined with top-level `target` or top-level `replacement`
+        edits_target_err = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "edits": [{"target": "- **Other Task:** keep me", "replacement": "- **Other Task:** updated"}],
+                "target": "- **Frier Levitt:**",
+                "reasoning": "Mixed edits + target",
+            }
+        )
+        assert edits_target_err.startswith("Error: Cannot combine `edits` with top-level `target` or `replacement`")
+
+        edits_repl_err = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "edits": [{"target": "- **Other Task:** keep me", "replacement": "- **Other Task:** updated"}],
+                "replacement": "extra",
+                "reasoning": "Mixed edits + replacement",
+            }
+        )
+        assert edits_repl_err.startswith("Error: Cannot combine `edits` with top-level `target` or `replacement`")
+        assert hq.get_pending_transactions() == []
+
+        # 5. `section_mode` without `section_heading` (both with `target`+`replacement` and alone)
+        mode_with_target_err = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "section_mode": "replace",
+                "target": "- **Frier Levitt:**",
+                "replacement": "- **Frier Levitt:** updated",
+                "reasoning": "Dangling section_mode with target",
+            }
+        )
+        assert mode_with_target_err.startswith("Error: `section_mode` can only be used together with `section_heading`")
+
+        mode_alone_err = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "section_mode": "replace",
+                "reasoning": "Dangling section_mode alone",
+            }
+        )
+        assert mode_alone_err.startswith("Error: `section_mode` can only be used together with `section_heading`")
+        assert hq.get_pending_transactions() == []
+        assert tasks_path.read_text(encoding="utf-8") == original_tasks
+
+        # 6. Empty-default tolerance: valid `target` + `replacement` with `section_heading=""` and `edits=[]` succeeds cleanly
+        ok_res = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "target": "- **Frier Levitt:**",
+                "replacement": "- **Get 2 New Car Key Copies:** details\n- **Frier Levitt:**",
+                "section_heading": "",
+                "edits": [],
+                "reasoning": "Clean surgical prepend with empty defaults",
+            }
+        )
+        assert "✅ Surgical modification staged to HITL queue" in ok_res
+        staged = hq.get_pending_for_file("Vault/Tasks.md")["proposed_content"]
+        assert "- **Get 2 New Car Key Copies:** details" in staged
+        assert "- **Other Task:** keep me" in staged
     finally:
         reset_hitl_execution_context(tok)
 

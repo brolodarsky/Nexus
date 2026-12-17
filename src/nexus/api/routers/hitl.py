@@ -55,6 +55,7 @@ class TransactionResponse(BaseModel):
     thread_id: Optional[str] = None
     agent_id: Optional[str] = None
     agent_role: Optional[str] = None
+    run_id: Optional[str] = None
     destination_file: Optional[str] = None
     rejection_reason: Optional[str] = None
     resolved_at: Optional[str] = None
@@ -65,7 +66,7 @@ class RejectTransactionRequest(BaseModel):
 
 @router.get("/pending", response_model=List[TransactionResponse])
 async def get_pending():
-    """Fetch all pending HITL transactions."""
+    """Fetch all pending HITL transactions in oldest-first (FIFO) order."""
     return get_pending_transactions()
 
 @router.get("/outcomes")
@@ -162,6 +163,7 @@ class MockTransactionRequest(BaseModel):
     thread_id: Optional[str] = None
     agent_id: Optional[str] = None
     agent_role: Optional[str] = None
+    run_id: Optional[str] = None
     destination_file: Optional[str] = None
 
 @router.post("/mock")
@@ -179,5 +181,6 @@ async def create_mock_tx(request: MockTransactionRequest):
         agent_id=request.agent_id,
         agent_role=request.agent_role,
         destination_file=request.destination_file,
+        run_id=request.run_id,
     )
     return {"status": "success", "tx_id": tx_id}

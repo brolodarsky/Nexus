@@ -193,3 +193,143 @@ body {
   font-size: 1.05em;
   color: inherit;
 }
+
+/* ── Code Syntax Highlighting (highlight.js / lowlight) ─── */
+.hljs {
+  color: #e2e8f0;
+  background: transparent;
+}
+.hljs-comment,
+.hljs-quote {
+  color: #64748b;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst,
+.hljs-literal {
+  color: #c084fc;
+}
+.hljs-title,
+.hljs-title\.function_,
+.hljs-title\.class_,
+.hljs-section {
+  color: #38bdf8;
+}
+.hljs-built_in,
+.hljs-type,
+.hljs-class .hljs-title {
+  color: #67e8f9;
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-symbol,
+.hljs-bullet {
+  color: #34d399;
+}
+.hljs-number,
+.hljs-attr,
+.hljs-attribute,
+.hljs-variable\.constant_ {
+  color: #fbbf24;
+}
+.hljs-variable,
+.hljs-params,
+.hljs-template-variable {
+  color: #e2e8f0;
+}
+.hljs-meta,
+.hljs-doctag {
+  color: #a78bfa;
+}
+.hljs-operator,
+.hljs-punctuation {
+  color: #94a3b8;
+}
+.hljs-addition {
+  color: #34d399;
+  background: rgba(52, 211, 153, 0.12);
+}
+.hljs-deletion {
+  color: #fb7185;
+  background: rgba(251, 113, 133, 0.12);
+}
+
+/* ── Note Source Line Numbers (Preview Gutter) ──────────── */
+/* Reserves a 3.25rem left gutter on `<MarkdownMessage showLineNumbers />` and positions each
+   block's `data-source-line` badge inside it via `::before` so DOM text selection stays 100% clean. */
+[data-markdown-root="true"][data-show-line-numbers="true"] {
+  position: relative;
+  padding-left: 3.25rem;
+}
+
+/* Subtle vertical gutter divider separating source line numbers from rendered Markdown */
+[data-markdown-root="true"][data-show-line-numbers="true"]::before {
+  content: "";
+  position: absolute;
+  left: 2.75rem;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--color-border-subtle);
+  pointer-events: none;
+}
+
+/* Source-line badge anchored to the left gutter (`left: 0` relative to the Markdown root) */
+[data-markdown-root="true"][data-show-line-numbers="true"] [data-source-line]::before {
+  content: attr(data-source-line);
+  position: absolute;
+  left: 0;
+  width: 2.25rem;
+  text-align: right;
+  font-family: var(--font-mono), monospace;
+  font-size: 0.7rem;
+  font-weight: 400;
+  font-style: normal;
+  letter-spacing: normal;
+  text-transform: none;
+  line-height: 1.6;
+  font-variant-numeric: tabular-nums;
+  color: rgba(136, 146, 171, 0.48);
+  user-select: none;
+  pointer-events: none;
+}
+
+/* Compensate for `position: relative` on GFM task items (`li.task-list-item`) across nesting depths */
+[data-markdown-root="true"][data-show-line-numbers="true"] li.task-list-item[data-source-line]::before {
+  left: -4.5rem;
+}
+[data-markdown-root="true"][data-show-line-numbers="true"] :is(ul, ol) :is(ul, ol) li.task-list-item[data-source-line]::before {
+  left: -5.75rem;
+}
+[data-markdown-root="true"][data-show-line-numbers="true"] :is(ul, ol) :is(ul, ol) :is(ul, ol) li.task-list-item[data-source-line]::before {
+  left: -7rem;
+}
+
+/* ── Mermaid Diagram Surface ─────────────────────────────── */
+/* Ensures rendered Mermaid SVGs center cleanly, inherit crisp dark-theme contrast,
+   and keep HTML `<foreignObject>` flowchart/sequence labels unclipped by prose styles. */
+.nexus-mermaid-stage svg {
+  display: block;
+  margin-left: auto;
+  margin-right: auto;
+  height: auto;
+}
+.nexus-mermaid-stage .node rect,
+.nexus-mermaid-stage .node circle,
+.nexus-mermaid-stage .node ellipse,
+.nexus-mermaid-stage .node polygon,
+.nexus-mermaid-stage .node path {
+  stroke-width: 1.5px;
+}
+.nexus-mermaid-stage .cluster rect {
+  rx: 10px;
+  ry: 10px;
+  stroke-width: 1.25px;
+}
+.nexus-mermaid-stage .edgeLabel {
+  font-size: 11.5px;
+}
+.nexus-mermaid-stage foreignObject {
+  overflow: visible;
+}

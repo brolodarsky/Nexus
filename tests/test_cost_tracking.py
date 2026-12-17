@@ -25,8 +25,14 @@ def test_resolve_model_pricing():
     assert hydrogen_rates["cached"] == 0.075
     assert hydrogen_rates["output"] == 7.50
 
-    # Active Gemini 3.8 Flash introductory rates ($0.75 in / $0.075 cached / $3.75 out)
-    flash_rates = resolve_model_pricing("gemini-3.8-flash")
+    # Active Gemini 3.5 Flash-Lite rates ($0.30 in / $0.03 cached / $2.50 out)
+    flash_lite_rates = resolve_model_pricing("gemini-3.5-flash-lite")
+    assert flash_lite_rates["input"] == 0.30
+    assert flash_lite_rates["cached"] == 0.03
+    assert flash_lite_rates["output"] == 2.50
+
+    # Legacy Gemini 3.8 Flash promotional rates prior to Jan 1, 2027 ($0.75 in / $0.075 cached / $3.75 out)
+    flash_rates = resolve_model_pricing("gemini-3.8-flash", as_of="2026-12-15")
     assert flash_rates["input"] == 0.75
     assert flash_rates["cached"] == 0.075
     assert flash_rates["output"] == 3.75
@@ -36,6 +42,12 @@ def test_resolve_model_pricing():
     assert neon_rates["input"] == 3.00
     assert neon_rates["cached"] == 0.15
     assert neon_rates["output"] == 15.00
+
+    # Active Gemini 4 Carbon Ultra rates ($4.00 in / $0.20 cached / $20.00 out)
+    carbon_rates = resolve_model_pricing("gemini-4-carbon")
+    assert carbon_rates["input"] == 4.00
+    assert carbon_rates["cached"] == 0.20
+    assert carbon_rates["output"] == 20.00
 
     # Legacy Gemini 4 Argon promotional rates prior to Dec 1, 2026 ($2.00 in / $0.10 cached / $10.00 out)
     argon_rates = resolve_model_pricing("gemini-4-argon", as_of="2026-11-30")
@@ -47,7 +59,19 @@ def test_resolve_model_pricing():
     assert mini_rates["input"] == 0.15
     assert mini_rates["output"] == 0.60
 
-    # Anthropic Claude Opus 5.5, Sonnet 5.5, Haiku 5.5, and legacy Opus 4.5 / Sonnet 4.5 exact and dot-alias matches
+    luna_rates = resolve_model_pricing("gpt-6-luna")
+    assert luna_rates == {"input": 0.10, "cached": 0.01, "output": 0.50}
+
+    astra_rates = resolve_model_pricing("gpt-6-astra")
+    assert astra_rates == {"input": 10.00, "cached": 1.00, "output": 50.00}
+    astra_long_rates = resolve_model_pricing("gpt-6-astra", input_tokens=300_000)
+    assert astra_long_rates == {"input": 20.00, "cached": 2.00, "output": 75.00}
+
+    # Anthropic Claude Fable 5.2, Opus 5.5, Sonnet 5.5, Haiku 5.5, and legacy Opus 4.5 / Sonnet 4.5 exact and dot-alias matches
+    fable52_rates = resolve_model_pricing("claude-fable-5-2")
+    assert fable52_rates == {"input": 8.00, "cached": 0.20, "output": 40.00}
+    assert resolve_model_pricing("claude-fable-5.2") == fable52_rates
+    assert resolve_model_pricing("claude-fable-5-2", tier="ultra", input_tokens=160_000) == fable52_rates
     opus55_rates = resolve_model_pricing("claude-opus-5-5")
     assert opus55_rates["input"] == 4.00
     assert opus55_rates["cached"] == 0.20
@@ -91,19 +115,25 @@ def test_resolve_model_pricing():
     assert resolve_model_pricing("claude-sonnet-4-5", tier="low", input_tokens=160_000) == sonnet_rates
 
     # Fuzzy matches
+    fuzzy_carbon = resolve_model_pricing("models/gemini-4-carbon-exp")
+    assert fuzzy_carbon == carbon_rates
+
     fuzzy_neon = resolve_model_pricing("models/gemini-4-neon-exp")
     assert fuzzy_neon == neon_rates
 
     fuzzy_hydrogen = resolve_model_pricing("models/gemini-4-hydrogen-exp")
     assert fuzzy_hydrogen == hydrogen_rates
 
-    fuzzy_flash = resolve_model_pricing("models/gemini-3.8-flash-exp")
+    fuzzy_flash_lite = resolve_model_pricing("models/gemini-3.5-flash-lite-exp")
+    assert fuzzy_flash_lite == flash_lite_rates
+
+    fuzzy_flash = resolve_model_pricing("models/gemini-3.8-flash-exp", as_of="2026-12-15")
     assert fuzzy_flash == flash_rates
 
-    # Tier fallbacks ("low" defaults to Gemini 3.8 Flash, "medium" to Gemini 4 Hydrogen, "strong" to Gemini 4 Neon)
+    # Tier fallbacks ("low" defaults to Gemini 3.5 Flash-Lite, "medium" to Gemini 4 Hydrogen, "strong" to Gemini 4 Neon, "ultra" to Gemini 4 Carbon)
     low_rates = resolve_model_pricing(tier="low")
     assert low_rates == TIER_FALLBACK_PRICING["low"]
-    assert low_rates == flash_rates
+    assert low_rates == flash_lite_rates
 
     med_rates = resolve_model_pricing(tier="medium")
     assert med_rates == TIER_FALLBACK_PRICING["medium"]
@@ -115,13 +145,29 @@ def test_resolve_model_pricing():
     argon_post_dec1 = resolve_model_pricing("gemini-4-argon", as_of="2026-12-01T00:00:00Z")
     assert argon_post_dec1 == {"input": 4.00, "cached": 0.20, "output": 20.00}
 
+    # Date-aware Jan 1, 2027 legacy Gemini 3.8 Flash rate cutover ($0.75/$0.075/$3.75 through 2026-12-31; $1.50/$0.15/$7.50 starting 2027-01-01)
+    flash38_pre_jan1 = resolve_model_pricing("gemini-3.8-flash", as_of="2026-12-31T23:59:59Z")
+    assert flash38_pre_jan1 == {"input": 0.75, "cached": 0.075, "output": 3.75}
+    flash38_post_jan1 = resolve_model_pricing("gemini-3.8-flash", as_of="2027-01-01T00:00:00Z")
+    assert flash38_post_jan1 == {"input": 1.50, "cached": 0.15, "output": 7.50}
+
     strong_rates = resolve_model_pricing(tier="strong")
     assert strong_rates == TIER_FALLBACK_PRICING["strong"]
     assert strong_rates == neon_rates
 
+    ultra_rates = resolve_model_pricing(tier="ultra")
+    assert ultra_rates == TIER_FALLBACK_PRICING["ultra"]
+    assert ultra_rates == carbon_rates
+
 
 def test_context_stepup_pricing_threshold():
-    """Verifies legacy Gemini Pro 2x >128k step-up while Gemini 4 Neon, Argon, Hydrogen, and Flash stay flat across 1M context."""
+    """Verifies legacy Gemini Pro 2x >128k step-up while Gemini 4 Carbon, Neon, Argon, Hydrogen, and Flash stay flat across 1M context."""
+    # Gemini 4 Carbon stays flat at $4.00 in / $0.20 cached / $20.00 out across its 1M unified context window
+    carbon_standard = resolve_model_pricing("gemini-4-carbon", input_tokens=100_000)
+    assert carbon_standard == {"input": 4.00, "cached": 0.20, "output": 20.00}
+    assert resolve_model_pricing("gemini-4-carbon", input_tokens=200_000) == carbon_standard
+    assert resolve_model_pricing(tier="ultra", input_tokens=200_000) == carbon_standard
+
     # Gemini 4 Neon stays flat at $3.00 in / $0.15 cached / $15.00 out across its 1M unified context window
     neon_standard = resolve_model_pricing("gemini-4-neon", input_tokens=100_000)
     assert neon_standard == {"input": 3.00, "cached": 0.15, "output": 15.00}
@@ -160,7 +206,10 @@ def test_context_stepup_pricing_threshold():
     hydrogen_stepup_med = resolve_model_pricing("gemini-4-hydrogen", tier="medium", input_tokens=500_000)
     assert hydrogen_stepup_med == hydrogen_stepup_low
 
-    flash_stepup = resolve_model_pricing("gemini-3.8-flash", input_tokens=150_000)
+    flash_lite_stepup = resolve_model_pricing("gemini-3.5-flash-lite", input_tokens=150_000)
+    assert flash_lite_stepup == {"input": 0.30, "cached": 0.03, "output": 2.50}
+
+    flash_stepup = resolve_model_pricing("gemini-3.8-flash", input_tokens=150_000, as_of="2026-12-15")
     assert flash_stepup["input"] == 0.75
     assert flash_stepup["cached"] == 0.075
     assert flash_stepup["output"] == 3.75
@@ -182,14 +231,24 @@ def test_context_stepup_pricing_threshold():
 
 def test_calculate_token_cost_uncached():
     """Verifies cost computation for purely uncached token usage."""
-    # 1,000,000 input tokens on Gemini 3.8 Flash @ $0.75/1M = $0.75
-    # 1,000,000 output tokens on Gemini 3.8 Flash @ $3.75/1M = $3.75
-    # Total = $4.50
+    # 1,000,000 input tokens on Gemini 3.5 Flash-Lite @ $0.30/1M = $0.30
+    # 1,000,000 output tokens on Gemini 3.5 Flash-Lite @ $2.50/1M = $2.50
+    # Total = $2.80
+    cost_lite = calculate_token_cost(
+        input_tokens=1_000_000,
+        output_tokens=1_000_000,
+        cached_tokens=0,
+        model_name="gemini-3.5-flash-lite",
+    )
+    assert cost_lite == 2.80
+
+    # Legacy 3.8 Flash pre-Jan 1 promo rate check
     cost = calculate_token_cost(
         input_tokens=1_000_000,
         output_tokens=1_000_000,
         cached_tokens=0,
         model_name="gemini-3.8-flash",
+        as_of="2026-12-15",
     )
     assert cost == 4.50
 
@@ -238,7 +297,7 @@ def test_calculate_token_cost_with_caching_discount():
     )
     assert hydrogen_savings == 1.14
 
-    # 1,000,000 input tokens total, where 800,000 are cached on Gemini 3.8 Flash (90% discount):
+    # 1,000,000 input tokens total, where 800,000 are cached on legacy Gemini 3.8 Flash (90% discount, pre-Jan 1):
     # Uncached: 200,000 * $0.75 / 1M = $0.150
     # Cached:   800,000 * $0.075 / 1M = $0.060
     # Output:   100,000 * $3.75 / 1M = $0.375
@@ -248,6 +307,7 @@ def test_calculate_token_cost_with_caching_discount():
         output_tokens=100_000,
         cached_tokens=800_000,
         model_name="gemini-3.8-flash",
+        as_of="2026-12-15",
     )
     assert cost == 0.585
 
@@ -256,6 +316,7 @@ def test_calculate_token_cost_with_caching_discount():
         input_tokens=1_000_000,
         cached_tokens=800_000,
         model_name="gemini-3.8-flash",
+        as_of="2026-12-15",
     )
     assert savings == 0.54
 
