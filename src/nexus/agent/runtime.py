@@ -41,6 +41,7 @@ from nexus.core.trace import AgentTracer
 from nexus.shared_tools.shared import (
     close_browser_tabs,
     create_calendar_event,
+    create_contact,
     create_email_draft,
     create_file,
     delete_calendar_event,
@@ -63,6 +64,7 @@ from nexus.shared_tools.shared import (
     read_file,
     read_webpage,
     render_resume_documents,
+    search_contacts,
     search_vault,
     search_web,
     send_self_email,
@@ -71,6 +73,7 @@ from nexus.shared_tools.shared import (
     transcribe_media,
     trash_emails,
     update_calendar_event,
+    update_contact,
 )
 
 # ── Agent Tracers & Subagent Serial Counter ──────────────────────────────────
@@ -240,8 +243,8 @@ def is_thread_cancelled(thread_id: Optional[str]) -> bool:
 # ── Core & Subagent Capability-Attenuated Tool Sets ──────────────────────────
 
 # Literal union constraining subagent tool-binding profiles:
-# - `"readonly"` (default): 12 Vault + external/browser/email/calendar readers + `spawn_conversation`
-# - `"drafter"`: 16 tools (`"readonly"` + 4 HITL Vault mutators)
+# - `"readonly"` (default): 13 Vault + external/browser/email/calendar/contacts readers + `spawn_conversation`
+# - `"drafter"`: 17 tools (`"readonly"` + 4 HITL Vault mutators)
 # - `"vault_readonly"`: lean 4-tool Vault-only reader profile (eliminates ~3k external tool-schema tokens)
 # - `"vault_drafter"`: lean 8-tool Vault-only reader + HITL writer profile
 SubagentCapabilityProfile = Literal["readonly", "drafter", "vault_readonly", "vault_drafter"]
@@ -274,6 +277,9 @@ CORE_TOOLS = [
     create_calendar_event,
     update_calendar_event,
     delete_calendar_event,
+    search_contacts,
+    create_contact,
+    update_contact,
     send_telegram_notification,
     transcribe_media,
     render_resume_documents,
@@ -315,6 +321,7 @@ SUBAGENT_TOOLS_READONLY = [
     read_browser_tabs,
     fetch_emails,
     get_calendar_schedule,
+    search_contacts,
     spawn_conversation,
 ]
 

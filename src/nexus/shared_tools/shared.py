@@ -1,7 +1,7 @@
 """
 shared.py — Canonical Unified @tool Registry for NexusAgent and the Nexus MCP Server.
 Defines every typed Nexus capability once (Vault navigation, surgical HITL file edits,
-capture-cached web/YouTube/email readers, Gmail mutations, Google Calendar, Chrome Browser
+capture-cached web/YouTube/email readers, Gmail mutations, Google Calendar, Google Contacts, Chrome Browser
 Bridge, Tavily search, Telegram notifications, media transcription, resume compiler,
 Android ADB ingestion, conversation export, and branch spawning).
 """
@@ -2177,6 +2177,179 @@ def delete_calendar_event(event_id: str) -> str:
         return f"❌ Failed to delete event '{event_id}': Event not found or deletion failed on Google Calendar."
     except Exception as exc:
         return f"❌ Failed to delete event '{event_id}': {exc}"
+
+
+# ── 4b. Google Contacts (People API v1) Tools ────────────────────────────────
+
+@tool
+def search_contacts(
+    query: str = "",
+    resource_name: str = "",
+    max_results: int = 20,
+    include_other_contacts: bool = True,
+) -> str:
+    """Search, list, or fetch Google Contacts (My Contacts + optional Other Contacts).
+
+    Args:
+        query: Name, email, phone fragment, company, or notes search. Empty lists My Contacts.
+        resource_name: Exact ID (`people/...` or `otherContacts/...`) to fetch one contact directly.
+        max_results: Max results (default 20).
+        include_other_contacts: Also search Gmail auto-saved Other Contacts (default True).
+    """
+    from nexus.shared_tools.contacts_engine import (
+        format_contacts_as_markdown,
+        get_contact,
+        list_contacts,
+        search_contacts as _search_contacts,
+    )
+
+    try:
+        if resource_name.strip():
+            res = get_contact(resource_name=resource_name)
+            if res.get("status") == "error":
+                return f"❌ Failed to fetch contact '{resource_name}': {res.get('error')}"
+            return format_contacts_as_markdown([res], title=f"Contact: {res.get('display_name')}")
+
+        if query.strip():
+            res = _search_contacts(
+                query=query,
+                max_results=max_results,
+                include_other_contacts=include_other_contacts,
+            )
+            if res.get("status") == "error":
+                return f"❌ Failed to search contacts for '{query}': {res.get('error')}"
+            return format_contacts_as_markdown(
+                res.get("contacts") or [],
+                title=f"Contacts matching '{query}'",
+                warnings=res.get("warnings"),
+            )
+
+        res = list_contacts(max_results=max_results, include_other_contacts=False)
+        if res.get("status") == "error":
+            return f"❌ Failed to list contacts: {res.get('error')}"
+        return format_contacts_as_markdown(
+            res.get("contacts") or [],
+            title="Google Contacts",
+            warnings=res.get("warnings"),
+        )
+    except Exception as exc:
+        return f"❌ Failed to query Google Contacts: {exc}"
+
+
+@tool
+def create_contact(
+    given_name: str = "",
+    family_name: str = "",
+    emails: Optional[List[str]] = None,
+    phones: Optional[List[str]] = None,
+    company: str = "",
+    job_title: str = "",
+    addresses: Optional[List[str]] = None,
+    birthday: str = "",
+    notes: str = "",
+    urls: Optional[List[str]] = None,
+    nickname: str = "",
+) -> str:
+    """Create a saved Google Contact (My Contacts). Lists accept optional `label:value` strings (e.g. `work:a@b.com`).
+
+    Args:
+        given_name: First name.
+        family_name: Last name.
+        emails: Email list.
+        phones: Phone list.
+        company: Organization name.
+        job_title: Job title.
+        addresses: Postal address list.
+        birthday: `YYYY-MM-DD`, `--MM-DD`, or `MM-DD`.
+        notes: Plain-text notes.
+        urls: URL list.
+        nickname: Nickname.
+    """
+    from nexus.shared_tools.contacts_engine import create_contact as _create_contact
+
+    try:
+        res = _create_contact(
+            given_name=given_name,
+            family_name=family_name,
+            emails=emails,
+            phones=phones,
+            company=company,
+            job_title=job_title,
+            addresses=addresses,
+            birthday=birthday,
+            notes=notes,
+            urls=urls,
+            nickname=nickname,
+        )
+        if res.get("status") == "error":
+            return f"❌ Failed to create contact: {res.get('error')}"
+        details: List[str] = []
+        if res.get("phones"):
+            details.append(f"Phone: {', '.join(p['value'] for p in res['phones'])}")
+        if res.get("emails"):
+            details.append(f"Email: {', '.join(e['value'] for e in res['emails'])}")
+        suffix = f" ({'; '.join(details)})" if details else ""
+        return f"✅ Contact created: {res.get('display_name')} (ID: `{res.get('resource_name')}`){suffix}."
+    except Exception as exc:
+        return f"❌ Failed to create contact: {exc}"
+
+
+@tool
+def update_contact(
+    resource_name: str,
+    given_name: Optional[str] = None,
+    family_name: Optional[str] = None,
+    emails: Optional[List[str]] = None,
+    phones: Optional[List[str]] = None,
+    company: Optional[str] = None,
+    job_title: Optional[str] = None,
+    addresses: Optional[List[str]] = None,
+    birthday: Optional[str] = None,
+    notes: Optional[str] = None,
+    urls: Optional[List[str]] = None,
+    nickname: Optional[str] = None,
+    replace_lists: bool = False,
+) -> str:
+    """Update a My Contacts entry (`people/...`) via fetch-then-merge. Omit fields to keep them; pass `""` to clear text fields.
+
+    Args:
+        resource_name: Contact ID from `search_contacts`.
+        given_name: New first name.
+        family_name: New last name.
+        emails: Emails to merge (or replace).
+        phones: Phones to merge (or replace).
+        company: New company.
+        job_title: New job title.
+        addresses: Addresses to merge (or replace).
+        birthday: `YYYY-MM-DD`, `--MM-DD`, `MM-DD`, or `""`.
+        notes: Notes or `""`.
+        urls: URLs to merge (or replace).
+        nickname: Nickname or `""`.
+        replace_lists: If True, overwrite/clear list fields instead of merging (default False).
+    """
+    from nexus.shared_tools.contacts_engine import update_contact as _update_contact
+
+    try:
+        res = _update_contact(
+            resource_name=resource_name,
+            given_name=given_name,
+            family_name=family_name,
+            emails=emails,
+            phones=phones,
+            company=company,
+            job_title=job_title,
+            addresses=addresses,
+            birthday=birthday,
+            notes=notes,
+            urls=urls,
+            nickname=nickname,
+            replace_lists=replace_lists,
+        )
+        if res.get("status") == "error":
+            return f"❌ Failed to update contact '{resource_name}': {res.get('error')}"
+        return f"✅ Contact updated: {res.get('display_name')} (ID: `{res.get('resource_name')}`)."
+    except Exception as exc:
+        return f"❌ Failed to update contact '{resource_name}': {exc}"
 
 
 # ── 5. Live Web, Browser Bridge, YouTube & Domain Utilities ──────────────────

@@ -40,7 +40,7 @@ from nexus.core.logger import setup_logger
 mcp = FastMCP(
     "nexus",
     instructions=(
-        "Unified Nexus Agentic Engine MCP server (Obsidian Vault search/HITL, Gmail, Google Calendar, "
+        "Unified Nexus Agentic Engine MCP server (Obsidian Vault search/HITL, Gmail, Google Calendar, Google Contacts, "
         "Chrome Browser Bridge, Tavily web search, cache:// captures, YouTube/media transcription, and portfolio tools). "
         "IDE agents with native filesystem tools should use native tools for Engine code and local Vault reads "
         "(backed by the External Agent Adapter hook for HITL overlays and instruction sync), and route Vault writes "

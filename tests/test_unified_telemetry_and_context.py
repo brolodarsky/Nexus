@@ -334,6 +334,8 @@ def test_modular_instructions_and_subagent_capability_profiles(monkeypatch: pyte
         "create_calendar_event",
         "update_calendar_event",
         "delete_calendar_event",
+        "create_contact",
+        "update_contact",
         "modify_emails",
         "trash_emails",
         "create_email_draft",
@@ -350,6 +352,7 @@ def test_modular_instructions_and_subagent_capability_profiles(monkeypatch: pyte
     }
 
     assert "spawn_conversation" in readonly_names
+    assert "search_contacts" in readonly_names
     assert vault_mutators.isdisjoint(readonly_names)
     assert stripped_mutators.isdisjoint(readonly_names)
     assert vault_mutators.issubset(drafter_names)
