@@ -49,12 +49,14 @@ from nexus.shared_tools.shared import (
     export_agent_conversation,
     fetch_emails,
     fill_browser_form,
+    fill_pdf_form,
     get_calendar_schedule,
     get_directory_structure,
     get_hitl_outcomes,
     get_recent_modifications,
     get_youtube_transcript,
     ingest_phone_chat,
+    inspect_pdf_form,
     list_browser_tabs,
     modify_emails,
     modify_file,
@@ -286,6 +288,8 @@ CORE_TOOLS = [
     ingest_phone_chat,
     export_agent_conversation,
     spawn_conversation,
+    inspect_pdf_form,
+    fill_pdf_form,
 ]
 
 # Lean Vault-only read profile (`capability_profile="vault_readonly"` — 4 tools):

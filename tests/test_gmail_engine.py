@@ -1165,3 +1165,79 @@ def test_send_self_email_sends_multipart_html_and_enforces_primary_only(monkeypa
         gmail_engine.send_self_email(subject="Blocked", body="Body", account="mem10065@gmail.com")
 
 
+def test_create_draft_with_attachments_and_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """Verify MIME attachment encoding, metadata echo, missing/oversize guards, and CLI `--attach`."""
+    captured: list[dict] = []
+    svc = MagicMock()
+
+    def fake_create(userId="me", body=None):
+        captured.append(body)
+        mock_exec = MagicMock()
+        mock_exec.execute.return_value = {"id": "draft_att_1", "message": {"id": "m_att_1", "threadId": "t_att_1"}}
+        return mock_exec
+
+    svc.users.return_value.drafts.return_value.create.side_effect = fake_create
+    monkeypatch.setattr(gmail_engine, "get_gmail_service", lambda account="default": svc)
+    monkeypatch.setattr(gmail_engine, "get_token_filename", lambda account="default": "token_gmail.json")
+    monkeypatch.setattr(gmail_engine, "resolve_account_display_name", lambda acc, tf: "williamvolodarsky@gmail.com")
+
+    pdf_file = tmp_path / "filled_form.pdf"
+    pdf_bytes = b"%PDF-1.4 fake filled form payload"
+    pdf_file.write_bytes(pdf_bytes)
+
+    res = gmail_engine.create_draft(
+        to="Luke.Elgee@Horizon-House.com",
+        subject="ID Pass Form",
+        body="Attached is my completed form.",
+        account="default",
+        attachments=[str(pdf_file)],
+    )
+    assert res["draft_id"] == "draft_att_1"
+    assert len(res["attachments"]) == 1
+    assert res["attachments"][0]["filename"] == "filled_form.pdf"
+    assert res["attachments"][0]["mime_type"] == "application/pdf"
+    assert res["attachments"][0]["size_bytes"] == len(pdf_bytes)
+
+    parsed = email_lib.message_from_bytes(
+        base64.urlsafe_b64decode(captured[-1]["message"]["raw"]),
+        policy=email_lib.policy.default,
+    )
+    assert parsed.is_multipart()
+    attachments = list(parsed.iter_attachments())
+    assert len(attachments) == 1
+    assert attachments[0].get_filename() == "filled_form.pdf"
+    assert attachments[0].get_content_type() == "application/pdf"
+    assert attachments[0].get_payload(decode=True) == pdf_bytes
+
+    # Missing file guard
+    with pytest.raises(FileNotFoundError, match="Draft attachment not found"):
+        gmail_engine.create_draft(
+            to="a@example.com", subject="S", body="B", attachments=[str(tmp_path / "missing.pdf")]
+        )
+
+    # Size limit guard (override cap to keep test tiny and instant)
+    monkeypatch.setattr(gmail_engine, "MAX_DRAFT_ATTACHMENTS_BYTES", 10)
+    with pytest.raises(ValueError, match="exceeds Gmail's"):
+        gmail_engine.create_draft(to="a@example.com", subject="S", body="B", attachments=[str(pdf_file)])
+
+    # CLI --draft ... --attach wires cleanly
+    monkeypatch.setattr(gmail_engine, "MAX_DRAFT_ATTACHMENTS_BYTES", 25 * 1024 * 1024)
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "gmail_engine",
+            "--draft",
+            "Luke.Elgee@Horizon-House.com",
+            "ID Pass Form",
+            "Attached.",
+            "--attach",
+            str(pdf_file),
+        ],
+    )
+    gmail_engine.main()
+    assert "1 attachment(s)" in capsys.readouterr().out
+
+
+

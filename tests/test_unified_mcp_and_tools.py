@@ -31,13 +31,13 @@ from nexus.shared_tools import shared as shared_mod
 
 
 def test_unified_mcp_and_agent_tool_parity() -> None:
-    """`FastMCP` and `NexusAgent` (`TOOLS`) expose the exact same 36 tools, with legacy splits removed."""
+    """`FastMCP` and `NexusAgent` (`TOOLS`) expose the exact same 38 tools, with legacy splits removed."""
     agent_names = [t.name for t in TOOLS]
     mcp_tools = mcp._tool_manager.list_tools()
     mcp_names = [t.name for t in mcp_tools]
 
-    assert len(CORE_TOOLS) == 35
-    assert len(TOOLS) == 36
+    assert len(CORE_TOOLS) == 37
+    assert len(TOOLS) == 38
     assert agent_names == mcp_names
 
     # Retired tools/modules must not exist
@@ -61,12 +61,14 @@ def test_unified_mcp_and_agent_tool_parity() -> None:
         "search_contacts",
         "create_contact",
         "update_contact",
+        "inspect_pdf_form",
+        "fill_pdf_form",
     }
     assert expected_promoted <= set(agent_names)
 
 
 def test_slimmed_tool_descriptions_budget() -> None:
-    """All 36 unified tool descriptions stay compact (< 20,000 chars) after docstring slimming."""
+    """All 38 unified tool descriptions stay compact (< 20,000 chars) after docstring slimming."""
     total_desc_chars = sum(len(t.description) for t in TOOLS)
     assert total_desc_chars < 20_000
 
@@ -136,11 +138,13 @@ def test_promoted_gmail_mutation_and_draft_tools(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(gmail_engine, "modify_labels", fake_modify)
     monkeypatch.setattr(gmail_engine, "trash_message", lambda message_id, account="default", service=None: True)
-    monkeypatch.setattr(
-        gmail_engine,
-        "create_draft",
-        lambda **kwargs: {"account": kwargs["account"], "draft_id": "d1", "message_id": "m1", "thread_id": "t1"},
-    )
+    captured_draft_kwargs: dict = {}
+
+    def fake_create_draft(**kwargs):
+        captured_draft_kwargs.update(kwargs)
+        return {"account": kwargs["account"], "draft_id": "d1", "message_id": "m1", "thread_id": "t1"}
+
+    monkeypatch.setattr(gmail_engine, "create_draft", fake_create_draft)
     monkeypatch.setattr(
         gmail_engine,
         "send_self_email",
@@ -168,10 +172,17 @@ def test_promoted_gmail_mutation_and_draft_tools(monkeypatch: pytest.MonkeyPatch
 
     draft_res = json.loads(
         shared_mod.create_email_draft.invoke(
-            {"to": "a@example.com", "subject": "Hi", "body": "Body", "account": "primary"}
+            {
+                "to": "a@example.com",
+                "subject": "Hi",
+                "body": "Body",
+                "account": "primary",
+                "attachments": ["/tmp/filled.pdf"],
+            }
         )
     )
     assert draft_res["draft_id"] == "d1"
+    assert captured_draft_kwargs["attachments"] == ["/tmp/filled.pdf"]
 
     self_res = json.loads(
         shared_mod.send_self_email.invoke(
@@ -238,3 +249,23 @@ def test_promoted_resume_adb_and_export_tools(
     )
     assert "Exported 1 steps" in ok_export
     assert (vault_dir / "0. Inbox" / "Exported.md").exists()
+
+
+def test_promoted_pdf_tools_delegate_and_catch_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`inspect_pdf_form` and `fill_pdf_form` wrappers serialize JSON and catch errors cleanly."""
+    from nexus.shared_tools import pdf_engine
+
+    monkeypatch.setattr(pdf_engine, "inspect_pdf_form", lambda **kwargs: {"mode": "flat", "pdf": kwargs["pdf_path"]})
+    monkeypatch.setattr(pdf_engine, "fill_pdf_form", lambda **kwargs: {"output_path": "out.pdf", "overlays_applied": 1})
+
+    insp = json.loads(shared_mod.inspect_pdf_form.invoke({"pdf_path": "form.pdf"}))
+    assert insp["mode"] == "flat"
+    filled = json.loads(shared_mod.fill_pdf_form.invoke({"pdf_path": "form.pdf", "text_overlays": []}))
+    assert filled["output_path"] == "out.pdf"
+
+    def boom(**_kwargs):
+        raise FileNotFoundError("no such pdf")
+
+    monkeypatch.setattr(pdf_engine, "inspect_pdf_form", boom)
+    err_out = json.loads(shared_mod.inspect_pdf_form.invoke({"pdf_path": "missing.pdf"}))
+    assert "no such pdf" in err_out["error"]

@@ -66,6 +66,8 @@ SECRETS_DIR: str = str(PROJECT_ROOT / ".secrets")
 ATTACHMENT_CACHE_DIR: str = str(PROJECT_ROOT / "logs" / "email_attachments")
 # Cap in-memory document parsing at Gmail's 25 MB attachment ceiling to prevent OOM on malformed payloads
 MAX_ATTACHMENT_PARSE_BYTES: int = 25 * 1024 * 1024
+# Cap cumulative raw draft attachment size at Gmail's 25 MB message ceiling
+MAX_DRAFT_ATTACHMENTS_BYTES: int = 25 * 1024 * 1024
 # Inline images smaller than 2 KB (e.g., 1x1 beacons, social icons) are skipped during disk staging
 MIN_INLINE_IMAGE_SAVE_BYTES: int = 2048
 DEFAULT_TOKEN_FILENAME: str = "token_gmail.json"  # Primary cache; custom accounts use token_gmail_<email>.json
@@ -1714,6 +1716,7 @@ def create_draft(
     account: str = "default",
     service: Optional[Resource] = None,
     send_as: Optional[str] = None,
+    attachments: Optional[list[str]] = None,
 ) -> dict[str, Any]:
     """
     Create a Gmail draft (never sends). The user reviews and hits Send in Gmail.
@@ -1726,9 +1729,10 @@ def create_draft(
         account: Account email or alias from which to draft (or 'all' when paired with `send_as`).
         service: Optional pre-built Resource client.
         send_as: Optional verified Gmail 'Send mail as' email (or 'Display Name <email>') for the From header.
+        attachments: Optional list of local file paths to attach as MIME parts (total raw size <= 25 MB).
 
     Returns:
-        dict: account, draft_id, message_id, thread_id (plus send_as when specified).
+        dict: account, draft_id, message_id, thread_id (plus send_as and attachments metadata when specified).
     """
     formatted_from = ""
     if send_as and send_as.strip():
@@ -1752,6 +1756,41 @@ def create_draft(
         mime["From"] = formatted_from
     mime["To"] = to
     mime.set_content(body)
+
+    # Validate and attach any requested local files as RFC-compliant MIME parts (enforcing Gmail's 25 MB cap).
+    attached_meta: list[dict[str, Any]] = []
+    if attachments:
+        total_bytes = 0
+        for raw_path in attachments:
+            if not raw_path or not str(raw_path).strip():
+                continue
+            path_str = os.path.expanduser(str(raw_path).strip())
+            if not os.path.exists(path_str):
+                raise FileNotFoundError(f"Draft attachment not found: {path_str}")
+            if not os.path.isfile(path_str):
+                raise ValueError(f"Draft attachment path is not a regular file: {path_str}")
+            file_size = os.path.getsize(path_str)
+            total_bytes += file_size
+            if total_bytes > MAX_DRAFT_ATTACHMENTS_BYTES:
+                raise ValueError(
+                    f"Total draft attachment size ({_format_byte_size(total_bytes)}) exceeds "
+                    f"Gmail's {_format_byte_size(MAX_DRAFT_ATTACHMENTS_BYTES)} limit."
+                )
+            guessed_mime, _ = mimetypes.guess_type(path_str)
+            mime_type = guessed_mime or "application/octet-stream"
+            maintype, subtype = mime_type.split("/", 1)
+            filename = os.path.basename(path_str)
+            with open(path_str, "rb") as fh:
+                payload = fh.read()
+            mime.add_attachment(payload, maintype=maintype, subtype=subtype, filename=filename)
+            attached_meta.append(
+                {
+                    "filename": filename,
+                    "mime_type": mime_type,
+                    "size_bytes": len(payload),
+                    "size": _format_byte_size(len(payload)),
+                }
+            )
 
     thread_id: Optional[str] = None
     if reply_to_message_id:
@@ -1779,6 +1818,8 @@ def create_draft(
     }
     if formatted_from:
         result["send_as"] = formatted_from
+    if attached_meta:
+        result["attachments"] = attached_meta
     return result
 
 
@@ -2111,6 +2152,13 @@ def main():
         metavar="EMAIL",
         help="Verified Gmail 'Send mail as' address (or 'Name <email>') for --draft From header (works with --account all)",
     )
+    parser.add_argument(
+        "--attach",
+        nargs="*",
+        default=None,
+        metavar="FILE",
+        help="Local file path(s) to attach to --draft (cumulative raw size <= 25 MB)",
+    )
     parser.add_argument("--modify", metavar="MESSAGE_ID", help="Change labels on a message (use with --add/--remove)")
     parser.add_argument("--add", nargs="*", default=[], help="Label names to add (with --modify)")
     parser.add_argument("--remove", nargs="*", default=[], help="Label names to remove (with --modify)")
@@ -2194,9 +2242,12 @@ def main():
             reply_to_message_id=args.reply_to,
             account=args.account,
             send_as=args.send_as,
+            attachments=args.attach,
         )
         from_suffix = f" as '{res['send_as']}'" if res.get("send_as") else ""
-        print(f"[Nexus] Draft created for account '{res.get('account', args.account)}'{from_suffix} (draft {res['draft_id']}, thread {res['thread_id']}). Review and send in Gmail.")
+        att_list = res.get("attachments") or []
+        att_suffix = f", {len(att_list)} attachment(s)" if att_list else ""
+        print(f"[Nexus] Draft created for account '{res.get('account', args.account)}'{from_suffix} (draft {res['draft_id']}, thread {res['thread_id']}{att_suffix}). Review and send in Gmail.")
         return
 
     if args.send_self:

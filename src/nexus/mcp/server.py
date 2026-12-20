@@ -28,6 +28,7 @@ from nexus.adapters.bridge import (
     resolve_active_external_session,
 )
 from nexus.agent.graph import TOOLS
+from nexus.core.cache_gc import prune_ephemeral_caches
 from nexus.core.engine_constitution import inject_root_instructions
 from nexus.core.hitl_queue import (
     get_hitl_execution_context,
@@ -131,6 +132,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if args.transport == "stdio":
         os.environ["NEXUS_STDIO_MCP"] = "1"
         setup_logger()
+
+    # Best-effort ephemeral staging cache GC on MCP boot; stderr-only via redirect_stdout so stdio JSON-RPC stays clean
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            prune_ephemeral_caches()
+    except Exception:
+        pass
 
     mcp.run(transport=args.transport)
 

@@ -1978,6 +1978,7 @@ def create_email_draft(
     reply_to_message_id: Optional[str] = None,
     account: str = "default",
     send_as: Optional[str] = None,
+    attachments: Optional[List[str]] = None,
 ) -> str:
     """Create a Gmail draft without sending (user reviews and sends manually in Gmail).
 
@@ -1988,6 +1989,7 @@ def create_email_draft(
         reply_to_message_id: Optional Gmail message ID to thread this draft as a reply.
         account: Concrete account alias (or `"all"` when `send_as` is provided).
         send_as: Optional verified Gmail `'Send mail as'` email for the `From` header.
+        attachments: Optional local file paths to attach (<= 25 MB total).
     """
     from nexus.shared_tools import gmail_engine
 
@@ -1999,6 +2001,7 @@ def create_email_draft(
             reply_to_message_id=reply_to_message_id,
             account=account,
             send_as=send_as,
+            attachments=attachments,
         )
         return json.dumps(res, ensure_ascii=False)
     except Exception as exc:
@@ -2940,3 +2943,86 @@ def spawn_conversation(
         return receipt
     except Exception as exc:
         return f"Error spawning conversation '{title}': {exc}"
+
+
+# Signature breakdown for inspect_pdf_form:
+# - pdf_path: Local path to the source `.pdf` form.
+# - pages: Optional 1-indexed page numbers to inspect (default all).
+# - render_grid: When True, writes labeled coordinate-grid PNG(s) under `logs/pdf_work/`.
+# - detect_lines: When True on flat pages, returns NumPy-detected underline coords `{x0, x1, y, width}`.
+@tool
+def inspect_pdf_form(
+    pdf_path: str,
+    pages: Optional[List[int]] = None,
+    render_grid: bool = True,
+    detect_lines: bool = True,
+    grid_step: int = 50,
+) -> str:
+    """Inspect a PDF form (`acroform`, `flat`, or `hybrid`), returning widgets or flat-page lines + gridded PNG paths.
+
+    Args:
+        pdf_path: Local path to the source `.pdf`.
+        pages: Optional 1-indexed pages to inspect.
+        render_grid: Save coordinate-grid PNG(s) for vision placement (default: True).
+        detect_lines: Detect horizontal underlines on flat pages (default: True).
+        grid_step: Major grid interval in PDF points (default: 50).
+    """
+    from nexus.shared_tools import pdf_engine
+
+    try:
+        res = pdf_engine.inspect_pdf_form(
+            pdf_path=pdf_path,
+            pages=pages,
+            render_grid=render_grid,
+            detect_lines=detect_lines,
+            grid_step=grid_step,
+        )
+        return json.dumps(res, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"error": f"inspect_pdf_form failed: {exc}"})
+
+
+# Signature breakdown for fill_pdf_form:
+# - field_values: Dict mapping AcroForm `field_name` -> value.
+# - text_overlays: List of `{page, x, y, text, font_size?, font?, color?, max_width?, align?}`.
+# - checkmarks: List of `{page, x, y, style? ("check"|"x"), size?, color?}`.
+# - image_overlays: List of `{page, rect: [x0, y0, x1, y1], image_path? ("default_signature")}`.
+@tool
+def fill_pdf_form(
+    pdf_path: str,
+    output_path: Optional[str] = None,
+    field_values: Optional[Dict[str, Any]] = None,
+    text_overlays: Optional[List[Dict[str, Any]]] = None,
+    checkmarks: Optional[List[Dict[str, Any]]] = None,
+    image_overlays: Optional[List[Dict[str, Any]]] = None,
+    flatten: bool = True,
+    render_preview: bool = True,
+) -> str:
+    """Fill AcroForm fields and/or flat PDF overlays (text, checkmarks, signature image) into a new PDF with QA preview PNGs.
+
+    Args:
+        pdf_path: Source `.pdf` path (never overwritten in-place).
+        output_path: Output path (defaults to `logs/pdf_outputs/<stem>_filled.pdf`).
+        field_values: AcroForm `{field_name: value}` map.
+        text_overlays: Flat text items `{page, x, y, text, font_size?, font?, color?, max_width?, align?}`.
+        checkmarks: Vector marks `{page, x, y, style?, size?, color?}`.
+        image_overlays: Image stamps `{page, rect:[x0,y0,x1,y1], image_path?}`.
+        flatten: Bake AcroForm widgets into page graphics (default: True).
+        render_preview: Save filled page PNG(s) for visual QA (default: True).
+    """
+    from nexus.shared_tools import pdf_engine
+
+    try:
+        res = pdf_engine.fill_pdf_form(
+            pdf_path=pdf_path,
+            output_path=output_path,
+            field_values=field_values,
+            text_overlays=text_overlays,
+            checkmarks=checkmarks,
+            image_overlays=image_overlays,
+            flatten=flatten,
+            render_preview=render_preview,
+        )
+        return json.dumps(res, ensure_ascii=False)
+    except Exception as exc:
+        return json.dumps({"error": f"fill_pdf_form failed: {exc}"})
