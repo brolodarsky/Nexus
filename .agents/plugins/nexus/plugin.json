@@ -1,3 +1,5 @@
 {
-  "name": "nexus"
+  "name": "nexus",
+  "displayName": "Nexus",
+  "description": "Unified Nexus Agentic Engine MCP server (Obsidian Vault HITL, Gmail, Google Calendar, Google Contacts, Chrome Browser Bridge, web/media capture) and External Agent Adapter hooks."
 }

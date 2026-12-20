@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "..\\..\\..\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
+            "command": "C:\\Users\\Willi\\Documents\\Projects\\Nexus\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
             "timeout": 10
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "..\\..\\..\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
+            "command": "C:\\Users\\Willi\\Documents\\Projects\\Nexus\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
             "timeout": 10
           }
         ]
@@ -28,7 +28,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "..\\..\\..\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
+            "command": "C:\\Users\\Willi\\Documents\\Projects\\Nexus\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
             "timeout": 10
           }
         ]
@@ -37,7 +37,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "..\\..\\..\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
+        "command": "C:\\Users\\Willi\\Documents\\Projects\\Nexus\\.venv\\Scripts\\python.exe -m nexus.adapters.hook_cli --harness antigravity",
         "timeout": 10
       }
     ]

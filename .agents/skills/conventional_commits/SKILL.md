@@ -46,4 +46,5 @@ Use a short noun describing the affected area:
 ## Batching and Push Rules
 
 - Batch local commits: Do not run `git commit` after every minor file edit. Group related changes (e.g., script + skill + docs) into a single logical commit at the end of a milestone.
-- Defer pushes: Batch logical commits locally and only run `git push` at the conclusion of the task or session to minimize confirmation noise.
+- Stage explicit paths only: Always run `git add <paths>` (never `git add -A` or `git add .`) on a shared working tree so sibling agents' in-flight edits and excluded `Vault/` files are never swept into your commit.
+- Proactive commit & push: Run `git commit` and `git push` automatically once a Builder milestone is verified (tests green, docs/changeset updated, and any required live check confirmed) without waiting to be asked. Hold the commit only while awaiting a manual reload or live verification, then commit and push immediately once verified.

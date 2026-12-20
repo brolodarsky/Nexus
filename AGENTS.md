@@ -41,5 +41,6 @@ For work writing engine code, modifying Vault structure, adding/modifying tools,
 | Individual note creation, edits, or deletions in `Vault/` | ❌ | ❌ | — |
 
 - Git covers the Engine (tools, skills, workflows, project docs) and Vault *structure*, not individual notes. Notes are encrypted and backed up locally. Avoid micro-commits.
+- **Proactive Milestone Commit & Push:** At the end of every verified Builder milestone (tests green, project docs + changeset synced, and any required live check complete), proactively stage **only your own explicit file paths** (`git add <paths>`—never `git add -A` / `git add .` on a shared working tree so sibling agents' in-flight edits and excluded `Vault/` files are never swept in), run `git commit` (`conventional_commits` skill), and run `git push` without waiting to be asked. Hold the commit only while awaiting a manual reload or live verification, then commit and push immediately once verified.
 - Commit messages follow Conventional Commits (`conventional_commits` skill).
 - Changesets: new file `.changeset/<unique-name>.md` with frontmatter `type: major|minor|patch`. Never edit `CHANGELOG.md` / `CHANGELOG-RECENT.md` directly.
