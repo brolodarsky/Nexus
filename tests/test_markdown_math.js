@@ -64,7 +64,7 @@ Module._load = function (request, parent, isMain) {
 
 const mod = new Module("MarkdownMessage.js");
 mod._compile(compiled, "MarkdownMessage.js");
-const { preprocessObsidianMarkdown, MARKDOWN_COMPONENTS, remarkSoftBreaks } = mod.exports;
+const { preprocessObsidianMarkdown, MARKDOWN_COMPONENTS, remarkSoftBreaks, remarkHtmlBreaks } = mod.exports;
 
 (async () => {
   // Verify KaTeX CSS/JS alignment (must both resolve to 0.16.x with no nested rehype-katex override)
@@ -86,7 +86,8 @@ const { preprocessObsidianMarkdown, MARKDOWN_COMPONENTS, remarkSoftBreaks } = mo
     .use(remarkParse)
     .use(remarkGfm)
     .use(remarkMath)
-    .use(remarkRehype)
+    .use(remarkHtmlBreaks)
+    .use(remarkRehype, { allowDangerousHtml: true })
     .use(rehypeKatex, { strict: false, throwOnError: false });
 
   async function renderAst(md) {
@@ -206,8 +207,9 @@ const { preprocessObsidianMarkdown, MARKDOWN_COMPONENTS, remarkSoftBreaks } = mo
     .use(remarkParse)
     .use(remarkGfm)
     .use(remarkMath)
+    .use(remarkHtmlBreaks)
     .use(remarkSoftBreaks)
-    .use(remarkRehype)
+    .use(remarkRehype, { allowDangerousHtml: true })
     .use(rehypeKatex, { strict: false, throwOnError: false });
 
   async function renderSoftBreakAst(md) {
@@ -275,6 +277,84 @@ const { preprocessObsidianMarkdown, MARKDOWN_COMPONENTS, remarkSoftBreaks } = mo
     !chatMsgItemSrc.includes('className="whitespace-pre-wrap"'),
     "ChatMessageItem.tsx must not pass whitespace-pre-wrap to user MarkdownMessage"
   );
+
+  // 9. Attribute-free HTML `<br>` rendering (`remarkHtmlBreaks`) & raw-HTML safety guards
+  const countBrElements = (json) => (json.match(/"tagName":"br"/g) || []).length;
+
+  assert(
+    /REMARK_PLUGINS[^=]*=\s*\[[^\]]*\bremarkHtmlBreaks\b[^\]]*\]/.test(mdSource),
+    "MarkdownMessage.tsx must include remarkHtmlBreaks in REMARK_PLUGINS"
+  );
+  assert(
+    /REMARK_PLUGINS_WITH_BREAKS[^=]*=\s*\[[^\]]*\bremarkHtmlBreaks\b[^\]]*\]/.test(mdSource),
+    "MarkdownMessage.tsx must include remarkHtmlBreaks in REMARK_PLUGINS_WITH_BREAKS"
+  );
+
+  // Exact multi-bullet GFM table cell pattern from screenshot report
+  const screenshotCell = [
+    "| Pillar | Details |",
+    "| --- | --- |",
+    "| AI Bio | • **Biomolecular Structure & Co-Folding:** Static 3D protein/ligand structure lookup is routine infrastructure.<br>• **De Novo Binder Design:** Designing functional nanobodies/binders that validate in wet-lab SPR assays in weeks.<br>• **Citation-Grounded Scientific &** |",
+  ].join("\n");
+  const screenshotRes = await renderAst(screenshotCell);
+  assert.strictEqual(
+    countBrElements(screenshotRes.json),
+    2,
+    `Expected 2 <br> elements in screenshot table cell, got: ${screenshotRes.json}`
+  );
+  assert(!screenshotRes.json.includes('"<br>"'), `Literal <br> leaked into table cell: ${screenshotRes.json}`);
+  assert(!screenshotRes.json.includes('"type":"raw"'), `Unexpected raw HTML node in table cell: ${screenshotRes.json}`);
+
+  // Inline variants, standalone block `<br>`, and container contexts
+  for (const [label, md, expectedBrs] of [
+    ["single <br>", "A<br>B", 1],
+    ["self-closing <br/>", "A<br/>B", 1],
+    ["spaced <br />", "A<br />B", 1],
+    ["uppercase <BR>", "A<BR>B", 1],
+    ["consecutive <br><br>", "A<br><br>B", 2],
+    ["standalone block <br>", "Para 1\n\n<br>\n\nPara 2", 1],
+    ["standalone multi <br>\\n<br/>", "Para 1\n\n<br>\n<br/>\n\nPara 2", 2],
+    ["list item <br>", "- First<br>Second", 1],
+    ["blockquote <br>", "> First<br>Second", 1],
+    ["heading <br>", "## Title<br>Subtitle", 1],
+    ["strong <br>", "**Bold<br>Still Bold**", 1],
+  ]) {
+    const res = await renderAst(md);
+    assert.strictEqual(
+      countBrElements(res.json),
+      expectedBrs,
+      `Expected ${expectedBrs} <br> element(s) for ${label}, got: ${res.json}`
+    );
+    assert(!res.json.includes('"type":"raw"'), `Unexpected raw HTML node for ${label}: ${res.json}`);
+  }
+
+  // Code spans, fenced blocks, and backslash-escaped `\<br>` must remain untouched literal text/code
+  for (const [label, md] of [
+    ["inline code `<br>`", "Use `<br>` in markdown."],
+    ["fenced html block", "```html\n<br>\n```"],
+    ["escaped \\<br>", "Literal \\<br> text."],
+  ]) {
+    const res = await renderAst(md);
+    assert.strictEqual(
+      countBrElements(res.json),
+      0,
+      `${label} must not emit <br> elements: ${res.json}`
+    );
+  }
+
+  // Security guards: attribute-bearing `<br ...>` and all other HTML tags must never become DOM elements
+  for (const [label, md, forbiddenTag] of [
+    ['attribute <br onclick=...>', 'A<br onclick="alert(1)">B', '"tagName":"br"'],
+    ['attribute <br class=...>', 'A<br class="x">B', '"tagName":"br"'],
+    ["<span> tag", "Keep <span>literal</span> safe", '"tagName":"span"'],
+    ["<script> tag", "<script>alert(1)</script>", '"tagName":"script"'],
+  ]) {
+    const res = await renderAst(md);
+    assert(
+      !res.json.includes(forbiddenTag),
+      `Security violation: ${label} rendered as HTML element ${forbiddenTag}: ${res.json}`
+    );
+  }
 
   console.log("test_markdown_math.js: all assertions passed.");
 })();

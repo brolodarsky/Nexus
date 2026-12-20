@@ -20,6 +20,7 @@ const fs = require("fs");
 const path = require("path");
 const assert = require("assert");
 const Module = require("module");
+const { pathToFileURL } = require("url");
 
 const repoRoot = path.resolve(__dirname, "..");
 const guiDir = path.join(repoRoot, "gui");
@@ -689,4 +690,135 @@ const {
   );
 }
 
-console.log("test_markdown_diff.js: all assertions passed.");
+// 8. `rehypeInlineDiff` parity with `remarkHtmlBreaks` (table-cell `<br>` editing & synthetic "\n" skipping)
+(async () => {
+  const inlineDiffSrc = fs.readFileSync(
+    path.join(guiDir, "src", "lib", "rehypeInlineDiff.ts"),
+    "utf8"
+  );
+  assert(
+    inlineDiffSrc.includes("remarkHtmlBreaks") && inlineDiffSrc.includes(".use(remarkHtmlBreaks)"),
+    "rehypeInlineDiff.ts must wire remarkHtmlBreaks into beforeHastProcessor"
+  );
+
+  const { unified } = await import(pathToFileURL(path.join(guiDir, "node_modules", "unified", "index.js")).href);
+  const { default: remarkParse } = await import(pathToFileURL(path.join(guiDir, "node_modules", "remark-parse", "index.js")).href);
+  const { default: remarkGfm } = await import(pathToFileURL(path.join(guiDir, "node_modules", "remark-gfm", "index.js")).href);
+  const { default: remarkMath } = await import(pathToFileURL(path.join(guiDir, "node_modules", "remark-math", "index.js")).href);
+  const { default: remarkRehype } = await import(pathToFileURL(path.join(guiDir, "node_modules", "remark-rehype", "index.js")).href);
+  const { default: rehypeKatex } = await import(pathToFileURL(path.join(guiDir, "node_modules", "rehype-katex", "index.js")).href);
+
+  const mdExports = compileTsModule(
+    path.join(guiDir, "src", "components", "MarkdownMessage.tsx"),
+    "MarkdownMessage.js",
+    {
+      react: {
+        ...reactMock,
+        default: {
+          ...reactMock.default,
+          Children: { toArray: (c) => (Array.isArray(c) ? c : c ? [c] : []) },
+          isValidElement: () => false,
+        },
+        useEffect: () => {},
+        useRef: (init) => ({ current: init }),
+        createContext: () => ({}),
+        useContext: () => undefined,
+      },
+      "next/link": { __esModule: true, default: () => null },
+      "react-markdown": { __esModule: true, default: () => null },
+      "remark-gfm": { __esModule: true, default: remarkGfm },
+      "remark-math": { __esModule: true, default: remarkMath },
+      "rehype-katex": { __esModule: true, default: rehypeKatex },
+      "rehype-highlight": { __esModule: true, default: () => () => {} },
+      unified: { unified },
+      "@/lib/clipboard": { copyTextToClipboard: async () => true },
+      "@/lib/rehypeSourceLines": { rehypeSourceLines: () => () => {} },
+    }
+  );
+
+  const { rehypeInlineDiff } = compileTsModule(
+    path.join(guiDir, "src", "lib", "rehypeInlineDiff.ts"),
+    "rehypeInlineDiff.js",
+    {
+      unified: { unified },
+      "remark-parse": { __esModule: true, default: remarkParse },
+      "remark-gfm": { __esModule: true, default: remarkGfm },
+      "remark-math": { __esModule: true, default: remarkMath },
+      "remark-rehype": { __esModule: true, default: remarkRehype },
+      "rehype-katex": { __esModule: true, default: rehypeKatex },
+      "@/components/MarkdownMessage": mdExports,
+      "@/lib/markdownDiff": diffExports,
+    }
+  );
+
+  const collectTagNodes = (node, tagName, out = []) => {
+    if (!node || typeof node !== "object") return out;
+    if (node.type === "element" && node.tagName === tagName) {
+      out.push(node);
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        collectTagNodes(child, tagName, out);
+      }
+    }
+    return out;
+  };
+  const nodeText = (node) =>
+    node.type === "text"
+      ? node.value || ""
+      : Array.isArray(node.children)
+      ? node.children.map(nodeText).join("")
+      : "";
+
+  const runInlineDiff = (beforeRaw, afterRaw) => {
+    const proc = unified()
+      .use(remarkParse)
+      .use(remarkGfm)
+      .use(remarkMath)
+      .use(mdExports.remarkHtmlBreaks)
+      .use(remarkRehype, { allowDangerousHtml: true })
+      .use(rehypeKatex, { strict: false, throwOnError: false })
+      .use(rehypeInlineDiff, { beforeRaw });
+    const pre = mdExports.preprocessObsidianMarkdown(afterRaw);
+    return proc.runSync(proc.parse(pre));
+  };
+
+  // 8a. Editing word before `<br>` preserves `<br>` and highlights only `Old` / `New`
+  const editTree = runInlineDiff(
+    "• **A:** Old.<br>• **B:** Keep.",
+    "• **A:** New.<br>• **B:** Keep."
+  );
+  assert.strictEqual(collectTagNodes(editTree, "br").length, 1, "Expected 1 <br> after inline edit");
+  assert.deepStrictEqual(
+    collectTagNodes(editTree, "del").map(nodeText),
+    ["Old"],
+    "Expected only 'Old' inside <del>"
+  );
+  assert.deepStrictEqual(
+    collectTagNodes(editTree, "ins").map(nodeText),
+    ["New"],
+    "Expected only 'New' inside <ins>"
+  );
+
+  // 8b. Appending a new `<br>• **C:** Added.` bullet must never wrap synthetic `\n` in `<ins>`/`<del>`
+  const appendTree = runInlineDiff(
+    "• **A:** First.<br>• **B:** Second.",
+    "• **A:** First.<br>• **B:** Second.<br>• **C:** Added."
+  );
+  assert.strictEqual(collectTagNodes(appendTree, "br").length, 2, "Expected 2 <br> after appending bullet");
+  assert.strictEqual(collectTagNodes(appendTree, "del").length, 0, "Expected zero <del> on pure append");
+  const insTexts = collectTagNodes(appendTree, "ins").map(nodeText);
+  assert(
+    insTexts.length > 0 && insTexts.join("").includes("Added"),
+    `Expected appended bullet text in <ins>, got: ${JSON.stringify(insTexts)}`
+  );
+  assert(
+    insTexts.every((t) => t.trim().length > 0),
+    `Synthetic newline/whitespace must not be wrapped in <ins>: ${JSON.stringify(insTexts)}`
+  );
+
+  console.log("test_markdown_diff.js: all assertions passed.");
+})().catch((err) => {
+  console.error(err);
+  process.exitCode = 1;
+});

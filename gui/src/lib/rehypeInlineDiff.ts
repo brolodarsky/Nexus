@@ -25,7 +25,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import remarkRehype from "remark-rehype";
 import rehypeKatex from "rehype-katex";
-import { preprocessObsidianMarkdown } from "@/components/MarkdownMessage";
+import { preprocessObsidianMarkdown, remarkHtmlBreaks } from "@/components/MarkdownMessage";
 import { myersDiff, tokenizeWordsAndWhitespace } from "@/lib/markdownDiff";
 
 // Minimal structural types for Rehype HAST (Hypertext Abstract Syntax Tree) nodes
@@ -53,6 +53,7 @@ const beforeHastProcessor = unified()
   .use(remarkParse)
   .use(remarkGfm)
   .use(remarkMath)
+  .use(remarkHtmlBreaks)
   .use(remarkRehype)
   .use(rehypeKatex, { strict: false, throwOnError: false });
 
@@ -127,6 +128,17 @@ function collectHastTextLeaves(root: HastRoot): TextLeafRef[] {
       if (child.type === "text") {
         const textNode = child as HastText;
         if (isContainerFormattingText(parent, textNode)) continue;
+        // Skip the synthetic formatting "\n" node `mdast-util-to-hast` emits immediately after `<br>`
+        // so adding/removing a `<br>` never wraps a lone newline in an empty `<ins>`/`<del>` pill sliver.
+        const prevSibling = i > 0 ? parent.children[i - 1] : undefined;
+        if (
+          textNode.value === "\n" &&
+          prevSibling &&
+          prevSibling.type === "element" &&
+          (prevSibling as HastElement).tagName === "br"
+        ) {
+          continue;
+        }
         const tokens = tokenizeWordsAndWhitespace(textNode.value);
         if (tokens.length > 0) {
           leaves.push({

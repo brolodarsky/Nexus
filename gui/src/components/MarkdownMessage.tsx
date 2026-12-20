@@ -1218,15 +1218,69 @@ export function remarkSoftBreaks() {
   };
 }
 
+// HTML_BR_ONLY_RE: Matches mdast `"html"` node values containing solely one or more attribute-free `<br>` tags
+// (e.g. `<br>`, `<br/>`, `<br />`, `<BR>`, `<br><br>`, or `<br>\n<br/>`). Rejects attribute-bearing tags
+// like `<br onclick="...">` or `<br class="x">` so raw HTML stays inert without enabling `rehype-raw`.
+const HTML_BR_ONLY_RE = /^(?:\s*<br\s*\/?>\s*)+$/i;
+// HTML_BR_TAG_RE: Counts individual `<br>` tags inside a matched `"html"` node value.
+const HTML_BR_TAG_RE = /<br\s*\/?>/gi;
+
+/**
+ * remarkHtmlBreaks: Unified/Remark plugin that converts attribute-free HTML `<br>` / `<br/>` / `<br />`
+ * mdast `"html"` nodes into native `{ type: "break" }` (`<br />`) nodes at the AST level.
+ *
+ * Why AST-level conversion instead of `rehype-raw`:
+ * `react-markdown` v10 disables raw HTML parsing by default to prevent XSS (`dangerouslySetInnerHTML` /
+ * arbitrary `<script>` or attribute injection). Without this pass, `remark-parse` emits `{ type: "html" }`
+ * nodes that `react-markdown` downgrades into literal `"<br>"` text strings (most visibly inside GFM table
+ * cells where multi-line bullets rely on `<br>`). Converting only attribute-free `<br>` nodes yields safe
+ * React `<br />` elements while keeping code spans, fenced blocks, escaped `\<br>`, and all other HTML inert.
+ */
+export function remarkHtmlBreaks() {
+  const transformNode = (node: MdastNode): void => {
+    // Only container nodes with a `children` array can hold nested `"html"` nodes
+    if (!Array.isArray(node.children)) return;
+    const nextChildren: MdastNode[] = [];
+
+    for (const child of node.children) {
+      // Rewrite only pure `<br>` HTML nodes; recurse into all other containers unchanged
+      if (child.type === "html" && typeof child.value === "string" && HTML_BR_ONLY_RE.test(child.value)) {
+        const matches = child.value.match(HTML_BR_TAG_RE) ?? [];
+        for (let i = 0; i < matches.length; i++) {
+          nextChildren.push({ type: "break" });
+        }
+      } else {
+        transformNode(child);
+        nextChildren.push(child);
+      }
+    }
+
+    node.children = nextChildren;
+  };
+
+  // Unified expects a transformer function `(tree: unknown) => void` that mutates the parsed mdast tree in place
+  return (tree: unknown): void => {
+    if (tree && typeof tree === "object") {
+      transformNode(tree as MdastNode);
+    }
+  };
+}
+
 // REMARK_PLUGINS: Module-level static Remark plugin array passed to ReactMarkdown.
 // Hoisting this outside the component prevents allocating a new array reference on every render,
 // preserving ReactMarkdown's internal unified/remark processor cache across re-renders.
-// Combines remarkGfm (tables, checklists, strikethrough) and remarkMath ($inline$, $$block$$ math).
-const REMARK_PLUGINS: PluggableList = [remarkGfm, remarkMath];
+// Combines remarkGfm (tables, checklists, strikethrough), remarkMath ($inline$, $$block$$ math),
+// and remarkHtmlBreaks (safe `<br>` / `<br/>` line breaks without enabling `rehype-raw`).
+const REMARK_PLUGINS: PluggableList = [remarkGfm, remarkMath, remarkHtmlBreaks];
 
 // REMARK_PLUGINS_WITH_BREAKS: Static variant appending `remarkSoftBreaks` for user-authored messages
 // where single Shift+Enter newlines should render as visible `<br />` breaks without CSS `whitespace-pre-wrap`.
-const REMARK_PLUGINS_WITH_BREAKS: PluggableList = [remarkGfm, remarkMath, remarkSoftBreaks];
+const REMARK_PLUGINS_WITH_BREAKS: PluggableList = [
+  remarkGfm,
+  remarkMath,
+  remarkHtmlBreaks,
+  remarkSoftBreaks,
+];
 
 // REHYPE_PLUGINS: Module-level static Rehype plugin array for KaTeX mathematical typesetting
 // and lowlight/highlight.js syntax coloring on explicitly language-tagged fenced code blocks (`detect: false`
