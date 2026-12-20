@@ -325,6 +325,19 @@ def format_tab_reads_as_markdown(
             container_name = viewport.get("container") or "document"
             meta_lines.append(f"- **Viewport:** {pct}% ({pos_label}) on `{container_name}`\n")
 
+        hover_out = t.get("hover_outcome")
+        if isinstance(hover_out, dict):
+            h_status = hover_out.get("status")
+            h_ref = hover_out.get("ref", "?")
+            h_lbl = hover_out.get("label") or hover_out.get("tag") or ""
+            h_lbl_part = f" ({h_lbl})" if h_lbl else ""
+            if h_status == "hovered":
+                meta_lines.append(f"- **Hover Action:** ✅ Hovered `{h_ref}`{h_lbl_part}\n")
+            elif h_status == "blocked":
+                meta_lines.append(f"- **Hover Action:** ⛔ BLOCKED `{h_ref}`{h_lbl_part} — {hover_out.get('reason')}\n")
+            else:
+                meta_lines.append(f"- **Hover Action:** ❌ `{h_ref}` ({h_status}) — {hover_out.get('reason', 'Not found')}\n")
+
         click_out = t.get("click_outcome")
         if isinstance(click_out, dict):
             c_status = click_out.get("status")
@@ -341,7 +354,23 @@ def format_tab_reads_as_markdown(
         saved_media = t.get("saved_media")
         if isinstance(saved_media, list) and saved_media:
             meta_lines.append(
-                f"- **Saved Media:** {len(saved_media)} attachment(s) staged locally (inspect images via `read_file`)\n"
+                f"- **Saved Media:** {len(saved_media)} attachment(s) staged locally (inspect images/PDFs via `read_file`)\n"
+            )
+
+        media_errors = t.get("media_errors")
+        if isinstance(media_errors, list) and media_errors:
+            err_notes = "; ".join(
+                f"`{e.get('media_id', '?')}`: {e.get('reason', 'capture failed')}"
+                for e in media_errors[:5]
+                if isinstance(e, dict)
+            )
+            if err_notes:
+                meta_lines.append(f"- **Media Capture Notes:** {err_notes}\n")
+
+        embedded_docs = t.get("embedded_documents")
+        if isinstance(embedded_docs, list) and embedded_docs:
+            meta_lines.append(
+                f"- **Embedded Documents:** {len(embedded_docs)} viewer/document URL(s) surfaced\n"
             )
 
         char_count = t.get("char_count", 0)
@@ -534,7 +563,14 @@ def format_fill_form_as_markdown(
             label = item.get("label") or item.get("tag") or ""
             label_part = f" ({label})" if label else ""
             if status == "filled":
-                lines.append(f"- ✅ `{ref}`{label_part}: set to `{item.get('new_value', '')}`")
+                fill_method = item.get("fill_method")
+                method_note = f" *(via `{fill_method}`)*" if isinstance(fill_method, str) and fill_method.strip() else ""
+                trigger_note = ""
+                if item.get("search_triggered") is True:
+                    trigger_note = " — 🔎 **Search Triggered** (`Enter` dispatched)"
+                elif item.get("trigger_status") == "blocked":
+                    trigger_note = f" — ⛔ **Search Trigger BLOCKED:** {item.get('trigger_reason', 'Unsafe form context')}"
+                lines.append(f"- ✅ `{ref}`{label_part}: set to `{item.get('new_value', '')}`{method_note}{trigger_note}")
             elif status == "blocked":
                 lines.append(f"- ⛔ `{ref}`{label_part}: **BLOCKED** — {item.get('reason', 'Restricted field')}")
             elif status == "skipped":
@@ -544,6 +580,6 @@ def format_fill_form_as_markdown(
 
     lines.append(
         "\n> **Review Required:** Inspect the blue-outlined draft fields in Chrome and submit manually "
-        "(Nexus never auto-submits forms)."
+        "(Nexus never auto-submits POST/mutating forms)."
     )
     return "\n".join(lines)

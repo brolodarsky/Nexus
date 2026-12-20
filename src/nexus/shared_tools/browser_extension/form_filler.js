@@ -15,12 +15,17 @@
  * Never submits forms.
  *
  * @param {Object<string, any>} fieldsMap - Map of `data-nexus-ref` IDs to draft values
+ * @param {Object} [options] - Optional execution flags (`{ submit_search: boolean }`, default `false`).
+ *   When `submit_search` is true, dispatches synthetic `Enter` ONLY on idempotent client-side
+ *   search/filter inputs (`type="search"`, `role="searchbox"`, or search/filter placeholder/label)
+ *   that are NOT owned by a `POST` or un-methoded `<form>` and carry no mutating handler markers.
  */
-function fillFormFieldsInFrame(fieldsMap) {
+function fillFormFieldsInFrame(fieldsMap, options = {}) {
   const outcomes = {};
   if (!fieldsMap || typeof fieldsMap !== "object") {
     return outcomes;
   }
+  const shouldTriggerSearch = Boolean(options && options.submit_search);
 
   // Recursively queries `rootNode` and nested open `shadowRoot` trees so Shadow DOM `[data-nexus-ref]`
   // handles stamped by `dom_extractor.js` (e.g. inside `<kat-checkbox>`) resolve accurately.
@@ -199,6 +204,167 @@ function fillFormFieldsInFrame(fieldsMap) {
   const SENSITIVE_FIELD_RE =
     /(?:\bcc[-_]|credit[-_ ]?card|card[-_ ]?number|\bcv[cv]\b|\bcsc\b|security[-_ ]?code|\bssn\b|social[-_ ]?security)/i;
   const BLOCKED_INPUT_TYPES = new Set(["password", "hidden", "file", "submit", "button", "reset", "image"]);
+  const SEARCH_SIGNAL_RE = /\b(?:search|filter)\b/i;
+  const MUTATING_SEARCH_CTX_RE =
+    /\b(?:send|submit|save|publish|relist|appeal|pay|payment|checkout|order|purchase|delete|remove|transfer|withdraw|password|login|sign\s*in|sign\s*up|register|comment|reply|compose|create|unsubscribe)\b/i;
+  // Intentionally omit `\b` so camelCase inline handlers like `submitPostForm()` or `saveDraft()` are blocked
+  const MUTATING_HANDLER_RE = /(?:submit|fetch|xmlhttprequest|axios|post|delete|save|send|checkout|purchase)/i;
+
+  // Resolves owning `<form>` via DOM `.form`, explicit `form="<id>"`, or nearest ancestor `<form>`.
+  const resolveOwnerForm = (el) => {
+    if (!el) return null;
+    if (el.form) return el.form;
+    const formAttr = el.getAttribute && el.getAttribute("form");
+    if (typeof formAttr === "string" && formAttr.trim()) {
+      const cleanId = formAttr.trim();
+      try {
+        if (typeof document.getElementById === "function") {
+          const byId = document.getElementById(cleanId);
+          if (byId) return byId;
+        }
+        if (typeof document.querySelector === "function") {
+          const safeId =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+              ? CSS.escape(cleanId)
+              : cleanId.replace(/["\\]/g, "");
+          const bySel = document.querySelector(`form[id="${safeId}"]`);
+          if (bySel) return bySel;
+        }
+      } catch (_e) {}
+      return null;
+    }
+    return el.closest ? el.closest("form") : null;
+  };
+
+  // Verifies an `<input>` is strictly safe for synthetic `Enter` search/filter triggering (zero POST/un-methoded submits).
+  const evaluateSafeSearchTrigger = (el, inputType, roleAttr, shadowHosts, label) => {
+    if (inputType !== "search" && inputType !== "text") {
+      return { ok: false, reason: `Input type '${inputType}' is not eligible for client-side search triggering.` };
+    }
+    const signalParts = [
+      el.getAttribute && el.getAttribute("placeholder"),
+      el.getAttribute && el.getAttribute("aria-placeholder"),
+      el.getAttribute && el.getAttribute("aria-label"),
+      el.getAttribute && el.getAttribute("name"),
+      el.id,
+      el.getAttribute && el.getAttribute("data-testid"),
+      ...shadowHosts.flatMap((h) => [
+        h.getAttribute && h.getAttribute("label"),
+        h.getAttribute && h.getAttribute("aria-label"),
+        h.getAttribute && h.getAttribute("name"),
+      ]),
+      label,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    const hasSearchIdentity =
+      inputType === "search" || roleAttr === "searchbox" || SEARCH_SIGNAL_RE.test(signalParts);
+    if (!hasSearchIdentity) {
+      return {
+        ok: false,
+        reason: "Input does not identify as a search/filter control (requires type='search', role='searchbox', or search/filter label/placeholder).",
+      };
+    }
+    if (MUTATING_SEARCH_CTX_RE.test(signalParts)) {
+      return { ok: false, reason: "Input context matches a mutating, messaging, payment, or auth keyword." };
+    }
+    // Block inline key/form handlers that mention mutating network calls or form submission
+    for (const hAttr of ["onkeydown", "onkeypress", "onkeyup", "onsubmit", "formaction", "formmethod"]) {
+      const hVal = ((el.getAttribute && el.getAttribute(hAttr)) || "").trim().toLowerCase();
+      if (!hVal) continue;
+      if (hAttr === "formmethod" && hVal !== "get") {
+        return { ok: false, reason: `Input specifies non-GET formmethod='${hVal}'.` };
+      }
+      if (hAttr === "formaction" && hVal.startsWith("javascript:")) {
+        return { ok: false, reason: "Input specifies javascript: formaction." };
+      }
+      if (MUTATING_HANDLER_RE.test(hVal)) {
+        return { ok: false, reason: `Input attribute '${hAttr}' contains a potentially mutating handler.` };
+      }
+    }
+
+    const ownerForm = resolveOwnerForm(el);
+    if (ownerForm) {
+      // Never weaken hard block against POST or un-methoded `<form>` auto-submission
+      const formMethod = ((ownerForm.getAttribute && ownerForm.getAttribute("method")) || "").trim().toLowerCase();
+      if (formMethod !== "get") {
+        return {
+          ok: false,
+          reason: `Owning <form> has method='${formMethod || "(omitted)"}'; only explicit method='get' or formless client-side search inputs are allowed.`,
+        };
+      }
+      const formAction = ((ownerForm.getAttribute && ownerForm.getAttribute("action")) || "").trim().toLowerCase();
+      if (formAction.startsWith("javascript:")) {
+        return { ok: false, reason: "Owning <form> has unsafe javascript: action." };
+      }
+      const formOnSubmit = ((ownerForm.getAttribute && ownerForm.getAttribute("onsubmit")) || "").trim().toLowerCase();
+      if (formOnSubmit && MUTATING_HANDLER_RE.test(formOnSubmit)) {
+        return { ok: false, reason: "Owning <form> has a potentially mutating onsubmit handler." };
+      }
+      // Reject `<form method="get">` containing sensitive password, file, payment, or SSN inputs
+      const formControls = querySelectorAllDeep("input, textarea, select", ownerForm);
+      for (const fc of formControls) {
+        const fcTag = (fc.tagName || "").toUpperCase();
+        const fcType = ((fc.getAttribute && fc.getAttribute("type")) || fc.type || "").toLowerCase();
+        if (fcTag === "INPUT" && (fcType === "password" || fcType === "file")) {
+          return { ok: false, reason: "Owning <form> contains a password or file input." };
+        }
+        const fcHay = [
+          fc.getAttribute && fc.getAttribute("autocomplete"),
+          fc.getAttribute && fc.getAttribute("name"),
+          fc.id,
+          fc.getAttribute && fc.getAttribute("aria-label"),
+          fc.getAttribute && fc.getAttribute("placeholder"),
+        ]
+          .filter(Boolean)
+          .join(" ");
+        if (fcHay && SENSITIVE_FIELD_RE.test(fcHay)) {
+          return { ok: false, reason: "Owning <form> contains a sensitive payment/SSN field." };
+        }
+      }
+    }
+    return { ok: true, reason: "" };
+  };
+
+  // Dispatches synthetic Enter key sequence (plus `search` event for `type="search"`) without calling `form.submit()`.
+  const dispatchSearchEnterEvents = (el, inputType) => {
+    if (!el || typeof el.dispatchEvent !== "function") return;
+    for (const evtName of ["keydown", "keypress", "keyup"]) {
+      const init = {
+        key: "Enter",
+        code: "Enter",
+        keyCode: 13,
+        which: 13,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      };
+      try {
+        // Assign only keyboard-specific fields onto `new Event(...)`; `bubbles`/`cancelable`/`composed` are read-only getters
+        const evt =
+          typeof KeyboardEvent === "function"
+            ? new KeyboardEvent(evtName, init)
+            : typeof Event === "function"
+            ? Object.assign(new Event(evtName, { bubbles: true, cancelable: true, composed: true }), {
+                key: "Enter",
+                code: "Enter",
+                keyCode: 13,
+                which: 13,
+              })
+            : { type: evtName, ...init };
+        el.dispatchEvent(evt);
+      } catch (_e) {}
+    }
+    if (inputType === "search") {
+      try {
+        const sEvt =
+          typeof Event === "function"
+            ? new Event("search", { bubbles: true, composed: true })
+            : { type: "search", bubbles: true, composed: true };
+        el.dispatchEvent(sEvt);
+      } catch (_e) {}
+    }
+  };
 
   // Dispatches bubbling, shadow-boundary-crossing (`composed: true`) `input` and `change` events.
   // Native `<input>` `change` events default to `composed: false` and stop at `#shadow-root`,
@@ -214,6 +380,40 @@ function fillFormFieldsInFrame(fieldsMap) {
         el.dispatchEvent(evt);
       } catch (_e) {}
     }
+  };
+
+  // Dispatches a bubbling, shadow-crossing `beforeinput` or `input` `InputEvent` for rich contenteditable fallback.
+  // Assigns `inputType`/`data` only via `InputEvent` init or `Object.assign` on `new Event` (never read-only getters).
+  const dispatchContentEditableInputEvent = (el, evtName, inputType, data) => {
+    if (!el || typeof el.dispatchEvent !== "function") return;
+    const cancelable = evtName === "beforeinput";
+    const init = { bubbles: true, cancelable, composed: true, inputType, data };
+    try {
+      const evt =
+        typeof InputEvent === "function"
+          ? new InputEvent(evtName, init)
+          : typeof Event === "function"
+          ? Object.assign(new Event(evtName, { bubbles: true, cancelable, composed: true }), { inputType, data })
+          : { type: evtName, ...init };
+      el.dispatchEvent(evt);
+    } catch (_e) {}
+  };
+
+  // Normalizes CRLF/CR line endings and non-breaking spaces (`\u00a0`) produced by rich-text editors for comparison.
+  const normalizeEditableText = (val) =>
+    String(val ?? "")
+      .replace(/\r\n?/g, "\n")
+      .replace(/\u00a0/g, " ");
+
+  // Verifies whether a contenteditable element matches `expected` across Chrome's `<br>`/`<div>` line-break quirks.
+  const editableMatchesValue = (el, expected) => {
+    const expNorm = normalizeEditableText(expected);
+    const tcNorm = normalizeEditableText(el && el.textContent);
+    if (expNorm === "") return tcNorm.replace(/\n/g, "").trim() === "";
+    if (tcNorm === expNorm) return true;
+    if (el && typeof el.innerText === "string" && normalizeEditableText(el.innerText) === expNorm) return true;
+    if (expNorm.includes("\n") && tcNorm === expNorm.replace(/\n/g, "")) return true;
+    return false;
   };
 
   // Synchronizes reactive `.checked` / `checked` / `aria-checked` state on a single-control shadow host
@@ -334,13 +534,28 @@ function fillFormFieldsInFrame(fieldsMap) {
     const isInteractiveAriaButton =
       ["checkbox", "radio", "switch", "combobox"].includes(roleAttr) || hasPopup === "listbox";
 
-    if (tag === "BUTTON" && !isInteractiveAriaButton) {
+    const NON_FILLABLE_CLICK_ROLES = new Set([
+      "button",
+      "tab",
+      "menuitem",
+      "menuitemcheckbox",
+      "menuitemradio",
+      "treeitem",
+      "option",
+      "link",
+    ]);
+    if (
+      tag === "A" ||
+      tag === "SUMMARY" ||
+      (tag === "BUTTON" && !isInteractiveAriaButton) ||
+      (!isInteractiveAriaButton && NON_FILLABLE_CLICK_ROLES.has(roleAttr))
+    ) {
       outcomes[refId] = {
         ref: refId,
         status: "blocked",
         tag,
         label,
-        reason: "Button/submit elements cannot be clicked or filled by draft automation.",
+        reason: "Navigation, button, menu, tab, and submit controls cannot be filled by draft automation.",
       };
       continue;
     }
@@ -555,13 +770,26 @@ function fillFormFieldsInFrame(fieldsMap) {
       }
       dispatchInputAndChange(el);
       highlightControlAndHost(el, shadowHosts);
-      outcomes[refId] = {
+      const outcome = {
         ref: refId,
         status: "filled",
         tag,
         label,
         new_value: strVal,
       };
+      if (shouldTriggerSearch && tag === "INPUT") {
+        const check = evaluateSafeSearchTrigger(el, inputType, roleAttr, shadowHosts, label);
+        if (check.ok) {
+          dispatchSearchEnterEvents(el, inputType);
+          outcome.search_triggered = true;
+          outcome.trigger_method = "enter_event";
+        } else {
+          outcome.search_triggered = false;
+          outcome.trigger_status = "blocked";
+          outcome.trigger_reason = check.reason;
+        }
+      }
+      outcomes[refId] = outcome;
       continue;
     }
 
@@ -610,11 +838,88 @@ function fillFormFieldsInFrame(fieldsMap) {
       continue;
     }
 
-    // Fill Path E: Rich contenteditable surface
-    if (el.getAttribute && el.getAttribute("contenteditable") === "true") {
+    // Fill Path E: Rich contenteditable surface (native editing pipeline for Angular/ProseMirror/Lexical draft sync)
+    const ceAttr = el.getAttribute ? el.getAttribute("contenteditable") : null;
+    if (ceAttr === "true" || ceAttr === "" || ceAttr === "plaintext-only") {
       const strVal = String(rawValue ?? "");
-      el.textContent = strVal;
-      dispatchInputAndChange(el);
+      const ceInputType = strVal === "" ? "deleteContentBackward" : "insertText";
+      const eventData = strVal === "" ? null : strVal;
+      // Phase 1: Focus first so editor frameworks attach active state and emit `blur` when switching SPA threads;
+      // if focus didn't take (e.g. backgrounded tab), emit a composed `focusin` so focus listeners still fire.
+      if (typeof el.focus === "function") {
+        try {
+          el.focus();
+        } catch (_e) {}
+      }
+      if ((typeof document === "undefined" || document.activeElement !== el) && typeof el.dispatchEvent === "function") {
+        try {
+          const focusEvt =
+            typeof FocusEvent === "function"
+              ? new FocusEvent("focusin", { bubbles: true, composed: true })
+              : typeof Event === "function"
+              ? new Event("focusin", { bubbles: true, composed: true })
+              : { type: "focusin", bubbles: true, composed: true };
+          el.dispatchEvent(focusEvt);
+        } catch (_e) {}
+      }
+      // Phase 2: Attempt Chrome's native Range/Selection + `execCommand` pipeline (never sends Enter / auto-submits)
+      let usedNativeExec = false;
+      const canExec =
+        typeof document !== "undefined" &&
+        typeof document.execCommand === "function" &&
+        typeof document.createRange === "function" &&
+        typeof window !== "undefined" &&
+        typeof window.getSelection === "function";
+      if (canExec) {
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = window.getSelection();
+          if (sel && typeof sel.removeAllRanges === "function" && typeof sel.addRange === "function") {
+            sel.removeAllRanges();
+            sel.addRange(range);
+          }
+          if (strVal === "") {
+            // Only invoke delete if content isn't already empty, keeping clears idempotent
+            if (!editableMatchesValue(el, "")) {
+              document.execCommand("delete", false, null);
+            }
+            usedNativeExec = editableMatchesValue(el, "");
+          } else {
+            const ok = document.execCommand("insertText", false, strVal);
+            usedNativeExec = Boolean(ok) && editableMatchesValue(el, strVal);
+          }
+        } catch (_e) {
+          usedNativeExec = false;
+        }
+      }
+      // Phase 3: Fallback to structured `beforeinput` -> mutate if `execCommand` failed/absent
+      if (!usedNativeExec) {
+        dispatchContentEditableInputEvent(el, "beforeinput", ceInputType, eventData);
+        el.textContent = strVal;
+      }
+      // Phase 4: Always emit `InputEvent("input")`, benign non-Enter `keyup` (`key: "Unidentified"`), and composed `change`
+      // so frameworks like Angular (Google Messages) update internal draft models even when `execCommand` mutates the DOM.
+      dispatchContentEditableInputEvent(el, "input", ceInputType, eventData);
+      if (typeof el.dispatchEvent === "function") {
+        try {
+          const kuInit = { bubbles: true, composed: true, key: "Unidentified", code: "" };
+          const kuEvt =
+            typeof KeyboardEvent === "function"
+              ? new KeyboardEvent("keyup", kuInit)
+              : typeof Event === "function"
+              ? Object.assign(new Event("keyup", { bubbles: true, composed: true }), { key: "Unidentified", code: "" })
+              : { type: "keyup", ...kuInit };
+          el.dispatchEvent(kuEvt);
+        } catch (_e) {}
+        try {
+          const chEvt =
+            typeof Event === "function"
+              ? new Event("change", { bubbles: true, composed: true })
+              : { type: "change", bubbles: true, composed: true };
+          el.dispatchEvent(chEvt);
+        } catch (_e) {}
+      }
       highlightControlAndHost(el, shadowHosts);
       outcomes[refId] = {
         ref: refId,
@@ -622,6 +927,7 @@ function fillFormFieldsInFrame(fieldsMap) {
         tag,
         label,
         new_value: strVal,
+        fill_method: usedNativeExec ? "execCommand" : "input_event_fallback",
       };
       continue;
     }

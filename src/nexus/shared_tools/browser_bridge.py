@@ -39,7 +39,7 @@ FASTAPI_BASE_URL = "http://127.0.0.1:8000/api/browser"
 CLI_WS_HOST = "127.0.0.1"
 CLI_WS_PORT = 8765
 API_WS_PORT = 8000
-EXPECTED_BRIDGE_VERSION = "1.5.0"
+EXPECTED_BRIDGE_VERSION = "1.7.2"
 # Default per-tab Markdown budget (35K chars captures full job-board feeds like HiringCafe in 1 pass without adding cost on short pages)
 DEFAULT_MAX_TAB_CHARS = 35000
 MAX_OPEN_TABS = 10
@@ -214,7 +214,7 @@ async def _execute_via_ephemeral_ws(
         sessions[conn_id] = sess
 
         try:
-            # Peek briefly for an initial `hello` frame (v1.5.0 extensions emit `hello` immediately on `onopen`,
+            # Peek briefly for an initial `hello` frame (v1.5+ extensions emit `hello` immediately on `onopen`,
             # while bare legacy test mocks skip `hello` and block waiting for the RPC command).
             peek_timeout = 1.5 if clean_profile else 0.08
             try:
@@ -571,8 +571,8 @@ async def _execute_via_ephemeral_ws(
                 return {"ok": True, "transport": f"ephemeral_ws:{CLI_WS_PORT}", "bridge_version": agg_ver, "data": data_out}
 
             # `read_tabs` filter-based fan-out across all collected profiles
-            if params.get("navigate_url") or params.get("click_ref"):
-                return {"ok": False, "error": "`navigate_url` and `click_ref` require `tab_ids` or `profile` when multiple profiles are connected."}
+            if params.get("navigate_url") or params.get("hover_ref") or params.get("click_ref"):
+                return {"ok": False, "error": "`navigate_url`, `hover_ref`, and `click_ref` require `tab_ids` or `profile` when multiple profiles are connected."}
             replies = await asyncio.gather(
                 *(_send_rpc(s, "read_tabs", params, timeout=response_timeout) for s in active_list),
                 return_exceptions=True,
@@ -892,7 +892,9 @@ _MIME_EXT_MAP = {
     "audio/ogg": ".ogg",
     "audio/mpeg": ".mp3",
     "audio/mp4": ".m4a",
+    "application/pdf": ".pdf",
 }
+_MAX_MEDIA_BYTES = 15 * 1024 * 1024
 
 
 # Decodes base64 media payloads extracted from a Chrome tab into gitignored `logs/browser_media/`
@@ -924,7 +926,7 @@ def _save_tab_media_items(tab: Dict[str, Any]) -> None:
             raw_bytes = base64.b64decode(b64, validate=True)
         except Exception:
             continue
-        if not raw_bytes:
+        if not raw_bytes or len(raw_bytes) > _MAX_MEDIA_BYTES:
             continue
 
         mime = str(item.get("mime_type") or "application/octet-stream").split(";")[0].strip().lower()
@@ -1070,6 +1072,7 @@ def read_tabs(
     navigate_url: Optional[str] = None,
     scroll_direction: Optional[str] = None,
     scroll_passes: int = 0,
+    hover_ref: Optional[str] = None,
     click_ref: Optional[str] = None,
     save_media: bool = False,
     selector: Optional[str] = None,
@@ -1087,12 +1090,13 @@ def read_tabs(
         query: Optional substring filter matching tab title or URL.
         active_only: If True, reads only the currently active tab.
         max_chars: Maximum characters of Markdown to return per tab (default: 35,000).
-        include_refs: If True, stamps transient `data-nexus-ref` IDs onto visible controls and safe read-only GET filter submits.
+        include_refs: If True, stamps transient `data-nexus-ref` IDs onto visible form controls, SPA nav/sidebar/tab/pagination/expand controls, and safe read-only GET filter submits (hard-blocking Save/Submit/Publish/Delete/Relist/Appeal/Payment).
         navigate_url: Optional HTTP(S) URL to navigate a single target tab to before reading.
         scroll_direction: Optional viewport/container scroll direction (`up`, `down`, `top`, `bottom`).
         scroll_passes: Number of scroll passes (`0-10`) before extraction.
-        click_ref: Optional non-submit or safe `<form method="get">` filter `ref` handle from `include_refs=True` to click before reading.
-        save_media: If True, saves visible thread media attachments to `logs/browser_media/`.
+        hover_ref: Optional `ref` handle from `include_refs=True` to hover (triggering JS flyout submenus/tooltips) before clicking/reading.
+        click_ref: Optional non-destructive or safe `<form method="get">` filter `ref` handle from `include_refs=True` to click before reading.
+        save_media: If True, saves visible thread/modal/primary images and read-only PDF/blob documents to `logs/browser_media/`.
         selector: Optional CSS selector scoping extraction to matching DOM elements.
         text_filter: Optional case-insensitive heading/text slice filter applied before truncation.
         profile: Optional Chrome profile label or `profile_id` filter (exact or substring match).
@@ -1119,6 +1123,7 @@ def read_tabs(
                 "error": f"Invalid `scroll_direction` '{scroll_direction}'. Allowed: up, down, top, bottom.",
             }
 
+    clean_hover_ref = hover_ref.strip() if isinstance(hover_ref, str) and hover_ref.strip() else None
     clean_click_ref = click_ref.strip() if isinstance(click_ref, str) and click_ref.strip() else None
     clean_selector = selector.strip() if isinstance(selector, str) and selector.strip() else None
     clean_text_filter = text_filter.strip() if isinstance(text_filter, str) and text_filter.strip() else None
@@ -1137,6 +1142,8 @@ def read_tabs(
         params["scroll_direction"] = clean_scroll_dir
     if scroll_passes > 0:
         params["scroll_passes"] = scroll_passes
+    if clean_hover_ref is not None:
+        params["hover_ref"] = clean_hover_ref
     if clean_click_ref is not None:
         params["click_ref"] = clean_click_ref
     if save_media:
@@ -1147,7 +1154,7 @@ def read_tabs(
         params["text_filter"] = clean_text_filter
 
     clean_profile = profile.strip() if isinstance(profile, str) and profile.strip() else None
-    needs_extended_timeout = bool(clean_nav or clean_click_ref or clean_scroll_dir or scroll_passes > 0 or save_media)
+    needs_extended_timeout = bool(clean_nav or clean_hover_ref or clean_click_ref or clean_scroll_dir or scroll_passes > 0 or save_media)
     dispatch_kwargs: Dict[str, Any] = {
         "action": "read_tabs",
         "params": params,
@@ -1253,13 +1260,15 @@ def close_tabs(
 def fill_form(
     tab_id: int,
     fields: Dict[str, Any],
+    submit_search: bool = False,
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Draft-fills form controls inside an open Chrome tab using transient `ref` IDs (never auto-submits).
+    """Draft-fills form controls inside an open Chrome tab using transient `ref` IDs (optional safe search trigger only).
 
     Args:
         tab_id: Integer Chrome `tab_id` previously inspected with `read_tabs(..., include_refs=True)`.
         fields: Dictionary mapping `ref` IDs (e.g. `{"f0_1": "Jane Doe"}`) to draft values.
+        submit_search: If True, dispatches synthetic `Enter` ONLY on safe client-side search/filter inputs (never POST/un-methoded forms).
         profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
     """
     if isinstance(tab_id, bool) or not isinstance(tab_id, int):
@@ -1270,12 +1279,15 @@ def fill_form(
         return {"ok": False, "error": f"Cannot fill more than {MAX_FILL_FIELDS} fields per call (received {len(fields)})."}
 
     clean_profile = profile.strip() if isinstance(profile, str) and profile.strip() else None
+    fill_params: Dict[str, Any] = {
+        "tab_id": tab_id,
+        "fields": fields,
+    }
+    if submit_search:
+        fill_params["submit_search"] = True
     dispatch_kwargs: Dict[str, Any] = {
         "action": "fill_form",
-        "params": {
-            "tab_id": tab_id,
-            "fields": fields,
-        },
+        "params": fill_params,
         "timeout": 20.0,
     }
     if clean_profile is not None:
@@ -1396,16 +1408,23 @@ def main() -> None:
         help=f"Number of viewport scroll passes (0-{MAX_SCROLL_PASSES}) before reading.",
     )
     parser.add_argument(
+        "--hover-ref",
+        type=str,
+        default=None,
+        metavar="REF",
+        help="Hover a single element `ref` handle before clicking/reading to reveal JS flyout submenus or tooltips.",
+    )
+    parser.add_argument(
         "--click-ref",
         type=str,
         default=None,
         metavar="REF",
-        help="Click a single non-submit element `ref` handle before reading.",
+        help="Click a single non-destructive element `ref` handle before reading.",
     )
     parser.add_argument(
         "--save-media",
         action="store_true",
-        help="Save visible thread image/video/audio attachments into logs/browser_media/.",
+        help="Save visible thread/modal/primary images and read-only PDF/blob documents into logs/browser_media/.",
     )
     parser.add_argument(
         "--selector",
@@ -1457,6 +1476,11 @@ def main() -> None:
         type=str,
         default=None,
         help='JSON object mapping element refs to draft values (e.g. \'{"f0_1": "Jane Doe"}\').',
+    )
+    parser.add_argument(
+        "--submit-search",
+        action="store_true",
+        help="Opt-in safe Enter trigger on client-side search/filter inputs only (hard-blocks POST/un-methoded forms).",
     )
     parser.add_argument(
         "-g",
@@ -1605,7 +1629,12 @@ def main() -> None:
             print("❌ Error: --fields-json must decode to a JSON object.", file=sys.stderr)
             sys.exit(1)
 
-        res = fill_form(tab_id=args.tab_id[0], fields=parsed_fields, profile=args.profile)
+        res = fill_form(
+            tab_id=args.tab_id[0],
+            fields=parsed_fields,
+            submit_search=bool(args.submit_search),
+            profile=args.profile,
+        )
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
@@ -1626,6 +1655,7 @@ def main() -> None:
             navigate_url=args.navigate,
             scroll_direction=args.scroll,
             scroll_passes=args.scroll_passes,
+            hover_ref=args.hover_ref,
             click_ref=args.click_ref,
             save_media=args.save_media,
             selector=args.selector,

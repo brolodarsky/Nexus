@@ -96,8 +96,10 @@ class BrowserReadRequest(BaseModel):
     scroll_direction: Optional[str] = Field(default=None, description="Optional viewport scroll direction ('up', 'down', 'top', 'bottom').")
     # Number of viewport scroll passes (0-10) with virtual-DOM settle delay before extraction
     scroll_passes: int = Field(default=0, ge=0, le=10, description="Number of viewport scroll passes (0-10) before extraction.")
-    # Optional non-submit transient ref (`f0_...`) from `include_refs=True` to click before reading
-    click_ref: Optional[str] = Field(default=None, description="Optional non-submit element ref from include_refs=True to click before reading.")
+    # Optional transient ref (`f0_...`) from `include_refs=True` to hover (opening JS flyouts/tooltips) before clicking/reading
+    hover_ref: Optional[str] = Field(default=None, description="Optional element ref from include_refs=True to hover before reading (reveals JS flyout submenus/tooltips).")
+    # Optional non-destructive transient ref (`f0_...`) from `include_refs=True` to click before reading
+    click_ref: Optional[str] = Field(default=None, description="Optional non-destructive element ref from include_refs=True to click before reading.")
     # When True, fetches stamped image/video/audio `blob:`/`http:` payloads inside the page origin
     save_media: bool = Field(default=False, description="Save visible thread image/video/audio attachments to logs/browser_media/.")
     # Optional CSS selector scoping DOM extraction before Markdown serialization
@@ -131,9 +133,10 @@ class BrowserCloseRequest(BaseModel):
 
 # Schema describing the JSON payload accepted by `POST /api/browser/fill`
 class BrowserFillRequest(BaseModel):
-    """Request parameters for draft-filling form fields inside an open Chrome tab (never submits)."""
+    """Request parameters for draft-filling form fields inside an open Chrome tab (never auto-submits mutating forms)."""
     tab_id: int = Field(..., description="Target Chrome tab ID obtained from `list_tabs` / `read_tabs`.")
     fields: Dict[str, Any] = Field(..., min_length=1, description="Mapping of element ref IDs (e.g. 'f0_1') to draft values.")
+    submit_search: bool = Field(default=False, description="Opt-in safe client-side Enter trigger for idempotent search/filter inputs only (hard-blocks POST/un-methoded forms).")
     profile: Optional[str] = Field(default=None, description="Optional Chrome profile label or profile_id filter.")
 
 
@@ -898,12 +901,12 @@ class BrowserBridgeManager:
             return out
 
         # Multi-profile filter-based `read_tabs` (`group_name` / `query` / `active_only` / active default)
-        if params.get("navigate_url") or params.get("click_ref"):
+        if params.get("navigate_url") or params.get("hover_ref") or params.get("click_ref"):
             sessions = list(self._sessions.values())
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "`navigate_url` and `click_ref` require `tab_ids=[...]` or `profile=...` when multiple "
+                    "`navigate_url`, `hover_ref`, and `click_ref` require `tab_ids=[...]` or `profile=...` when multiple "
                     f"Chrome profiles are connected ({self._format_session_list(sessions)})."
                 ),
             )
@@ -1226,7 +1229,7 @@ async def list_browser_tabs_endpoint(
 async def read_browser_tabs_endpoint(req: BrowserReadRequest) -> Dict[str, Any]:
     """Extract clean Markdown from the live rendered DOM of matching Chrome tabs across connected profiles."""
     needs_extended_timeout = bool(
-        req.navigate_url or req.click_ref or req.scroll_direction or req.scroll_passes > 0 or req.save_media
+        req.navigate_url or req.hover_ref or req.click_ref or req.scroll_direction or req.scroll_passes > 0 or req.save_media
     )
     return await bridge_manager.send_command(
         action="read_tabs",
@@ -1240,6 +1243,7 @@ async def read_browser_tabs_endpoint(req: BrowserReadRequest) -> Dict[str, Any]:
             "navigate_url": req.navigate_url,
             "scroll_direction": req.scroll_direction,
             "scroll_passes": req.scroll_passes,
+            "hover_ref": req.hover_ref,
             "click_ref": req.click_ref,
             "save_media": req.save_media,
             "selector": req.selector,
@@ -1283,12 +1287,13 @@ async def close_browser_tabs_endpoint(req: BrowserCloseRequest) -> Dict[str, Any
 
 @router.post("/fill", dependencies=[Depends(require_loopback_client), Depends(verify_api_token)])
 async def fill_browser_form_endpoint(req: BrowserFillRequest) -> Dict[str, Any]:
-    """Draft-fill form fields in an open Chrome tab using element refs (never auto-submits)."""
+    """Draft-fill form fields in an open Chrome tab using element refs (optional safe search trigger only)."""
     return await bridge_manager.send_command(
         action="fill_form",
         params={
             "tab_id": req.tab_id,
             "fields": req.fields,
+            "submit_search": req.submit_search,
         },
         timeout=20.0,
         profile=req.profile,

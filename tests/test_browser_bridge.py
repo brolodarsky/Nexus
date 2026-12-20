@@ -696,7 +696,7 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
     """Verify v1.4.3 `navigate_url`/`scroll_direction` validation, `save_media` disk staging, and cache state deltas."""
     import base64
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.5.0"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.2"
 
     # Local parameter validation rejects unsafe navigate_url, invalid scroll_direction, and out-of-range scroll_passes
     bad_nav = browser_bridge.read_tabs(tab_ids=[1], navigate_url="javascript:alert(1)")
@@ -745,8 +745,8 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
             ]
         return {
             "ok": True,
-            "bridge_version": "1.5.0",
-            "data": {"bridge_version": "1.5.0", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_entry]},
+            "bridge_version": "1.7.2",
+            "data": {"bridge_version": "1.7.2", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_entry]},
         }
 
     # 1. Initial read with save_media=True -> stages PNG on disk, strips base64_data, sets cache_delta='initial'
@@ -1785,3 +1785,220 @@ def test_cli_profile_flag_and_status_output(capsys: pytest.CaptureFixture[str]) 
         assert "2 profile(s)" in out
         assert "Bill" in out and "Mom" in out
         assert "Stale Chrome Extension detected on: Mom (v1.4.3)" in out
+
+
+def test_hover_ref_forwarding_formatting_and_multi_profile_guard() -> None:
+    """Verify `hover_ref` forwarding across @tool, bridge, FastAPI router, formatter, and multi-profile guard."""
+    # 1. LangChain @tool forwards hover_ref without breaking omitted-arg tests
+    with patch(
+        "nexus.shared_tools.browser_bridge.read_tabs",
+        return_value={
+            "ok": True,
+            "bridge_version": browser_bridge.EXPECTED_BRIDGE_VERSION,
+            "data": {
+                "bridge_version": browser_bridge.EXPECTED_BRIDGE_VERSION,
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "tabs": [
+                    {
+                        "tab_id": 88,
+                        "title": "Temu | Home",
+                        "url": "https://seller.temu.com/home.html",
+                        "ok": True,
+                        "char_count": 48,
+                        "truncated": False,
+                        "hover_outcome": {"found": True, "ref": "f0_2", "status": "hovered", "label": "Products"},
+                        "markdown": "## Active Menus & Popovers\n\n`[MenuItem: Manage products, ref=f0_9]`",
+                    }
+                ],
+            },
+        },
+    ) as mock_read:
+        md = read_browser_tabs.invoke({"tab_ids": [88], "include_refs": True, "hover_ref": "f0_2"})
+        mock_read.assert_called_once_with(
+            tab_ids=[88],
+            group_name=None,
+            query=None,
+            active_only=False,
+            max_chars=35000,
+            include_refs=True,
+            hover_ref="f0_2",
+        )
+        assert "**Hover Action:** ✅ Hovered `f0_2` (Products)" in md
+        assert "Manage products" in md
+
+    # 2. Formatter renders blocked hover outcome clearly
+    blocked_md = browser_bridge.format_tab_reads_as_markdown(
+        {
+            "ok": True,
+            "data": {
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "tabs": [
+                    {
+                        "tab_id": 88,
+                        "title": "Security",
+                        "url": "https://example.com",
+                        "ok": True,
+                        "char_count": 10,
+                        "hover_outcome": {"found": True, "ref": "f0_5", "status": "blocked", "label": "Password", "reason": "Sensitive field."},
+                        "markdown": "Account",
+                    }
+                ],
+            },
+        }
+    )
+    assert "**Hover Action:** ⛔ BLOCKED `f0_5` (Password)" in blocked_md
+
+    # 3. `browser_bridge.read_tabs` forwards `hover_ref` and bumps timeout to 40.0s
+    with patch(
+        "nexus.shared_tools.browser_bridge._dispatch_browser_command",
+        return_value={"ok": True, "data": {"requested_count": 0, "succeeded_count": 0, "tabs": []}},
+    ) as mock_disp:
+        browser_bridge.read_tabs(tab_ids=[88], hover_ref=" f0_2 ", include_refs=True)
+        assert mock_disp.call_args.kwargs["params"]["hover_ref"] == "f0_2"
+        assert mock_disp.call_args.kwargs["timeout"] == 40.0
+
+    # 4. FastAPI `POST /api/browser/read` forwards `hover_ref` with 40.0s timeout
+    client = TestClient(app)
+    with patch.object(
+        browser_router.bridge_manager,
+        "send_command",
+        return_value={"bridge_version": browser_bridge.EXPECTED_BRIDGE_VERSION, "requested_count": 1, "succeeded_count": 1, "tabs": []},
+    ) as mock_send:
+        resp = client.post(
+            "/api/browser/read",
+            json={"tab_ids": [88], "include_refs": True, "hover_ref": "f0_2"},
+        )
+        assert resp.status_code == 200
+        assert mock_send.call_args.kwargs["params"]["hover_ref"] == "f0_2"
+        assert mock_send.call_args.kwargs["timeout"] == 40.0
+
+    # 5. Multi-profile filter-based `read_tabs` rejects `hover_ref` without `tab_ids`/`profile`
+    from fastapi import HTTPException
+
+    async def _check_multi_profile_hover_guard() -> None:
+        mgr = browser_router.BrowserBridgeManager()
+
+        class DummyWs:
+            pass
+
+        mgr._sessions["u1"] = browser_router.BrowserSession(profile_id="u1", profile_label="Bill", websocket=DummyWs())  # type: ignore[arg-type]
+        mgr._sessions["u2"] = browser_router.BrowserSession(profile_id="u2", profile_label="Mom", websocket=DummyWs())  # type: ignore[arg-type]
+        with pytest.raises(HTTPException) as exc:
+            await mgr.send_command("read_tabs", {"hover_ref": "f0_2"})
+        assert exc.value.status_code == 400
+        assert "hover_ref" in exc.value.detail
+
+    asyncio.run(_check_multi_profile_hover_guard())
+
+
+def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify v1.7.0 PDF staging, media_errors/embedded_documents formatting, and opt-in `submit_search` forwarding."""
+    import base64
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from nexus.api.routers import browser as browser_router
+    from nexus.api.security import verify_api_token
+    from nexus.shared_tools import shared
+
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.2"
+
+    # 1. PDF staging writes `.pdf` under BROWSER_MEDIA_DIR and rejects oversized blobs
+    media_root = tmp_path / "browser_media"
+    monkeypatch.setattr(browser_bridge, "BROWSER_MEDIA_DIR", media_root)
+    sample_pdf_bytes = b"%PDF-1.4\n" + b"0" * 200
+    oversized_b64 = base64.b64encode(b"x" * (browser_bridge._MAX_MEDIA_BYTES + 1)).decode("ascii")
+    tab_pdf: Dict[str, Any] = {
+        "tab_id": 88,
+        "title": "Plumbing Notice PDF",
+        "url": "https://www.buildinglink.com/documents-dashboard/resident/view-document/1234",
+        "ok": True,
+        "markdown": "## Embedded Documents & Viewers",
+        "embedded_documents": [
+            {"kind": "embed", "url": "blob:https://www.buildinglink.com/1234", "mime_type": "application/pdf", "media_id": "media_1"}
+        ],
+        "media_errors": [{"media_id": "media_2", "url": "https://cdn.example.com/a.png", "reason": "CORS blocked"}],
+        "media_items": [
+            {
+                "media_id": "media_1",
+                "kind": "document",
+                "mime_type": "application/pdf",
+                "byte_length": len(sample_pdf_bytes),
+                "alt": "Plumbing Notice",
+                "base64_data": base64.b64encode(sample_pdf_bytes).decode("ascii"),
+            },
+            {
+                "media_id": "media_huge",
+                "kind": "document",
+                "mime_type": "application/pdf",
+                "byte_length": browser_bridge._MAX_MEDIA_BYTES + 1,
+                "alt": "Too Big",
+                "base64_data": oversized_b64,
+            },
+        ],
+    }
+    browser_bridge._save_tab_media_items(tab_pdf)
+    assert "media_items" not in tab_pdf
+    assert len(tab_pdf["saved_media"]) == 1
+    assert tab_pdf["saved_media"][0]["path"].endswith("01_media_1.pdf")
+    assert tab_pdf["saved_media"][0]["kind"] == "document"
+
+    md_pdf = browser_bridge.format_tab_reads_as_markdown(
+        {"ok": True, "bridge_version": "1.7.2", "data": {"bridge_version": "1.7.2", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_pdf]}}
+    )
+    assert "Embedded Documents:** 1 viewer/document URL(s) surfaced" in md_pdf
+    assert "Media Capture Notes:** `media_2`: CORS blocked" in md_pdf
+    assert "inspect images/PDFs via `read_file`" in md_pdf
+
+    # 2. `fill_form` / `fill_browser_form` omit `submit_search` by default and forward when True
+    fake_fill_resp = {
+        "ok": True,
+        "bridge_version": "1.7.2",
+        "data": {
+            "bridge_version": "1.7.2",
+            "tab_id": 88,
+            "title": "Documents",
+            "url": "https://www.buildinglink.com/documents-dashboard/resident",
+            "filled_count": 2,
+            "blocked_count": 0,
+            "skipped_count": 0,
+            "not_found_count": 0,
+            "search_triggered_count": 1,
+            "search_blocked_count": 1,
+            "results": [
+                {"ref": "f0_1", "status": "filled", "tag": "INPUT", "label": "Search documents", "new_value": "bylaws", "fill_method": "execCommand", "search_triggered": True, "trigger_method": "enter_event"},
+                {"ref": "f0_2", "status": "filled", "tag": "INPUT", "label": "q", "new_value": "x", "search_triggered": False, "trigger_status": "blocked", "trigger_reason": "Owning <form> has method='post'."},
+            ],
+        },
+    }
+    with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", return_value=fake_fill_resp) as mock_disp:
+        browser_bridge.fill_form(tab_id=88, fields={"f0_1": "bylaws"})
+        assert "submit_search" not in mock_disp.call_args.kwargs["params"]
+
+        md_fill = shared.fill_browser_form.invoke({"tab_id": 88, "fields": {"f0_1": "bylaws", "f0_2": "x"}, "submit_search": True})
+        assert mock_disp.call_args.kwargs["params"]["submit_search"] is True
+        assert "*(via `execCommand`)*" in md_fill
+        assert "Search Triggered" in md_fill
+        assert "Search Trigger BLOCKED" in md_fill
+        assert "method='post'" in md_fill
+
+    # 3. FastAPI `POST /api/browser/fill` forwards `submit_search`
+    app = FastAPI()
+    app.include_router(browser_router.router, prefix="/api/browser")
+    app.dependency_overrides[verify_api_token] = lambda: None
+    captured: Dict[str, Any] = {}
+
+    async def fake_send_command(action: str, params: Dict[str, Any], timeout: float = 15.0, profile: Any = None) -> Dict[str, Any]:
+        captured["action"] = action
+        captured["params"] = params
+        return {"filled_count": 1, "results": []}
+
+    monkeypatch.setattr(browser_router.bridge_manager, "send_command", fake_send_command)
+    client = TestClient(app)
+    resp = client.post("/api/browser/fill", json={"tab_id": 88, "fields": {"f0_1": "bylaws"}, "submit_search": True})
+    assert resp.status_code == 200
+    assert captured["action"] == "fill_form"
+    assert captured["params"]["submit_search"] is True

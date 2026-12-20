@@ -1,0 +1,9 @@
+---
+type: patch
+---
+### Changed
+- **Rich `contenteditable` Editing Pipeline (`form_filler.js` `v1.7.1` → `v1.7.2`):** Upgraded Fill Path E to match `contenteditable="true"`, `""`, and `"plaintext-only"`, focusing the control first (emitting composed `focusin` if focus didn't attach on backgrounded tabs), selecting all contents via `Range`/`Selection`, and using `document.execCommand("insertText" | "delete")` (falling back to `beforeinput` + `textContent` when unavailable). Always dispatches bubbling, shadow-crossing `InputEvent("input")`, benign non-Enter `KeyboardEvent("keyup", { key: "Unidentified" })`, and composed `Event("change")` with zero `Enter`/`keydown` keystrokes so editor frameworks (e.g. Angular / Google Messages for Web) sync internal draft models cleanly.
+- **Focus-Transfer Blur on SPA Clicks (`tab_actions.js` `v1.7.1` → `v1.7.2`):** Before `target.click()`, blurs a currently focused editable field (`INPUT`, `TEXTAREA`, or `contenteditable`) when clicking outside it (skipping `role="option"`/`role="menuitem"` so autocomplete popovers remain open), replicating native mouse `mousedown` focus transfer so SPAs flush unsent drafts before tearing down compose components.
+- **Formatter Diagnostics (`browser_formatters.py`):** Surfaced `*(via \`<fill_method>\`)*` on filled outcomes when `fill_method` is reported.
+- Bumped Nexus Browser Bridge extension (`manifest.json`, `background.js`) and `EXPECTED_BRIDGE_VERSION` (`browser_bridge.py`) to `1.7.2`.
+- Added Node Test 29 in `tests/test_browser_extension_dom.js` covering `execCommand` insert/delete, `focusin`/`InputEvent`/`keyup`/`change` sync, `InputEvent` fallback, focus-transfer `blur` ordering, `role="option"` skip, and isolated VM serialization; updated version checks and `fill_method` formatter test in `tests/test_browser_bridge.py` and `README.md`.

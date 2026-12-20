@@ -27,7 +27,7 @@ for (const reqFile of [bgPath, domExtractorPath, tabActionsPath, formFillerPath]
 }
 
 const { extractTabMarkdownReadOnly } = require(domExtractorPath);
-const { clickElementByRefInFrame, scrollTabViewportInFrame } = require(tabActionsPath);
+const { clickElementByRefInFrame, hoverElementByRefInFrame, scrollTabViewportInFrame } = require(tabActionsPath);
 const { fillFormFieldsInFrame } = require(formFillerPath);
 const {
   BRIDGE_VERSION,
@@ -44,6 +44,7 @@ const evalFunc = extractTabMarkdownReadOnly;
 const evalFillFunc = fillFormFieldsInFrame;
 const evalCloseTabs = handleCloseTabs;
 const evalClick = clickElementByRefInFrame;
+const evalHover = hoverElementByRefInFrame;
 const evalScroll = scrollTabViewportInFrame;
 
 // Lightweight Mock DOM for Node.js
@@ -1203,6 +1204,7 @@ runCloseTabsTests()
     for (const fnName of [
       "extractTabMarkdownReadOnly",
       "clickElementByRefInFrame",
+      "hoverElementByRefInFrame",
       "scrollTabViewportInFrame",
       "extractStampedMediaBlobsInFrame",
       "fillFormFieldsInFrame",
@@ -1214,7 +1216,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.5.0" || BRIDGE_VERSION !== "1.5.0" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.7.2" || BRIDGE_VERSION !== "1.7.2" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -1791,6 +1793,893 @@ runCloseTabsTests()
       throw new Error(`Test 26 blank label did not reset cleanly: ${JSON.stringify(resetLabel)}`);
     }
 
+    // ── Test 27: v1.6.0 Custom SPA Nav Discovery, Hover Flyouts, Non-Semantic Controls & Extended Safety Guards ──
+    const spaRoot = new MockNode("html");
+    const spaBody = spaRoot.appendChild(new MockNode("body"));
+    const spaShell = spaBody.appendChild(new MockNode("div", { class: "app-shell-root" }));
+
+    // Left sidebar outside <main> (NO <nav>, NO <aside>, NO <button> — mirrors Temu Seller Center)
+    const spaSidebar = spaShell.appendChild(new MockNode("div", { class: "beast-sideMenu-wrapper" }));
+    const spaHomeLink = spaSidebar.appendChild(new MockNode("a", { href: "/home.html" }, "Homepage"));
+    const spaProductsDiv = spaSidebar.appendChild(
+      new MockNode("div", { class: "sideMenu-item", style: { cursor: "pointer" } })
+    );
+    spaProductsDiv.appendChild(new MockNode("span", { style: { cursor: "pointer" } }, "Products"));
+    const spaCollapsedLabeled = spaSidebar.appendChild(
+      new MockNode("div", { class: "sideMenu-icon", title: "Orders", style: { cursor: "pointer" } })
+    );
+    spaCollapsedLabeled.appendChild(new MockNode("svg"));
+    const spaCollapsedUnlabeled = spaSidebar.appendChild(
+      new MockNode("div", {
+        class: "sideMenu-icon",
+        style: { cursor: "pointer" },
+        rect: { width: 40, height: 40, left: 4, top: 120 },
+      })
+    );
+    spaCollapsedUnlabeled.appendChild(new MockNode("svg"));
+    const spaBlockedLogout = spaSidebar.appendChild(
+      new MockNode("a", { href: "/logout.html" }, "Log out")
+    );
+
+    // Main content pane with zero native <button> elements
+    const spaMain = spaShell.appendChild(new MockNode("div", { role: "main" }));
+    spaMain.appendChild(new MockNode("h1", {}, "Seller Dashboard"));
+    spaMain.appendChild(
+      new MockNode(
+        "p",
+        {},
+        "Overview of store performance, urgent inventory tasks, and listing health metrics across active SKUs and fulfillment queues. Review out-of-stock SKUs carefully before making manual changes in Seller Center."
+      )
+    );
+
+    // Filter tabs wrapper inheriting cursor:pointer — outer wrapper MUST NOT swallow inner tabs
+    const tabBar = spaMain.appendChild(new MockNode("div", { class: "filter-tabs", style: { cursor: "pointer" } }));
+    const tabAll = tabBar.appendChild(new MockNode("div", { role: "tab", "aria-selected": "true" }, "All"));
+    const tabAlerts = tabBar.appendChild(new MockNode("span", { style: { cursor: "pointer" } }, "Priority alerts"));
+    const tabTree = spaMain.appendChild(
+      new MockNode("div", { role: "treeitem", "aria-expanded": "false" }, "Catalog Group")
+    );
+    const accDetails = spaMain.appendChild(new MockNode("details"));
+    const accSummary = accDetails.appendChild(new MockNode("summary", {}, "Inventory Tips"));
+
+    // Non-native dashboard action button vs. large clickable product card (card MUST NOT be collapsed to a single ref)
+    const viewDetailsRoleBtn = spaMain.appendChild(new MockNode("div", { role: "button" }, "View details"));
+    const productCard = spaMain.appendChild(
+      new MockNode("div", { style: { cursor: "pointer" }, rect: { width: 280, height: 220 } })
+    );
+    productCard.appendChild(new MockNode("p", {}, "Stainless Travel Mug 20oz"));
+    productCard.appendChild(new MockNode("span", {}, "$24.99"));
+
+    // Pagination controls (disabled Prev skipped; page 2 and Next stamped)
+    const pager = spaMain.appendChild(new MockNode("div", { class: "ant-pagination" }));
+    const pagePrevDisabled = pager.appendChild(
+      new MockNode("div", { role: "button", "aria-disabled": "true" }, "Prev")
+    );
+    const page2 = pager.appendChild(new MockNode("li", { style: { cursor: "pointer" } }, "2"));
+    const pageNext = pager.appendChild(new MockNode("span", { style: { cursor: "pointer" } }, "Next"));
+
+    // Collapsed sidebar Expand toggle living inside <main> bottom (no role, no expand class, CSS cursor:pointer)
+    const expandToggle = spaMain.appendChild(new MockNode("div", { style: { cursor: "pointer" } }, "Expand"));
+
+    // Strict safety blocklist controls (Save, Submit, Publish, Unpublish, Relist, Re-list, Appeal, Payment, Pay now, Delete, aria-label bypass, class icon-only)
+    const blockedSpecs = [
+      ["div", { role: "button" }, "Save"],
+      ["div", { role: "button" }, "Save changes"],
+      ["div", { role: "button" }, "Submit"],
+      ["span", { style: { cursor: "pointer" } }, "Publish"],
+      ["span", { style: { cursor: "pointer" } }, "Unpublish"],
+      ["div", { role: "button" }, "Relist"],
+      ["div", { role: "button" }, "Re-list item"],
+      ["div", { role: "button" }, "Appeal"],
+      ["div", { role: "button" }, "Payment"],
+      ["div", { role: "button" }, "Pay now"],
+      ["div", { role: "button" }, "Delete"],
+      ["div", { role: "button", "aria-label": "Delete listing" }, "×"],
+      ["div", { role: "button", class: "save-btn", title: "Save row" }, ""],
+    ];
+    const blockedNodes = blockedSpecs.map(([tag, attrs, txt]) => spaMain.appendChild(new MockNode(tag, attrs, txt)));
+
+    // Mounted hover-flyout submenu rendered in an absolute <body> portal outside <main>
+    const flyoutMenu = spaBody.appendChild(
+      new MockNode("div", {
+        role: "menu",
+        "aria-label": "Products submenu",
+        style: { position: "absolute" },
+      })
+    );
+    const manageProductsItem = flyoutMenu.appendChild(
+      new MockNode("div", { role: "menuitem" }, "Manage products")
+    );
+    const blockedMenuRelist = flyoutMenu.appendChild(
+      new MockNode("div", { role: "menuitem" }, "Relist product")
+    );
+
+    // Sensitive password input for hover_ref safety check
+    const spaPwInput = spaMain.appendChild(
+      new MockNode("input", { type: "password", "data-nexus-ref": "f0_pw_hover_block" })
+    );
+
+    global.window.location.href = "https://seller.temu.com/home.html";
+    global.document = attachDocumentHelpers(spaRoot, "Temu | Home", spaBody);
+    const res27 = evalFunc(35000, true);
+
+    // 27a: Sidebar chrome outside <main> is surfaced under ## Navigation & Sidebar Controls with refs
+    if (!res27.markdown.includes("## Navigation & Sidebar Controls")) {
+      throw new Error(`Test 27 missing Navigation & Sidebar Controls section: ${res27.markdown}`);
+    }
+    const homeRef = spaHomeLink.getAttribute("data-nexus-ref");
+    const prodRef = spaProductsDiv.getAttribute("data-nexus-ref");
+    const ordersRef = spaCollapsedLabeled.getAttribute("data-nexus-ref");
+    const iconRef = spaCollapsedUnlabeled.getAttribute("data-nexus-ref");
+    if (!homeRef || !res27.markdown.includes(`[Homepage](https://seller.temu.com/home.html) \`[ref=${homeRef}]\``)) {
+      throw new Error(`Test 27 missing Homepage nav link ref: ${res27.markdown}`);
+    }
+    if (!prodRef || !res27.markdown.includes(`ref=${prodRef}`)) {
+      throw new Error(`Test 27 missing non-semantic Products nav item ref: ${res27.markdown}`);
+    }
+    if (!ordersRef || !res27.markdown.includes(`Orders`)) {
+      throw new Error(`Test 27 missing tooltip-labeled collapsed rail icon 'Orders': ${res27.markdown}`);
+    }
+    if (!iconRef || !res27.markdown.includes(`[IconNav: (unlabeled icon — use hover_ref to inspect), ref=${iconRef}]`)) {
+      throw new Error(`Test 27 missing unlabeled compact rail icon ref: ${res27.markdown}`);
+    }
+    if (spaBlockedLogout.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 27 MUST NOT stamp ref on 'Log out' sidebar link");
+    }
+
+    // 27b: Filter tabs, treeitem, summary accordion, role=button, pagination, Expand toggle — zero wrapper swallow
+    if (tabBar.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 27 outer filter-tabs container must NOT swallow child tab refs");
+    }
+    if (productCard.getAttribute("data-nexus-ref") !== null || !res27.markdown.includes("Stainless Travel Mug 20oz")) {
+      throw new Error("Test 27 tall/block product card must NOT be collapsed into a single clickable ref");
+    }
+    const tabAllRef = tabAll.getAttribute("data-nexus-ref");
+    const tabAlertsRef = tabAlerts.getAttribute("data-nexus-ref");
+    const tabTreeRef = tabTree.getAttribute("data-nexus-ref");
+    const accRef = accSummary.getAttribute("data-nexus-ref");
+    const viewDetailsRef = viewDetailsRoleBtn.getAttribute("data-nexus-ref");
+    const page2Ref = page2.getAttribute("data-nexus-ref");
+    const pageNextRef = pageNext.getAttribute("data-nexus-ref");
+    const expandRef = expandToggle.getAttribute("data-nexus-ref");
+    if (!tabAllRef || !res27.markdown.includes(`[Tab: All, selected, ref=${tabAllRef}]`)) {
+      throw new Error(`Test 27 missing selected tab ref: ${res27.markdown}`);
+    }
+    if (!tabAlertsRef || !res27.markdown.includes(`[Tab: Priority alerts, ref=${tabAlertsRef}]`)) {
+      throw new Error(`Test 27 missing cursor:pointer span tab ref: ${res27.markdown}`);
+    }
+    if (!tabTreeRef || !res27.markdown.includes(`[TreeItem: Catalog Group, collapsed, ref=${tabTreeRef}]`)) {
+      throw new Error(`Test 27 missing treeitem collapsed ref: ${res27.markdown}`);
+    }
+    if (!accRef || !res27.markdown.includes(`[Accordion: Inventory Tips, collapsed, ref=${accRef}]`)) {
+      throw new Error(`Test 27 missing summary accordion ref: ${res27.markdown}`);
+    }
+    if (!viewDetailsRef || !res27.markdown.includes(`[Button: View details, ref=${viewDetailsRef}]`)) {
+      throw new Error(`Test 27 missing role=button View details ref: ${res27.markdown}`);
+    }
+    if (pagePrevDisabled.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 27 disabled Prev pagination button must NOT get a ref");
+    }
+    if (!page2Ref || !pageNextRef || !res27.markdown.includes(`[Pagination: Next, ref=${pageNextRef}]`)) {
+      throw new Error(`Test 27 missing pagination refs: ${res27.markdown}`);
+    }
+    if (!expandRef || !res27.markdown.includes(`[Toggle: Expand, ref=${expandRef}]`)) {
+      throw new Error(`Test 27 missing Expand toggle ref: ${res27.markdown}`);
+    }
+
+    // 27c: Hover-flyout submenu portal extracted under ## Active Menus & Popovers
+    const manageRef = manageProductsItem.getAttribute("data-nexus-ref");
+    if (!res27.markdown.includes("## Active Menus & Popovers") || !manageRef || !res27.markdown.includes(`[MenuItem: Manage products, ref=${manageRef}]`)) {
+      throw new Error(`Test 27 missing absolute portal flyout submenu ref: ${res27.markdown}`);
+    }
+    if (blockedMenuRelist.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 27 MUST NOT stamp ref on 'Relist product' menuitem");
+    }
+
+    // 27d: Extended safety blocklist — NONE stamped AND forced click_ref returns blocked without firing .click()
+    blockedNodes.forEach((bn, idx) => {
+      if (bn.getAttribute("data-nexus-ref") !== null) {
+        throw new Error(`Test 27 stamped forbidden control #${idx}: ${blockedSpecs[idx][2] || blockedSpecs[idx][1]["aria-label"] || blockedSpecs[idx][1].title}`);
+      }
+      bn.setAttribute("data-nexus-ref", `f0_forced_blk_${idx}`);
+      const cRes = evalClick(`f0_forced_blk_${idx}`);
+      if (!cRes || cRes.status !== "blocked" || bn._dispatchedEvents.includes("click")) {
+        throw new Error(`Test 27 click_ref failed to block forbidden control #${idx}: ${JSON.stringify(cRes)}`);
+      }
+    });
+
+    // 27e: Safe click_ref succeeds on Expand toggle & Manage products menuitem; fill_form blocks nav/tab/role buttons
+    const expClick = evalClick(expandRef);
+    const mgrClick = evalClick(manageRef);
+    if (expClick.status !== "clicked" || mgrClick.status !== "clicked") {
+      throw new Error(`Test 27 expected safe clicks to succeed: ${JSON.stringify({ expClick, mgrClick })}`);
+    }
+    const fillBlockedNav = evalFillFunc({
+      [homeRef]: "x",
+      [tabAllRef]: "x",
+      [viewDetailsRef]: "x",
+      [manageRef]: "x",
+      [accRef]: "x",
+    });
+    for (const k of [homeRef, tabAllRef, viewDetailsRef, manageRef, accRef]) {
+      if (!fillBlockedNav[k] || fillBlockedNav[k].status !== "blocked") {
+        throw new Error(`Test 27 fill_form must block non-input ref ${k}: ${JSON.stringify(fillBlockedNav[k])}`);
+      }
+    }
+
+    // 27f: hoverElementByRefInFrame dispatches pointer/mouse events on safe nav item & blocks password/disabled
+    spaProductsDiv._dispatchedEvents = [];
+    const hovOk = evalHover(prodRef);
+    for (const evtName of ["pointerenter", "pointerover", "mouseenter", "mouseover", "mousemove"]) {
+      if (!spaProductsDiv._dispatchedEvents.includes(evtName)) {
+        throw new Error(`Test 27 hover_ref missing '${evtName}' event: ${JSON.stringify(spaProductsDiv._dispatchedEvents)}`);
+      }
+    }
+    if (!hovOk || hovOk.status !== "hovered") {
+      throw new Error(`Test 27 hover_ref unexpected outcome: ${JSON.stringify(hovOk)}`);
+    }
+    spaPwInput.setAttribute("data-nexus-ref", "f0_pw_hover_block");
+    pagePrevDisabled.setAttribute("data-nexus-ref", "f0_dis_hover_block");
+    if (evalHover("f0_pw_hover_block").status !== "blocked" || evalHover("f0_dis_hover_block").status !== "blocked") {
+      throw new Error("Test 27 hover_ref failed to block password or disabled element");
+    }
+
+    // Isolated executeScript .toString() serialization check for hoverElementByRefInFrame
+    const hoverCtx = vm.createContext({
+      window: global.window,
+      document: global.document,
+      Node: global.Node,
+      Event: global.Event,
+      console,
+    });
+    const serHover = vm.runInContext(
+      `(${evalHover.toString()})(${JSON.stringify(prodRef)})`,
+      hoverCtx
+    );
+    if (!serHover || serHover.status !== "hovered") {
+      throw new Error(`Test 27 isolated executeScript serialization failed for hoverElementByRefInFrame: ${JSON.stringify(serHover)}`);
+    }
+
+    const { extractStampedMediaBlobsInFrame } = require(tabActionsPath);
+
+    // ── Test 28: v1.7.0 Table Group Rows, Modal/Primary Media, Embedded PDF Viewers & Safe Search Trigger ──
+    const v17Body = new MockNode("body");
+    const v17Header = v17Body.appendChild(new MockNode("header"));
+    const headerLogoImg = v17Header.appendChild(
+      new MockNode("img", { src: "https://www.buildinglink.com/logo.png", width: "200", height: "80", alt: "Logo" })
+    );
+    const v17Main = v17Body.appendChild(new MockNode("main"));
+
+    // 28a: Table with Kendo grouping row, aria-expanded row, pointer toggle cell, ordinary row, and blocked payment row
+    const docTable = v17Main.appendChild(new MockNode("table"));
+    const hdrRow = docTable.appendChild(new MockNode("tr"));
+    hdrRow.appendChild(new MockNode("th", {}, "Document"));
+    hdrRow.appendChild(new MockNode("th", {}, "Action"));
+
+    const kendoGroupRow = docTable.appendChild(new MockNode("tr", { class: "k-grouping-row" }));
+    const kendoTd = kendoGroupRow.appendChild(new MockNode("td", { colspan: "2" }));
+    const kendoIcon = kendoTd.appendChild(new MockNode("a", { class: "k-icon k-i-expand", href: "#" }));
+    kendoTd.appendChild(new MockNode("span", {}, "Building Documents (22)"));
+
+    const ariaGroupRow = docTable.appendChild(new MockNode("tr", { "aria-expanded": "false" }));
+    ariaGroupRow.appendChild(new MockNode("td", {}, "News from the Board (9)"));
+    ariaGroupRow.appendChild(new MockNode("td", {}, "9"));
+
+    const ptrGroupRow = docTable.appendChild(new MockNode("tr"));
+    const ptrTd = ptrGroupRow.appendChild(
+      new MockNode("td", { style: { cursor: "pointer" } }, "▸ Bylaws (4)")
+    );
+    ptrGroupRow.appendChild(new MockNode("td", {}, "4"));
+
+    const normalRow = docTable.appendChild(new MockNode("tr"));
+    const normalCell = normalRow.appendChild(new MockNode("td", {}, "Annual Meeting Minutes"));
+    const dlCell = normalRow.appendChild(new MockNode("td"));
+    const tablePdfLink = dlCell.appendChild(
+      new MockNode("a", {
+        href: "/files/2026-budget.pdf",
+        download: "2026-Budget.pdf",
+      }, "Download PDF")
+    );
+
+    const blockedGroupRow = docTable.appendChild(new MockNode("tr", { class: "k-grouping-row", "aria-expanded": "false" }));
+    const blockedGroupTd = blockedGroupRow.appendChild(new MockNode("td", { colspan: "2" }, "Payment History (4)"));
+    const blockedBtnGroupRow = docTable.appendChild(new MockNode("tr", { class: "k-grouping-row" }));
+    const blockedBtnTd = blockedBtnGroupRow.appendChild(new MockNode("td", { colspan: "2" }));
+    const blockedDeleteIcon = blockedBtnTd.appendChild(
+      new MockNode("a", { class: "k-icon k-i-expand delete-btn", href: "#" }, "Old Files (2)")
+    );
+
+    // 28b: Modal/lightbox & primary content media vs. tiny icon / avatar / unstated primary img
+    const primaryBigImg = v17Main.appendChild(
+      new MockNode("img", {
+        src: "https://www.buildinglink.com/hero-notice.png",
+        alt: "Building Lobby Renovation",
+        rect: { left: 0, top: 0, width: 400, height: 300 },
+      })
+    );
+    const primarySmallIcon = v17Main.appendChild(
+      new MockNode("img", {
+        src: "https://www.buildinglink.com/icon.png",
+        rect: { left: 0, top: 0, width: 24, height: 24 },
+      })
+    );
+    const primaryAvatar = v17Main.appendChild(
+      new MockNode("img", {
+        src: "https://www.buildinglink.com/avatar.png",
+        class: "user-avatar",
+        rect: { left: 0, top: 0, width: 200, height: 200 },
+      })
+    );
+    const primaryNoSize = v17Main.appendChild(
+      new MockNode("img", { src: "https://www.buildinglink.com/mystery.png" })
+    );
+
+    // Image-only [role="dialog"] modal with zero explicit dimensions (short rawContent < 20 chars)
+    const noticeDialog = v17Body.appendChild(new MockNode("div", { role: "dialog", "aria-label": "IMPORTANT PLUMBING NOTICE" }));
+    const modalNoticeImg = noticeDialog.appendChild(
+      new MockNode("img", {
+        src: "data:image/png;base64," + Buffer.alloc(1200, 65).toString("base64"),
+        alt: "Plumbing Notice",
+      })
+    );
+    const modalTinyClose = noticeDialog.appendChild(
+      new MockNode("img", { src: "https://www.buildinglink.com/close.png", width: "24", height: "24" })
+    );
+
+    // Non-ARIA lightbox portal
+    const lightboxDiv = v17Body.appendChild(new MockNode("div", { class: "image-lightbox-overlay" }));
+    const lightboxImg = lightboxDiv.appendChild(
+      new MockNode("img", {
+        src: "https://www.buildinglink.com/lightbox-full.jpg",
+        rect: { left: 0, top: 0, width: 640, height: 480 },
+      })
+    );
+
+    // 28c: Embedded document / blob viewers + blocked tracker/javascript/1x1 iframes
+    const pdfEmbed = v17Main.appendChild(
+      new MockNode("embed", {
+        type: "application/pdf",
+        src: "blob:https://www.buildinglink.com/pdf-uuid-1234",
+      })
+    );
+    const pdfObj = v17Main.appendChild(
+      new MockNode("object", {
+        type: "application/pdf",
+        data: "/api/docs/house-rules.pdf",
+      })
+    );
+    const viewerIframe = v17Main.appendChild(
+      new MockNode("iframe", {
+        src: "https://www.buildinglink.com/viewer?doc=1234",
+        title: "Document Viewer",
+        rect: { left: 0, top: 0, width: 800, height: 600 },
+      })
+    );
+    const captchaIframe = v17Main.appendChild(
+      new MockNode("iframe", { src: "https://www.google.com/recaptcha/api2/anchor" })
+    );
+    const jsIframe = v17Main.appendChild(
+      new MockNode("iframe", { src: "javascript:alert(1)" })
+    );
+    const tinyPixelIframe = v17Main.appendChild(
+      new MockNode("iframe", { src: "https://www.buildinglink.com/pixel.html", width: "1", height: "1" })
+    );
+
+    // 28d: Search inputs for safe client-side Enter trigger tests
+    const spaSearchInput = v17Main.appendChild(
+      new MockNode("input", { type: "search", placeholder: "Search documents" })
+    );
+    const spaPlaceholderSearch = v17Main.appendChild(
+      new MockNode("input", { type: "text", placeholder: "Search library document text" })
+    );
+    const spaSearchboxRole = v17Main.appendChild(
+      new MockNode("input", { type: "text", role: "searchbox", "aria-label": "Filter rows" })
+    );
+    const safeGetForm = v17Main.appendChild(new MockNode("form", { method: "get", action: "/search" }));
+    const safeGetSearch = safeGetForm.appendChild(new MockNode("input", { type: "search", name: "q" }));
+
+    const v17PostForm = v17Main.appendChild(new MockNode("form", { method: "post", action: "/search" }));
+    const postSearch = v17PostForm.appendChild(new MockNode("input", { type: "search", name: "q" }));
+    const noMethodForm = v17Main.appendChild(new MockNode("form", { action: "/search" }));
+    const noMethodSearch = noMethodForm.appendChild(new MockNode("input", { type: "search", name: "q" }));
+    const nonSearchInput = v17Main.appendChild(new MockNode("input", { type: "text", placeholder: "Full Name" }));
+    const mutatingCtxSearch = v17Main.appendChild(
+      new MockNode("input", { type: "text", placeholder: "Search payment invoices" })
+    );
+    const mutatingHandlerSearch = v17Main.appendChild(
+      new MockNode("input", { type: "search", onkeydown: "submitPostForm()" })
+    );
+    const sensGetForm = v17Main.appendChild(new MockNode("form", { method: "get" }));
+    const sensGetSearch = sensGetForm.appendChild(new MockNode("input", { type: "search", name: "q" }));
+    sensGetForm.appendChild(new MockNode("input", { type: "password", name: "pw" }));
+    const searchTextarea = v17Main.appendChild(new MockNode("textarea", { placeholder: "Search notes" }));
+
+    const v17Root = new MockNode("html");
+    v17Root.appendChild(v17Body);
+    global.window.location.href = "https://www.buildinglink.com/documents-dashboard/resident/view-document/abcd-1234";
+    global.document = attachDocumentHelpers(v17Root, "BuildingLink | Documents", v17Body);
+    global.document.contentType = "text/html";
+
+    const res28 = evalFunc(35000, true);
+
+    // Assert Upgrade 1: Table group rows
+    const kendoRef = kendoIcon.getAttribute("data-nexus-ref");
+    const ariaRowRef = ariaGroupRow.getAttribute("data-nexus-ref");
+    const ptrCellRef = ptrTd.getAttribute("data-nexus-ref");
+    if (!kendoRef || !res28.markdown.includes(`[Toggle: Building Documents (22), collapsed, ref=${kendoRef}]`)) {
+      throw new Error(`Test 28a missing Kendo grouping row ref: ${res28.markdown}`);
+    }
+    if (!ariaRowRef || !res28.markdown.includes(`[Toggle: News from the Board (9), collapsed, ref=${ariaRowRef}]`)) {
+      throw new Error(`Test 28a missing aria-expanded row ref: ${res28.markdown}`);
+    }
+    if (!ptrCellRef || !res28.markdown.includes(`[Toggle: ▸ Bylaws (4), collapsed, ref=${ptrCellRef}]`)) {
+      throw new Error(`Test 28a missing pointer td toggle ref: ${res28.markdown}`);
+    }
+    if (normalRow.getAttribute("data-nexus-ref") !== null || normalCell.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 28a ordinary table data row MUST NOT be stamped");
+    }
+    if (blockedGroupRow.getAttribute("data-nexus-ref") !== null || blockedGroupTd.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 28a Payment History grouping row MUST NOT be stamped");
+    }
+    if (blockedDeleteIcon.getAttribute("data-nexus-ref") !== null) {
+      throw new Error("Test 28a delete-btn grouping icon MUST NOT be stamped");
+    }
+    blockedGroupRow.setAttribute("data-nexus-ref", "f0_blk_tbl_1");
+    if (evalClick("f0_blk_tbl_1").status !== "blocked") {
+      throw new Error("Test 28a forced click_ref on Payment History row MUST be blocked");
+    }
+    if (evalClick(kendoRef).status !== "clicked") {
+      throw new Error("Test 28a safe click_ref on Kendo expand icon failed");
+    }
+
+    // Assert Upgrade 2: Modal / lightbox / primary content media stamping
+    if (!modalNoticeImg.getAttribute("data-nexus-media-id") || modalNoticeImg.getAttribute("data-nexus-media-priority") !== "modal") {
+      throw new Error("Test 28b failed to stamp modal image with priority='modal'");
+    }
+    if (!res28.markdown.includes("IMPORTANT PLUMBING NOTICE") || !res28.markdown.includes("Plumbing Notice")) {
+      throw new Error(`Test 28b image-only dialog modal was dropped: ${res28.markdown}`);
+    }
+    if (!lightboxImg.getAttribute("data-nexus-media-id") || !primaryBigImg.getAttribute("data-nexus-media-id")) {
+      throw new Error("Test 28b failed to stamp lightbox or large primary content image");
+    }
+    for (const [label, el] of [
+      ["headerLogoImg", headerLogoImg],
+      ["primarySmallIcon", primarySmallIcon],
+      ["primaryAvatar", primaryAvatar],
+      ["primaryNoSize", primaryNoSize],
+      ["modalTinyClose", modalTinyClose],
+    ]) {
+      if (el.getAttribute("data-nexus-media-id") !== null) {
+        throw new Error(`Test 28b wrongly stamped ${label}`);
+      }
+    }
+
+    // Assert Upgrade 3: Embedded document / blob viewer + table download link + negative filters
+    if (!res28.markdown.includes("## Embedded Documents & Viewers")) {
+      throw new Error(`Test 28c missing Embedded Documents & Viewers section: ${res28.markdown}`);
+    }
+    if (!Array.isArray(res28.embedded_documents) || res28.embedded_documents.length !== 3) {
+      throw new Error(`Test 28c expected exactly 3 embedded_documents, got: ${JSON.stringify(res28.embedded_documents)}`);
+    }
+    if (!pdfEmbed.getAttribute("data-nexus-media-id") || pdfEmbed.getAttribute("data-nexus-media-kind") !== "document") {
+      throw new Error("Test 28c failed to stamp blob PDF <embed> as document media");
+    }
+    if (!pdfObj.getAttribute("data-nexus-media-id") || !viewerIframe.getAttribute("data-nexus-media-id")) {
+      throw new Error("Test 28c failed to stamp PDF <object> or /view-document/ <iframe>");
+    }
+    if (
+      res28.embedded_documents.some((d) => /recaptcha|javascript:|pixel\.html/i.test(d.url)) ||
+      captchaIframe.getAttribute("data-nexus-media-id") !== null ||
+      jsIframe.getAttribute("data-nexus-media-id") !== null ||
+      tinyPixelIframe.getAttribute("data-nexus-media-id") !== null
+    ) {
+      throw new Error("Test 28c failed to exclude tracker/captcha/javascript/1x1 iframes");
+    }
+    if (!res28.markdown.includes("https://www.buildinglink.com/files/2026-budget.pdf") || !tablePdfLink.getAttribute("data-nexus-ref")) {
+      throw new Error(`Test 28c table download PDF link lost: ${res28.markdown}`);
+    }
+
+    // Top-level application/pdf detection
+    const pdfDocBody = new MockNode("body");
+    const pdfDocRoot = new MockNode("html");
+    pdfDocRoot.appendChild(pdfDocBody);
+    global.window.location.href = "https://www.buildinglink.com/docs/notice.pdf";
+    global.document = attachDocumentHelpers(pdfDocRoot, "Notice PDF", pdfDocBody);
+    global.document.contentType = "application/pdf";
+    const resPdfTop = evalFunc(5000, false);
+    if (!resPdfTop.embedded_documents || resPdfTop.embedded_documents[0].url !== "https://www.buildinglink.com/docs/notice.pdf") {
+      throw new Error(`Test 28c top-level PDF route not surfaced: ${JSON.stringify(resPdfTop)}`);
+    }
+
+    // Restore v17 doc and verify extractStampedMediaBlobsInFrame ordering, data URI decoding, PDF <1024 byte floor & error reporting
+    global.window.location.href = "https://www.buildinglink.com/documents-dashboard/resident/view-document/abcd-1234";
+    global.document = attachDocumentHelpers(v17Root, "BuildingLink | Documents", v17Body);
+    global.document.contentType = "text/html";
+    const tinyPdfDataNode = v17Main.appendChild(
+      new MockNode("embed", {
+        type: "application/pdf",
+        src: "data:application/pdf;base64," + Buffer.from("%PDF-1.4\n" + "x".repeat(120)).toString("base64"),
+        "data-nexus-media-id": "media_pdf_small",
+        "data-nexus-media-kind": "document",
+      })
+    );
+    const origFetch = global.fetch;
+    global.fetch = async (url) => {
+      if (String(url).includes("hero-notice.png")) {
+        throw new Error("CORS blocked");
+      }
+      if (String(url).includes("pdf-uuid-1234")) {
+        const pdfBytes = Buffer.from("%PDF-1.4\n" + "A".repeat(200));
+        return { ok: true, status: 200, blob: async () => ({ type: "application/pdf", size: pdfBytes.length, arrayBuffer: async () => pdfBytes.buffer.slice(pdfBytes.byteOffset, pdfBytes.byteOffset + pdfBytes.byteLength) }) };
+      }
+      return { ok: false, status: 403 };
+    };
+    const mediaResWithErr = await extractStampedMediaBlobsInFrame(8, 15 * 1024 * 1024, true);
+    const mediaResArr = await extractStampedMediaBlobsInFrame(8, 15 * 1024 * 1024, false);
+    global.fetch = origFetch;
+    if (!Array.isArray(mediaResArr)) {
+      throw new Error("Test 28b backward-compat extractStampedMediaBlobsInFrame must return Array when includeErrors=false");
+    }
+    const capturedIds = mediaResWithErr.items.map((i) => i.media_id);
+    if (!capturedIds.includes("media_pdf_small") || !capturedIds.includes(modalNoticeImg.getAttribute("data-nexus-media-id")) || !capturedIds.includes(pdfEmbed.getAttribute("data-nexus-media-id"))) {
+      throw new Error(`Test 28b/c missing expected media/document captures: ${JSON.stringify(mediaResWithErr)}`);
+    }
+    if (mediaResWithErr.items[0].kind !== "document") {
+      throw new Error(`Test 28b/c document media must be prioritized ahead of primary images: ${JSON.stringify(mediaResWithErr.items)}`);
+    }
+    if (!mediaResWithErr.errors.some((e) => /CORS blocked/i.test(e.reason))) {
+      throw new Error(`Test 28b/c expected CORS failure diagnostic in errors: ${JSON.stringify(mediaResWithErr.errors)}`);
+    }
+    void tinyPdfDataNode;
+
+    // Assert Upgrade 4: Safe client-side search trigger + negative safety tests + default fill-only + VM serialization
+    const searchRefs = {
+      [spaSearchInput.getAttribute("data-nexus-ref")]: "plumbing",
+      [spaPlaceholderSearch.getAttribute("data-nexus-ref")]: "elevator",
+      [spaSearchboxRole.getAttribute("data-nexus-ref")]: "bylaws",
+      [safeGetSearch.getAttribute("data-nexus-ref")]: "budget",
+      [postSearch.getAttribute("data-nexus-ref")]: "post test",
+      [noMethodSearch.getAttribute("data-nexus-ref")]: "nomethod",
+      [nonSearchInput.getAttribute("data-nexus-ref")]: "Alice",
+      [mutatingCtxSearch.getAttribute("data-nexus-ref")]: "visa",
+      [mutatingHandlerSearch.getAttribute("data-nexus-ref")]: "bad",
+      [sensGetSearch.getAttribute("data-nexus-ref")]: "secret",
+      [searchTextarea.getAttribute("data-nexus-ref")]: "notes",
+    };
+
+    // Default (no submit_search): zero Enter events anywhere
+    const defaultFillOut = evalFillFunc({ [spaSearchInput.getAttribute("data-nexus-ref")]: "plumbing" });
+    if (defaultFillOut[spaSearchInput.getAttribute("data-nexus-ref")].search_triggered !== undefined || spaSearchInput._dispatchedEvents.includes("keydown")) {
+      throw new Error("Test 28d default fillFormFieldsInFrame must NOT dispatch Enter when submit_search is omitted");
+    }
+
+    for (const el of [
+      spaSearchInput, spaPlaceholderSearch, spaSearchboxRole, safeGetSearch,
+      postSearch, noMethodSearch, nonSearchInput, mutatingCtxSearch, mutatingHandlerSearch, sensGetSearch, searchTextarea,
+    ]) {
+      el._dispatchedEvents = [];
+    }
+    const trigOut = evalFillFunc(searchRefs, { submit_search: true });
+
+    for (const safeEl of [spaSearchInput, spaPlaceholderSearch, spaSearchboxRole, safeGetSearch]) {
+      const rId = safeEl.getAttribute("data-nexus-ref");
+      if (!trigOut[rId] || trigOut[rId].search_triggered !== true) {
+        throw new Error(`Test 28d expected safe search trigger on ${rId}: ${JSON.stringify(trigOut[rId])}`);
+      }
+      if (!safeEl._dispatchedEvents.includes("keydown") || !safeEl._dispatchedEvents.includes("keyup")) {
+        throw new Error(`Test 28d missing Enter key events on ${rId}: ${JSON.stringify(safeEl._dispatchedEvents)}`);
+      }
+    }
+    if (!spaSearchInput._dispatchedEvents.includes("search")) {
+      throw new Error("Test 28d type='search' input should dispatch 'search' event");
+    }
+
+    for (const badEl of [postSearch, noMethodSearch, nonSearchInput, mutatingCtxSearch, mutatingHandlerSearch, sensGetSearch]) {
+      const rId = badEl.getAttribute("data-nexus-ref");
+      if (trigOut[rId].search_triggered !== false || trigOut[rId].trigger_status !== "blocked") {
+        throw new Error(`Test 28d MUST block search trigger on unsafe input ${rId}: ${JSON.stringify(trigOut[rId])}`);
+      }
+      if (badEl._dispatchedEvents.includes("keydown")) {
+        throw new Error(`Test 28d MUST NOT dispatch keydown on unsafe input ${rId}`);
+      }
+    }
+    if (searchTextarea._dispatchedEvents.includes("keydown")) {
+      throw new Error("Test 28d textarea MUST NOT dispatch Enter keydown");
+    }
+
+    // Check serialized execution of fillFormFieldsInFrame with options in isolated VM context
+    spaSearchInput._dispatchedEvents = [];
+    const fillCtx = vm.createContext({
+      document: global.document,
+      window: global.window,
+      Node: global.Node,
+      Event: global.Event,
+      console,
+    });
+    const serFillRes = vm.runInContext(
+      `(${evalFillFunc.toString()})(${JSON.stringify({ [spaSearchInput.getAttribute("data-nexus-ref")]: "roof" })}, { submit_search: true })`,
+      fillCtx
+    );
+    if (!serFillRes[spaSearchInput.getAttribute("data-nexus-ref")].search_triggered) {
+      throw new Error(`Test 28d isolated VM serialization failed for fillFormFieldsInFrame submit_search: ${JSON.stringify(serFillRes)}`);
+    }
+
+    // Verify background.js handleReadTabs SW PDF fetch fallback when save_media=true
+    const swPdfBytes = Buffer.from("%PDF-1.4\n" + "B".repeat(200));
+    const swFetchCalls = [];
+    const swPdfContext = {
+      console,
+      URL,
+      Set,
+      Map,
+      Date,
+      Math,
+      JSON,
+      Promise,
+      Uint8Array,
+      btoa,
+      atob,
+      setTimeout,
+      clearTimeout,
+      fetch: async (url, opts) => {
+        swFetchCalls.push({ url: String(url), opts });
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (String(k).toLowerCase() === "content-type" ? "application/pdf" : null) },
+          arrayBuffer: async () => swPdfBytes.buffer.slice(swPdfBytes.byteOffset, swPdfBytes.byteOffset + swPdfBytes.byteLength),
+        };
+      },
+      navigator: { userAgent: "TestAgent" },
+      WebSocket: { OPEN: 1, CONNECTING: 0 },
+      importScripts: () => {},
+      chrome: {
+        tabs: {
+          query: async () => [{ id: 901, windowId: 1, index: 0, title: "Notice.pdf", url: "https://www.buildinglink.com/docs/notice.pdf", active: true, pinned: false, status: "complete", groupId: -1 }],
+          get: async () => ({ id: 901, title: "Notice.pdf", url: "https://www.buildinglink.com/docs/notice.pdf", status: "complete" }),
+        },
+        tabGroups: { query: async () => [] },
+        scripting: {
+          executeScript: async ({ func }) => {
+            if (func.name === "extractTabMarkdownReadOnly") {
+              return [{
+                frameId: 0,
+                result: {
+                  title: "Notice.pdf",
+                  url: "https://www.buildinglink.com/docs/notice.pdf",
+                  markdown: "## Embedded Documents & Viewers\n- **DOCUMENT** `application/pdf`",
+                  char_count: 60,
+                  truncated: false,
+                  is_subframe: false,
+                  has_form_controls: false,
+                  media_count: 0,
+                  embedded_documents: [{
+                    kind: "document",
+                    url: "https://www.buildinglink.com/docs/notice.pdf",
+                    mime_type: "application/pdf",
+                    title: "Notice.pdf",
+                    media_id: null,
+                    is_pdf_like: true,
+                  }],
+                },
+              }];
+            }
+            return [];
+          },
+        },
+        storage: { local: { get: async () => ({ nexus_profile_id: "test-prof-id", nexus_profile_label: "Bill" }), set: async () => {} } },
+      },
+    };
+    vm.createContext(swPdfContext);
+    vm.runInContext(fs.readFileSync(domExtractorPath, "utf8"), swPdfContext);
+    vm.runInContext(fs.readFileSync(tabActionsPath, "utf8"), swPdfContext);
+    vm.runInContext(fs.readFileSync(formFillerPath, "utf8"), swPdfContext);
+    vm.runInContext(fs.readFileSync(bgPath, "utf8"), swPdfContext);
+    const swReadOut = await swPdfContext.handleReadTabs({ tab_ids: [901], save_media: true });
+    const swTab = swReadOut.tabs && swReadOut.tabs[0];
+    if (!swTab || !swTab.media_items || swTab.media_items.length !== 1 || swTab.media_items[0].mime_type !== "application/pdf" || swTab.media_items[0].kind !== "document") {
+      throw new Error(`Test 28c SW PDF fallback failed: ${JSON.stringify(swTab)}`);
+    }
+    if (!swFetchCalls.some((c) => c.url.includes("notice.pdf") && c.opts && c.opts.credentials === "include")) {
+      throw new Error(`Test 28c SW PDF fallback did not fetch with credentials='include': ${JSON.stringify(swFetchCalls)}`);
+    }
+
+    // ── Test 29: v1.7.1 Rich contenteditable Editing Pipeline & Focus-Transfer SPA Clicks ──
+    const origDoc29 = global.document;
+    const origGetSelection29 = global.window.getSelection;
+    const restoreGlobals29 = () => {
+      global.document = origDoc29;
+      if (origGetSelection29 === undefined) delete global.window.getSelection;
+      else global.window.getSelection = origGetSelection29;
+    };
+    try {
+      // Build an isolated MockDocument so `querySelectorAllDeep` sees Test 29 nodes cleanly
+      const ceRoot29 = new MockNode("html");
+      const ceBody29 = ceRoot29.appendChild(new MockNode("body"));
+      global.document = attachDocumentHelpers(ceRoot29, "Google Messages", ceBody29);
+
+      const ceBox29 = ceBody29.appendChild(
+        new MockNode("div", {
+          contenteditable: "true",
+          "aria-label": "Type an RCS message to Ari Zizzo",
+          "data-nexus-ref": "f0_ce1",
+        })
+      );
+      const cePlain29 = ceBody29.appendChild(
+        new MockNode("div", {
+          contenteditable: "plaintext-only",
+          "aria-label": "Plaintext compose",
+          "data-nexus-ref": "f0_ce2",
+        })
+      );
+      const navLink29 = ceBody29.appendChild(
+        new MockNode("a", { href: "/web/conversations/EgMxMTM", "data-nexus-ref": "f0_nav1" }, "Rob & Juan")
+      );
+      const optItem29 = ceBody29.appendChild(
+        new MockNode("div", { role: "option", "data-nexus-ref": "f0_opt1" }, "Suggestion")
+      );
+
+      // Track focus, blur, click order, and dispatched events
+      const ceEvents29 = [];
+      let ceFocused29 = 0;
+      let ceBlurred29 = 0;
+      let rangeSelectedNode29 = null;
+      let execCalls29 = [];
+      let orderLog29 = [];
+
+      ceBox29.focus = () => {
+        ceFocused29 += 1;
+      };
+      ceBox29.blur = () => {
+        ceBlurred29 += 1;
+        orderLog29.push("blur");
+      };
+      const origCeDispatch29 = ceBox29.dispatchEvent.bind(ceBox29);
+      ceBox29.dispatchEvent = (evt) => {
+        ceEvents29.push(evt);
+        return origCeDispatch29(evt);
+      };
+      let plainFocused29 = 0;
+      const plainEvents29 = [];
+      cePlain29.focus = () => {
+        plainFocused29 += 1;
+      };
+      const origPlainDispatch29 = cePlain29.dispatchEvent.bind(cePlain29);
+      cePlain29.dispatchEvent = (evt) => {
+        plainEvents29.push(evt);
+        return origPlainDispatch29(evt);
+      };
+
+      global.document.createRange = () => ({
+        selectNodeContents: (node) => {
+          rangeSelectedNode29 = node;
+        },
+      });
+      global.window.getSelection = () => ({
+        removeAllRanges: () => {},
+        addRange: () => {},
+      });
+      global.document.execCommand = (cmd, _ui, val) => {
+        execCalls29.push({ cmd, val });
+        if (cmd === "insertText") {
+          ceBox29.textContent = String(val);
+          return true;
+        }
+        if (cmd === "delete") {
+          ceBox29.textContent = "";
+          return true;
+        }
+        return false;
+      };
+
+      // 29a. Native execCommand insertText + clear (delete) with InputEvent/keyup/change and zero keydown/Enter
+      const execFill29 = evalFillFunc({ f0_ce1: "Yo safe flight tomorrow" });
+      const execInput29 = ceEvents29.find((e) => e.type === "input");
+      const execKeyup29 = ceEvents29.find((e) => e.type === "keyup");
+      const execFocusin29 = ceEvents29.find((e) => e.type === "focusin");
+      if (
+        execFill29.f0_ce1.status !== "filled" ||
+        execFill29.f0_ce1.fill_method !== "execCommand" ||
+        ceBox29.textContent !== "Yo safe flight tomorrow" ||
+        ceFocused29 !== 1 ||
+        rangeSelectedNode29 !== ceBox29 ||
+        execCalls29.length !== 1 ||
+        execCalls29[0].cmd !== "insertText" ||
+        execCalls29[0].val !== "Yo safe flight tomorrow" ||
+        !execFocusin29 || execFocusin29.composed !== true ||
+        !execInput29 || execInput29.inputType !== "insertText" || execInput29.data !== "Yo safe flight tomorrow" || execInput29.composed !== true ||
+        !execKeyup29 || execKeyup29.key !== "Unidentified" || execKeyup29.composed !== true ||
+        !ceEvents29.some((e) => e.type === "change" && e.composed === true) ||
+        ceEvents29.some((e) => e.type === "keydown")
+      ) {
+        throw new Error(`Test 29a execCommand insertText failed: ${JSON.stringify({ out: execFill29, execCalls29, ceFocused29, events: ceEvents29.map((e) => ({ type: e.type, inputType: e.inputType, data: e.data, key: e.key, composed: e.composed })) })}`);
+      }
+
+      execCalls29 = [];
+      ceEvents29.length = 0;
+      const execClear29 = evalFillFunc({ f0_ce1: "" });
+      const clearInput29 = ceEvents29.find((e) => e.type === "input");
+      if (
+        execClear29.f0_ce1.fill_method !== "execCommand" ||
+        ceBox29.textContent !== "" ||
+        execCalls29.length !== 1 ||
+        execCalls29[0].cmd !== "delete" ||
+        !clearInput29 || clearInput29.inputType !== "deleteContentBackward" || clearInput29.data !== null ||
+        ceEvents29.some((e) => e.type === "keydown")
+      ) {
+        throw new Error(`Test 29a execCommand delete failed: ${JSON.stringify({ out: execClear29, execCalls29, tc: ceBox29.textContent, events: ceEvents29.map((e) => ({ type: e.type, inputType: e.inputType, data: e.data })) })}`);
+      }
+
+      // 29b. Fallback beforeinput -> mutate -> input -> keyup -> change when execCommand is unavailable
+      delete global.document.execCommand;
+      const fbFill29 = evalFillFunc({ f0_ce2: "Fallback draft" });
+      const beforeEvt29 = plainEvents29.find((e) => e.type === "beforeinput");
+      const inputEvt29 = plainEvents29.find((e) => e.type === "input");
+      const keyupEvt29 = plainEvents29.find((e) => e.type === "keyup");
+      const changeEvt29 = plainEvents29.find((e) => e.type === "change");
+      if (
+        fbFill29.f0_ce2.status !== "filled" ||
+        fbFill29.f0_ce2.fill_method !== "input_event_fallback" ||
+        cePlain29.textContent !== "Fallback draft" ||
+        plainFocused29 !== 1 ||
+        !beforeEvt29 || beforeEvt29.inputType !== "insertText" || beforeEvt29.data !== "Fallback draft" || beforeEvt29.composed !== true ||
+        !inputEvt29 || inputEvt29.inputType !== "insertText" || inputEvt29.data !== "Fallback draft" || inputEvt29.composed !== true ||
+        !keyupEvt29 || keyupEvt29.key !== "Unidentified" || keyupEvt29.composed !== true ||
+        !changeEvt29 || changeEvt29.composed !== true
+      ) {
+        throw new Error(`Test 29b InputEvent fallback failed: ${JSON.stringify({ out: fbFill29, plainFocused29, events: plainEvents29.map((e) => ({ type: e.type, inputType: e.inputType, data: e.data, key: e.key, composed: e.composed })) })}`);
+      }
+
+      // 29c. Focus-transfer blur before SPA link click; skipped for role="option"
+      navLink29.click = () => {
+        orderLog29.push("click_nav");
+      };
+      optItem29.click = () => {
+        orderLog29.push("click_opt");
+      };
+      Object.defineProperty(global.document, "activeElement", {
+        value: ceBox29,
+        configurable: true,
+      });
+      evalClick("f0_nav1");
+      if (ceBlurred29 !== 1 || orderLog29.join(",") !== "blur,click_nav") {
+        throw new Error(`Test 29c SPA click did not blur active contenteditable before click: ${JSON.stringify({ ceBlurred29, orderLog29 })}`);
+      }
+      ceBlurred29 = 0;
+      orderLog29 = [];
+      evalClick("f0_opt1");
+      if (ceBlurred29 !== 0 || orderLog29.join(",") !== "click_opt") {
+        throw new Error(`Test 29c role=option click must NOT blur active contenteditable: ${JSON.stringify({ ceBlurred29, orderLog29 })}`);
+      }
+
+      // 29d. Isolated VM serialization check for fillFormFieldsInFrame contenteditable path
+      const ceVmBox29 = new MockNode("div", { contenteditable: "true", "data-nexus-ref": "f0_vm_ce" });
+      ceVmBox29.focus = () => {};
+      const ceVmBody29 = new MockNode("body");
+      ceVmBody29.appendChild(ceVmBox29);
+      const ceVmCtx29 = vm.createContext({
+        document: {
+          body: ceVmBody29,
+          documentElement: ceVmBody29,
+          querySelectorAll: (sel) => ceVmBody29.querySelectorAll(sel),
+        },
+        window: {},
+        Node: global.Node,
+        Event: global.Event,
+        console,
+      });
+      const ceVmRes29 = vm.runInContext(
+        `(${evalFillFunc.toString()})({ f0_vm_ce: "VM draft ok" })`,
+        ceVmCtx29
+      );
+      if (ceVmRes29.f0_vm_ce.status !== "filled" || ceVmRes29.f0_vm_ce.fill_method !== "input_event_fallback" || ceVmBox29.textContent !== "VM draft ok") {
+        throw new Error(`Test 29d isolated VM serialization failed: ${JSON.stringify(ceVmRes29)}`);
+      }
+    } finally {
+      restoreGlobals29();
+    }
+
+    global.window.location.href = origHref;
     console.log("All Node.js browser extension DOM tests passed successfully!");
   })
   .catch((err) => {

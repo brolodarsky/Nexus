@@ -2427,12 +2427,13 @@ def list_browser_tabs(
 # - query: Optional substring filter on tab title or URL
 # - active_only: Set True to read only the currently focused Chrome tab
 # - max_chars: Maximum Markdown character budget per tab (default 35,000)
-# - include_refs: Set True to stamp `ref=f0_1` handles on form controls, non-submit buttons, and safe `<form method="get">` filter submits
+# - include_refs: Set True to stamp `ref=f0_1` handles on form controls, SPA nav/sidebar/tab/pagination/expand controls, and safe `<form method="get">` filter submits
 # - navigate_url: Optional HTTP(S) URL to navigate a single target tab to before reading
 # - scroll_direction: Optional viewport/SPA container scroll direction (`up`, `down`, `top`, `bottom`)
 # - scroll_passes: Number of scroll passes (0-10) before extraction
-# - click_ref: Optional non-submit or safe `<form method="get">` filter `ref` handle from `include_refs=True` to click before reading
-# - save_media: Set True to save visible thread image/video/audio attachments locally
+# - hover_ref: Optional `ref` handle from `include_refs=True` to hover (triggering JS flyout submenus/tooltips) before clicking/reading
+# - click_ref: Optional non-destructive or safe `<form method="get">` filter `ref` handle from `include_refs=True` to click before reading
+# - save_media: Set True to save visible thread/modal/primary images and read-only PDF/blob documents locally
 # - selector: Optional CSS selector scoping DOM extraction to matching elements
 # - text_filter: Optional case-insensitive Markdown heading or text slice filter applied before truncation
 # - profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` or fans out when omitted)
@@ -2447,13 +2448,14 @@ def read_browser_tabs(
     navigate_url: Optional[str] = None,
     scroll_direction: Optional[str] = None,
     scroll_passes: int = 0,
+    hover_ref: Optional[str] = None,
     click_ref: Optional[str] = None,
     save_media: bool = False,
     selector: Optional[str] = None,
     text_filter: Optional[str] = None,
     profile: Optional[str] = None,
 ) -> str:
-    """Extract Markdown from live Chrome tabs concurrently (`Promise.all` across `tab_ids`), with optional `selector`/`text_filter` slicing, SPA nav, scrolling, `click_ref`, `save_media`, and multi-profile routing to `cache://tab/<slug>`.
+    """Extract Markdown from live Chrome tabs concurrently (`Promise.all` across `tab_ids`), with optional `selector`/`text_filter` slicing, SPA nav, scrolling, `hover_ref`, `click_ref`, `save_media`, and multi-profile routing to `cache://tab/<slug>`.
 
     For sibling URLs, prefer opening them together via `open_browser_tabs` and reading all returned `tab_ids` in one `read_browser_tabs` call instead of sequential `navigate_url` hops.
 
@@ -2463,12 +2465,13 @@ def read_browser_tabs(
         query: Optional title/URL substring filter.
         active_only: Set True for only the focused tab.
         max_chars: Max Markdown chars per tab (default: 35000).
-        include_refs: Stamp `ref` handles on form controls, non-submit buttons, and safe GET filter submits.
+        include_refs: Stamp `ref` handles on form controls, SPA nav/sidebar/tab/pagination/expand controls, and safe GET filter submits (hard-blocks Save/Submit/Publish/Delete/Relist/Appeal/Payment).
         navigate_url: HTTP(S) URL to navigate a single tab to first.
         scroll_direction: Scroll `up`, `down`, `top`, or `bottom` before reading.
         scroll_passes: Viewport scroll passes (`0-10`) before extraction.
-        click_ref: Non-submit or safe GET filter `ref` handle to click before reading.
-        save_media: Save visible thread media attachments to `logs/browser_media/`.
+        hover_ref: `ref` handle to hover before clicking/reading (reveals JS flyout submenus or tooltips).
+        click_ref: Non-destructive or safe GET filter `ref` handle to click before reading.
+        save_media: Save visible thread/modal/primary images and read-only PDF/blob documents to `logs/browser_media/`.
         selector: Optional CSS selector scoping DOM extraction.
         text_filter: Optional heading/text slice filter applied before truncation.
         profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
@@ -2482,6 +2485,8 @@ def read_browser_tabs(
         extra_kwargs["scroll_direction"] = scroll_direction
     if scroll_passes:
         extra_kwargs["scroll_passes"] = scroll_passes
+    if hover_ref is not None:
+        extra_kwargs["hover_ref"] = hover_ref
     if click_ref is not None:
         extra_kwargs["click_ref"] = click_ref
     if save_media:
@@ -2576,25 +2581,31 @@ def close_browser_tabs(
 # Signature breakdown for fill_browser_form:
 # - tab_id: int Chrome tab ID returned by `list_browser_tabs` / `read_browser_tabs`
 # - fields: Dict[str, Any] mapping transient form refs (`f0_1`, etc.) to draft field values
+# - submit_search: Optional bool; when True, dispatches synthetic `Enter` ONLY on safe client-side search/filter inputs
 # - profile: Optional Chrome profile label or `profile_id` filter (auto-routed by `tab_id` when omitted)
 @tool
 def fill_browser_form(
     tab_id: int,
     fields: Dict[str, Any],
+    submit_search: bool = False,
     profile: Optional[str] = None,
 ) -> str:
     """Draft-fill visible form fields in a Chrome tab using `ref` handles from `read_browser_tabs(..., include_refs=True)`.
 
-    Highlights filled controls for human review; never submits forms or fills passwords/payment/SSN fields.
+    Highlights filled controls for human review; never auto-submits POST/mutating forms or fills passwords/payment/SSN fields.
+    Pass `submit_search=True` only to trigger idempotent client-side search/filter inputs (`type="search"`, `role="searchbox"`, or search/filter placeholder without mutating submit handlers).
 
     Args:
         tab_id: Target Chrome `tab_id`.
         fields: Map of element `ref` handles (e.g. `{"f0_1": "Jane Doe"}`) to draft values.
+        submit_search: Opt-in safe client-side Enter trigger for search/filter inputs only (default: False).
         profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
     """
     from nexus.shared_tools.browser_bridge import fill_form, format_fill_form_as_markdown
 
     extra_kwargs: Dict[str, Any] = {}
+    if submit_search:
+        extra_kwargs["submit_search"] = True
     if isinstance(profile, str) and profile.strip():
         extra_kwargs["profile"] = profile.strip()
     result = fill_form(tab_id=tab_id, fields=fields, **extra_kwargs)

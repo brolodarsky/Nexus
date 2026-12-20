@@ -14,7 +14,7 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.5.0";
+const BRIDGE_VERSION = "1.7.2";
 
 // Storage keys persisting stable per-profile identity in `chrome.storage.local`
 const STORAGE_PROFILE_ID_KEY = "nexus_profile_id";
@@ -583,6 +583,7 @@ async function handleReadTabs(params = {}) {
   const textFilter =
     typeof params.text_filter === "string" && params.text_filter.trim() ? params.text_filter.trim() : null;
   const navigateUrl = typeof params.navigate_url === "string" && params.navigate_url.trim() ? params.navigate_url.trim() : null;
+  const hoverRef = typeof params.hover_ref === "string" && params.hover_ref.trim() ? params.hover_ref.trim() : null;
   const clickRef = typeof params.click_ref === "string" && params.click_ref.trim() ? params.click_ref.trim() : null;
   const rawScrollDir = typeof params.scroll_direction === "string" ? params.scroll_direction.trim().toLowerCase() : "";
   const rawScrollPasses = Number(params.scroll_passes || 0);
@@ -614,9 +615,9 @@ async function handleReadTabs(params = {}) {
     targetTabs = targetTabs.filter((t) => t.active);
   }
 
-  if ((navigateUrl || clickRef) && targetTabs.length !== 1) {
+  if ((navigateUrl || hoverRef || clickRef) && targetTabs.length !== 1) {
     throw new Error(
-      `\`navigate_url\` and \`click_ref\` require targeting exactly 1 tab (matched ${targetTabs.length}). Pass \`tab_ids=[...]\`.`
+      `\`navigate_url\`, \`hover_ref\`, and \`click_ref\` require targeting exactly 1 tab (matched ${targetTabs.length}). Pass \`tab_ids=[...]\`.`
     );
   }
 
@@ -682,7 +683,39 @@ async function handleReadTabs(params = {}) {
           await waitForTabAndSpaReady(currentTab.tab_id, 3500);
         }
 
-        // Optional Phase B: Guarded non-submit click action on a transient ref stamped by `include_refs=True`
+        // Optional Phase B1: Guarded hover action to reveal JS-driven flyout submenus or collapsed-rail tooltips
+        let hoverOutcome = null;
+        if (hoverRef) {
+          let hoverInjections = [];
+          try {
+            hoverInjections = await chrome.scripting.executeScript({
+              target: { tabId: currentTab.tab_id, allFrames: true },
+              func: hoverElementByRefInFrame,
+              args: [hoverRef],
+            });
+          } catch (_e) {
+            hoverInjections = await chrome.scripting.executeScript({
+              target: { tabId: currentTab.tab_id },
+              func: hoverElementByRefInFrame,
+              args: [hoverRef],
+            });
+          }
+          const matchedHover = Array.isArray(hoverInjections)
+            ? hoverInjections.map((r) => r && r.result).find((res) => res && res.found)
+            : null;
+          hoverOutcome = matchedHover || {
+            found: false,
+            ref: hoverRef,
+            status: "not_found",
+            reason: "Element ref not found in live DOM (re-run read_browser_tabs with include_refs=True).",
+          };
+          if (hoverOutcome.status === "hovered") {
+            // Give React/AntD/Vue flyout portals and tooltip overlays time to mount before click/extraction
+            await new Promise((resolve) => setTimeout(resolve, 450));
+          }
+        }
+
+        // Optional Phase B2: Guarded non-destructive click action on a transient ref stamped by `include_refs=True`
         let clickOutcome = null;
         if (clickRef) {
           let clickInjections = [];
@@ -829,19 +862,125 @@ async function handleReadTabs(params = {}) {
           }
         }
 
-        // Optional Phase D: Fetch stamped `data-nexus-media-id` blob/remote bytes inside the page origin
+        // Merge embedded document metadata across primary frame and subframes (deduplicated by kind|url)
+        const mergedEmbeddedDocs = [];
+        const seenDocKeys = new Set();
+        for (const r of validFrames) {
+          const docs = r.result && Array.isArray(r.result.embedded_documents) ? r.result.embedded_documents : [];
+          for (const d of docs) {
+            if (!d || typeof d !== "object" || !d.url) continue;
+            const dKey = `${d.kind || ""}|${d.url}`;
+            if (seenDocKeys.has(dKey)) continue;
+            seenDocKeys.add(dKey);
+            mergedEmbeddedDocs.push(d);
+          }
+        }
+        const totalMediaCount = validFrames.reduce((sum, r) => sum + Number((r.result && r.result.media_count) || 0), 0);
+
+        // Optional Phase D: Fetch stamped `data-nexus-media-id` blob/data/http bytes across frames
         let mediaItems = [];
-        if (saveMedia && Number(first.media_count || 0) > 0) {
+        const mediaErrors = [];
+        const capturedUrls = new Set();
+        if (saveMedia && totalMediaCount > 0) {
+          let mediaInjections = [];
           try {
-            const mediaInjections = await chrome.scripting.executeScript({
-              target: { tabId: currentTab.tab_id },
+            mediaInjections = await chrome.scripting.executeScript({
+              target: { tabId: currentTab.tab_id, allFrames: true },
               func: extractStampedMediaBlobsInFrame,
-              args: [8, 15 * 1024 * 1024],
+              args: [8, 15 * 1024 * 1024, true],
             });
-            if (Array.isArray(mediaInjections) && mediaInjections[0] && Array.isArray(mediaInjections[0].result)) {
-              mediaItems = mediaInjections[0].result;
+          } catch (_allMediaErr) {
+            try {
+              mediaInjections = await chrome.scripting.executeScript({
+                target: { tabId: currentTab.tab_id },
+                func: extractStampedMediaBlobsInFrame,
+                args: [8, 15 * 1024 * 1024, true],
+              });
+            } catch (_topMediaErr) {}
+          }
+          if (Array.isArray(mediaInjections)) {
+            for (const inj of mediaInjections) {
+              const res = inj && inj.result;
+              if (Array.isArray(res)) {
+                for (const item of res) {
+                  if (mediaItems.length < 8) mediaItems.push(item);
+                }
+              } else if (res && typeof res === "object") {
+                if (Array.isArray(res.items)) {
+                  for (const item of res.items) {
+                    if (mediaItems.length < 8) mediaItems.push(item);
+                  }
+                }
+                if (Array.isArray(res.errors)) {
+                  for (const errItem of res.errors) {
+                    if (mediaErrors.length < 8) mediaErrors.push(errItem);
+                  }
+                }
+              }
             }
-          } catch (_mediaErr) {}
+          }
+          for (const d of mergedEmbeddedDocs) {
+            if (d.media_id && mediaItems.some((mi) => mi && mi.media_id === d.media_id)) {
+              capturedUrls.add(d.url);
+            }
+          }
+        }
+
+        // Optional Phase D2: Read-only SW fetch fallback for uncaptured HTTP(S) PDF viewer routes (e.g. Chrome's
+        // opaque native PDF viewer on `/file.pdf` or `/view-document/` iframes blocked by CORS in page world).
+        // Bounded to 3 PDFs, 15 MiB each, validated HTTP(S) only, returned exclusively over loopback WS.
+        if (saveMedia && mergedEmbeddedDocs.length > 0 && mediaItems.length < 8 && typeof fetch === "function") {
+          let pdfFallbackAttempts = 0;
+          const MAX_BYTES = 15 * 1024 * 1024;
+          for (const docItem of mergedEmbeddedDocs) {
+            if (pdfFallbackAttempts >= 3 || mediaItems.length >= 8) break;
+            if (!docItem || !docItem.is_pdf_like || !docItem.url || capturedUrls.has(docItem.url)) continue;
+            if (!/^https?:\/\//i.test(docItem.url)) continue;
+            pdfFallbackAttempts += 1;
+            try {
+              const resp = await fetch(docItem.url, { credentials: "include" });
+              if (!resp.ok) {
+                mediaErrors.push({ media_id: docItem.media_id || `doc_${pdfFallbackAttempts}`, url: docItem.url, reason: `HTTP ${resp.status} while fetching PDF document.` });
+                continue;
+              }
+              const ct = String((resp.headers && resp.headers.get && resp.headers.get("content-type")) || "").split(";")[0].trim().toLowerCase();
+              const buf = await resp.arrayBuffer();
+              const bytes = new Uint8Array(buf);
+              const hasPdfMagic =
+                bytes.length >= 5 &&
+                bytes[0] === 0x25 && // %
+                bytes[1] === 0x50 && // P
+                bytes[2] === 0x44 && // D
+                bytes[3] === 0x46 && // F
+                bytes[4] === 0x2d;   // -
+              if (!ct.includes("pdf") && !hasPdfMagic) {
+                continue;
+              }
+              if (bytes.length < 64 || bytes.length > MAX_BYTES) {
+                mediaErrors.push({ media_id: docItem.media_id || `doc_${pdfFallbackAttempts}`, url: docItem.url, reason: `PDF size (${bytes.length} bytes) outside allowed bounds.` });
+                continue;
+              }
+              let binary = "";
+              for (let i = 0; i < bytes.length; i += 0x8000) {
+                binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+              }
+              mediaItems.push({
+                media_id: docItem.media_id || `doc_${pdfFallbackAttempts}`,
+                kind: "document",
+                mime_type: "application/pdf",
+                byte_length: bytes.length,
+                alt: docItem.title || "Embedded PDF Document",
+                base64_data: btoa(binary),
+              });
+              capturedUrls.add(docItem.url);
+            } catch (pdfErr) {
+              mediaErrors.push({
+                media_id: docItem.media_id || `doc_${pdfFallbackAttempts}`,
+                url: docItem.url,
+                reason: (pdfErr && pdfErr.message) || "Service worker PDF fetch failed.",
+              });
+            }
+          }
         }
 
         return {
@@ -858,9 +997,12 @@ async function handleReadTabs(params = {}) {
           viewport: first.viewport || null,
           form_stats: first.form_stats || null,
           page_status: first.page_status || "ok",
+          hover_outcome: hoverOutcome,
           click_outcome: clickOutcome,
           scroll_outcome: scrollOutcome,
+          embedded_documents: mergedEmbeddedDocs,
           media_items: mediaItems,
+          media_errors: mediaErrors,
           error: null,
         };
       } catch (err) {
@@ -1158,6 +1300,7 @@ async function handleCloseTabs(params = {}) {
  * @param {Object} params
  * @param {number} params.tab_id - Target Chrome tab ID
  * @param {Object<string, any>} params.fields - Mapping of `ref` IDs to draft values
+ * @param {boolean} [params.submit_search=false] - Opt-in safe client-side `Enter` trigger for search/filter inputs only
  */
 async function handleFillForm(params = {}) {
   const tabId = Number(params.tab_id);
@@ -1176,6 +1319,7 @@ async function handleFillForm(params = {}) {
   if (fieldKeys.length > MAX_FILL_FIELDS) {
     throw new Error(`Cannot fill more than ${MAX_FILL_FIELDS} fields per call (received ${fieldKeys.length}).`);
   }
+  const submitSearch = Boolean(params.submit_search);
 
   const tab = await chrome.tabs.get(tabId);
   const url = (tab && tab.url) || "";
@@ -1194,13 +1338,13 @@ async function handleFillForm(params = {}) {
     injectionResults = await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: fillFormFieldsInFrame,
-      args: [fields],
+      args: [fields, { submit_search: submitSearch }],
     });
   } catch (_allFramesErr) {
     injectionResults = await chrome.scripting.executeScript({
       target: { tabId },
       func: fillFormFieldsInFrame,
-      args: [fields],
+      args: [fields, { submit_search: submitSearch }],
     });
   }
 
@@ -1222,6 +1366,8 @@ async function handleFillForm(params = {}) {
   let blockedCount = 0;
   let skippedCount = 0;
   let notFoundCount = 0;
+  let searchTriggeredCount = 0;
+  let searchBlockedCount = 0;
 
   for (const refId of fieldKeys) {
     const entry = mergedOutcomes[refId];
@@ -1236,8 +1382,15 @@ async function handleFillForm(params = {}) {
       if (entry.status === "filled") filledCount += 1;
       else if (entry.status === "blocked") blockedCount += 1;
       else if (entry.status === "skipped") skippedCount += 1;
+      if (entry.search_triggered === true) searchTriggeredCount += 1;
+      else if (entry.trigger_status === "blocked") searchBlockedCount += 1;
       orderedResults.push(entry);
     }
+  }
+
+  if (searchTriggeredCount > 0) {
+    // Allow debounced SPA search/filter handlers a brief window to update the live DOM before caller re-reads
+    await new Promise((resolve) => setTimeout(resolve, 350));
   }
 
   const identity = await getOrCreateProfileIdentity();
@@ -1252,6 +1405,8 @@ async function handleFillForm(params = {}) {
     blocked_count: blockedCount,
     skipped_count: skippedCount,
     not_found_count: notFoundCount,
+    search_triggered_count: searchTriggeredCount,
+    search_blocked_count: searchBlockedCount,
     results: orderedResults,
   };
 }

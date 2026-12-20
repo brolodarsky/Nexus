@@ -259,19 +259,33 @@ function clickElementByRefInFrame(refId) {
       (target.getAttribute && target.getAttribute("form")) ||
       (target.closest && target.closest("form"))
   );
+  // Build full label bundle across text, value, aria-label, title, labelledby, and shadow host so
+  // icon-only buttons like `<div aria-label="Delete listing">×</div>` never bypass `BLOCKED_CLICK_RE`.
+  const labelledByText = resolveAriaLabelledBy(target);
+  const shadowHostLabel = resolveShadowHostLabel(target);
+  const valueText = typeof target.value === "string" ? target.value : (target.getAttribute && target.getAttribute("value")) || "";
+  const ariaLabelText = (target.getAttribute && target.getAttribute("aria-label")) || "";
+  const titleText = (target.getAttribute && target.getAttribute("title")) || "";
   const label = (
     target.textContent ||
-    (target.getAttribute && (target.getAttribute("aria-label") || target.getAttribute("title"))) ||
-    resolveAriaLabelledBy(target) ||
-    resolveShadowHostLabel(target) ||
-    target.value ||
+    ariaLabelText ||
+    titleText ||
+    labelledByText ||
+    shadowHostLabel ||
+    valueText ||
     ""
   )
     .replace(/\s+/g, " ")
     .trim();
+  const labelBundle = [target.textContent || "", valueText, ariaLabelText, titleText, labelledByText, shadowHostLabel]
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
 
   const BLOCKED_CLICK_RE =
-    /\b(send|submit|book appointment|apply now|complete application|place order|checkout|pay|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
+    /\b(send|submit|save|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply now|complete application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
+  const BLOCKED_ATTR_RE =
+    /(?:^|[-_\s])(?:send|submit|save|publish|relist|appeal|delete|payment|pay|checkout)[-_](?:btn|button)(?:$|[-_\s])/i;
   const SENSITIVE_FORM_FIELD_RE =
     /(?:\bcc[-_]|credit[-_ ]?card|card[-_ ]?number|\bcv[cv]\b|\bcsc\b|security[-_ ]?code|\bssn\b|social[-_ ]?security|password|routing[-_ ]?number|bank[-_ ]?account|iban)/i;
 
@@ -403,7 +417,8 @@ function clickElementByRefInFrame(refId) {
     (target.hasAttribute && target.hasAttribute("data-e2e-send-text-button")) ||
     attrBundle.includes("send-button") ||
     attrBundle.includes("send_button") ||
-    Boolean(label && BLOCKED_CLICK_RE.test(label));
+    BLOCKED_ATTR_RE.test(attrBundle) ||
+    Boolean(labelBundle && BLOCKED_CLICK_RE.test(labelBundle));
 
   if (isSubmitOrDestructive) {
     return {
@@ -412,7 +427,7 @@ function clickElementByRefInFrame(refId) {
       status: "blocked",
       tag: tag.toLowerCase(),
       label: label.slice(0, 80),
-      reason: "Blocked submit, send, checkout, or destructive control (assisted-draft safety invariant).",
+      reason: "Blocked save, submit, publish, delete, relist, appeal, payment, send, or checkout control (non-destructive safety invariant).",
     };
   }
 
@@ -458,6 +473,25 @@ function clickElementByRefInFrame(refId) {
     try {
       target.scrollIntoView({ block: "center", behavior: "instant" });
     } catch (_e) {}
+  }
+  // Replicate real mouse `mousedown` focus transfer before SPA navigation clicks so frameworks (e.g. Angular/React)
+  // flush unsent drafts from a focused editable field; skip option/menuitem clicks so autocomplete popovers stay open.
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  if (activeEl && activeEl !== target && roleAttr !== "option" && roleAttr !== "menuitem") {
+    const activeTag = (activeEl.tagName || "").toUpperCase();
+    const activeCe = activeEl.getAttribute ? activeEl.getAttribute("contenteditable") : null;
+    const isActiveEditable =
+      activeTag === "INPUT" ||
+      activeTag === "TEXTAREA" ||
+      activeCe === "true" ||
+      activeCe === "" ||
+      activeCe === "plaintext-only";
+    const activeContainsTarget = typeof activeEl.contains === "function" && activeEl.contains(target);
+    if (isActiveEditable && !activeContainsTarget && typeof activeEl.blur === "function") {
+      try {
+        activeEl.blur();
+      } catch (_e) {}
+    }
   }
   target.click();
 
@@ -776,9 +810,16 @@ async function scrollTabViewportInFrame(direction, passes) {
 }
 
 /**
- * Fetches `blob:` or same-origin media elements stamped with `data-nexus-media-id` into base64 payloads.
+ * Fetches `blob:`, `data:` (`image/*` / `application/pdf`), or same-origin/CORS `http(s):` media
+ * and embedded document elements stamped with `data-nexus-media-id` into base64 payloads.
+ *
+ * Signature & Parameters:
+ * - `maxItems` (`number`, default `8`): Cap on captured items per frame (modal/document items sorted first).
+ * - `maxBytes` (`number`, default `15728640`): Per-item byte ceiling (15 MiB) preventing service-worker OOM.
+ * - `includeErrors` (`boolean`, default `false`): When true, returns `{ items, errors }` diagnostics;
+ *   when false, returns `items` directly for backward compatibility with direct callers.
  */
-async function extractStampedMediaBlobsInFrame(maxItems = 8, maxBytes = 15728640) {
+async function extractStampedMediaBlobsInFrame(maxItems = 8, maxBytes = 15728640, includeErrors = false) {
   const querySelectorAllDeep = (selector, rootNode = document) => {
     const results = [];
     const seen = new Set();
@@ -812,43 +853,334 @@ async function extractStampedMediaBlobsInFrame(maxItems = 8, maxBytes = 15728640
     visitScope(rootNode);
     return results;
   };
-  const nodes = querySelectorAllDeep("[data-nexus-media-id]", document).slice(0, maxItems);
+  const rawNodes = querySelectorAllDeep("[data-nexus-media-id]", document);
+  // Prioritize modal/lightbox images and embedded PDF documents ahead of background thumbnails
+  const rankNode = (el) => {
+    const kind = (el.getAttribute && el.getAttribute("data-nexus-media-kind")) || "";
+    const prio = (el.getAttribute && el.getAttribute("data-nexus-media-priority")) || "";
+    if (kind === "document") return 0;
+    if (prio === "modal") return 1;
+    return 2;
+  };
+  const nodes = rawNodes
+    .map((el, idx) => ({ el, rank: rankNode(el), idx }))
+    .sort((a, b) => a.rank - b.rank || a.idx - b.idx)
+    .slice(0, maxItems)
+    .map((entry) => entry.el);
+
   const items = [];
+  const errors = [];
+  const isSafeFetchSrc = (raw) =>
+    /^blob:/i.test(raw) ||
+    /^https?:\/\//i.test(raw) ||
+    /^data:image\/[a-z0-9.+-]+[;,]/i.test(raw) ||
+    /^data:application\/pdf[;,]/i.test(raw);
+  const bytesToBase64 = (bytes) => {
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  };
+  // Decodes `data:` URIs locally without issuing network requests (works in both Chrome and Node.js mocks)
+  const decodeDataUri = (dataUri) => {
+    const commaIdx = dataUri.indexOf(",");
+    if (commaIdx === -1) return null;
+    const header = dataUri.slice(5, commaIdx);
+    const body = dataUri.slice(commaIdx + 1);
+    const isBase64 = /;base64/i.test(header);
+    const mime = (header.split(";")[0] || "application/octet-stream").trim().toLowerCase();
+    const rawStr = isBase64 ? atob(body) : decodeURIComponent(body);
+    const bytes = new Uint8Array(rawStr.length);
+    for (let i = 0; i < rawStr.length; i += 1) {
+      bytes[i] = rawStr.charCodeAt(i);
+    }
+    return { mime, bytes };
+  };
+
   for (const el of nodes) {
-    const mediaId = el.getAttribute("data-nexus-media-id") || "";
-    const src = el.currentSrc || el.src || el.getAttribute("src") || "";
-    if (!mediaId || !src || (!src.startsWith("blob:") && !/^https?:\/\//i.test(src))) continue;
+    const mediaId = (el.getAttribute && el.getAttribute("data-nexus-media-id")) || "";
+    const docUrlAttr = (el.getAttribute && el.getAttribute("data-nexus-doc-url")) || "";
+    const tag = (el.tagName || "").toUpperCase();
+    const src =
+      docUrlAttr ||
+      el.currentSrc ||
+      el.src ||
+      (el.getAttribute && (el.getAttribute("src") || el.getAttribute("data"))) ||
+      "";
+    if (!mediaId || !src || !isSafeFetchSrc(src)) continue;
+
+    const declaredKind = (el.getAttribute && el.getAttribute("data-nexus-media-kind")) || "";
+    const isDocEl =
+      declaredKind === "document" || tag === "EMBED" || tag === "OBJECT" || tag === "IFRAME";
     try {
-      const resp = await fetch(src);
-      if (!resp.ok) continue;
-      const blob = await resp.blob();
-      if (!blob || blob.size < 1024 || blob.size > maxBytes) continue;
-      const bytes = new Uint8Array(await blob.arrayBuffer());
-      let binary = "";
-      const chunkSize = 0x8000;
-      for (let i = 0; i < bytes.length; i += chunkSize) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+      let mime = "";
+      let bytes = null;
+      if (/^data:/i.test(src)) {
+        const decoded = decodeDataUri(src);
+        if (!decoded) continue;
+        mime = decoded.mime;
+        bytes = decoded.bytes;
+      } else {
+        const resp = await fetch(src);
+        if (!resp.ok) {
+          errors.push({ media_id: mediaId, url: src, reason: `HTTP ${resp.status} while fetching media/document.` });
+          continue;
+        }
+        const blob = await resp.blob();
+        if (!blob) continue;
+        mime = (blob.type || "").split(";")[0].trim().toLowerCase();
+        bytes = new Uint8Array(await blob.arrayBuffer());
       }
-      const tag = (el.tagName || "").toUpperCase();
+      const isPdf = mime === "application/pdf" || isDocEl;
+      const minBytes = isPdf ? 64 : 1024;
+      if (!bytes || bytes.length < minBytes || bytes.length > maxBytes) {
+        errors.push({
+          media_id: mediaId,
+          url: src,
+          reason: `Media size (${bytes ? bytes.length : 0} bytes) outside allowed bounds [${minBytes}, ${maxBytes}].`,
+        });
+        continue;
+      }
+      const resolvedKind = isPdf
+        ? "document"
+        : tag === "VIDEO"
+        ? "video"
+        : tag === "AUDIO"
+        ? "audio"
+        : "image";
       items.push({
         media_id: mediaId,
-        kind: tag === "VIDEO" ? "video" : tag === "AUDIO" ? "audio" : "image",
-        mime_type: blob.type || "application/octet-stream",
-        byte_length: blob.size,
-        alt: (el.getAttribute("alt") || "").trim(),
-        base64_data: btoa(binary),
+        kind: resolvedKind,
+        mime_type: mime || (isPdf ? "application/pdf" : "application/octet-stream"),
+        byte_length: bytes.length,
+        alt: ((el.getAttribute && (el.getAttribute("alt") || el.getAttribute("title"))) || "").trim(),
+        base64_data: bytesToBase64(bytes),
       });
-    } catch (_err) {
+    } catch (err) {
+      errors.push({
+        media_id: mediaId,
+        url: src,
+        reason: (err && err.message) || "Fetch failed (likely cross-origin CORS restriction).",
+      });
       continue;
     }
   }
-  return items;
+  return includeErrors ? { items, errors } : items;
+}
+
+/**
+ * Dispatches synthetic pointer/mouse hover events (`pointerenter`, `pointerover`, `mouseenter`,
+ * `mouseover`, `mousemove`) onto a transient `[data-nexus-ref]` element so JS-driven flyout
+ * submenus and collapsed-rail tooltips mount before DOM extraction.
+ *
+ * Self-contained for MV3 `chrome.scripting.executeScript({ func })` serialization.
+ * Blocks disabled controls, password/file/hidden inputs, and sensitive payment/bank/SSN fields.
+ *
+ * @param {string} refId - Transient `data-nexus-ref` handle stamped by `extractTabMarkdownReadOnly`
+ */
+function hoverElementByRefInFrame(refId) {
+  const querySelectorAllDeep = (selector, rootNode = document) => {
+    const results = [];
+    const seen = new Set();
+    const visitScope = (scope) => {
+      if (!scope) return;
+      const hasQsa = typeof scope.querySelectorAll === "function";
+      if (hasQsa) {
+        try {
+          for (const match of scope.querySelectorAll(selector)) {
+            if (match && !seen.has(match)) {
+              seen.add(match);
+              results.push(match);
+            }
+          }
+        } catch (_e) {}
+      }
+      const walkChildren = (node) => {
+        if (!node) return;
+        if (!hasQsa && node !== scope && typeof node.matches === "function") {
+          try {
+            if (node.matches(selector) && !seen.has(node)) {
+              seen.add(node);
+              results.push(node);
+            }
+          } catch (_e) {}
+        }
+        if (node.shadowRoot) visitScope(node.shadowRoot);
+        const kids = node.children || node.childNodes;
+        if (kids && kids.length > 0) {
+          for (const child of kids) {
+            if (child && child.nodeType === 1) walkChildren(child);
+          }
+        } else if (node === document) {
+          if (document.documentElement) walkChildren(document.documentElement);
+          else if (document.body) walkChildren(document.body);
+        }
+      };
+      walkChildren(scope);
+    };
+    visitScope(rootNode);
+    return results;
+  };
+
+  const getShadowHost = (el) => {
+    if (!el) return null;
+    if (typeof el.getRootNode === "function") {
+      try {
+        const root = el.getRootNode();
+        if (root && root !== el && root.host && root.host !== el) return root.host;
+      } catch (_e) {}
+    }
+    let curr = el;
+    while (curr) {
+      if (curr.host && curr.host !== curr) return curr.host;
+      if (curr.parentElement && curr.parentElement.host && curr.parentElement.host !== curr) {
+        return curr.parentElement.host;
+      }
+      curr = curr.parentElement || curr.parentNode || null;
+    }
+    return null;
+  };
+
+  const safeRef =
+    typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(String(refId || ""))
+      : String(refId || "").replace(/["\\]/g, "");
+  const target = querySelectorAllDeep(`[data-nexus-ref="${safeRef}"]`, document)[0] || null;
+  if (!target) {
+    return { found: false, ref: refId, status: "not_found" };
+  }
+
+  const tag = (target.tagName || "").toUpperCase();
+  const explicitType = ((target.getAttribute && target.getAttribute("type")) || "").trim().toLowerCase();
+  const propType = (target.type || "").toLowerCase();
+  const label = (
+    target.textContent ||
+    (target.getAttribute &&
+      (target.getAttribute("aria-label") ||
+        target.getAttribute("title") ||
+        target.getAttribute("data-tooltip") ||
+        target.getAttribute("data-title"))) ||
+    ""
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+
+  // Never hover password/file/hidden controls or sensitive banking/payment/tax inputs
+  const SENSITIVE_FIELD_RE =
+    /(?:\bcc[-_]|credit[-_ ]?card|card[-_ ]?number|\bcv[cv]\b|\bcsc\b|security[-_ ]?code|\bssn\b|social[-_ ]?security|password|routing[-_ ]?number|bank[-_ ]?account|iban)/i;
+  const sensitivityHaystack = [
+    target.getAttribute && target.getAttribute("autocomplete"),
+    target.getAttribute && target.getAttribute("name"),
+    target.id,
+    target.getAttribute && target.getAttribute("aria-label"),
+    target.getAttribute && target.getAttribute("placeholder"),
+    label,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  if (
+    (tag === "INPUT" && (explicitType === "password" || explicitType === "file" || explicitType === "hidden" || propType === "password" || propType === "file" || propType === "hidden")) ||
+    (sensitivityHaystack && SENSITIVE_FIELD_RE.test(sensitivityHaystack))
+  ) {
+    return {
+      found: true,
+      ref: refId,
+      status: "blocked",
+      tag: tag.toLowerCase(),
+      label: label.slice(0, 80),
+      reason: "Blocked hover on sensitive credential, file, or payment field.",
+    };
+  }
+
+  let hostDisabled = false;
+  let currHost = getShadowHost(target);
+  while (currHost) {
+    if (
+      Boolean(currHost.disabled) ||
+      (currHost.hasAttribute && currHost.hasAttribute("disabled")) ||
+      (currHost.getAttribute && currHost.getAttribute("aria-disabled") === "true")
+    ) {
+      hostDisabled = true;
+      break;
+    }
+    currHost = getShadowHost(currHost);
+  }
+  if (
+    hostDisabled ||
+    target.disabled ||
+    (target.hasAttribute && target.hasAttribute("disabled")) ||
+    (target.getAttribute && target.getAttribute("aria-disabled") === "true")
+  ) {
+    return {
+      found: true,
+      ref: refId,
+      status: "blocked",
+      tag: tag.toLowerCase(),
+      label: label.slice(0, 80),
+      reason: "Target control is disabled.",
+    };
+  }
+
+  if (typeof target.scrollIntoView === "function") {
+    try {
+      target.scrollIntoView({ block: "center", behavior: "instant" });
+    } catch (_e) {}
+  }
+
+  let clientX = 0;
+  let clientY = 0;
+  if (typeof target.getBoundingClientRect === "function") {
+    try {
+      const rect = target.getBoundingClientRect();
+      if (rect && rect.width > 0 && rect.height > 0) {
+        clientX = Math.round(rect.left + rect.width / 2);
+        clientY = Math.round(rect.top + rect.height / 2);
+      }
+    } catch (_e) {}
+  }
+
+  // Dispatch pointer + mouse hover sequence (`enter` non-bubbling per DOM spec; `over`/`move` bubbling)
+  // so React (`onMouseEnter`/`onPointerEnter`), AntD, Vue, and custom menu flyout listeners trigger reliably.
+  const dispatchHoverEvent = (evtName, bubbles, usePointer) => {
+    if (typeof target.dispatchEvent !== "function") return;
+    const init = { bubbles, cancelable: true, composed: true, clientX, clientY };
+    let evt = null;
+    try {
+      if (usePointer && typeof PointerEvent === "function") {
+        evt = new PointerEvent(evtName, { ...init, pointerType: "mouse", isPrimary: true });
+      } else if (typeof MouseEvent === "function") {
+        evt = new MouseEvent(evtName, init);
+      } else if (typeof Event === "function") {
+        evt = new Event(evtName, { bubbles, composed: true });
+      } else {
+        evt = { type: evtName, ...init };
+      }
+      target.dispatchEvent(evt);
+    } catch (_e) {}
+  };
+
+  dispatchHoverEvent("pointerenter", false, true);
+  dispatchHoverEvent("pointerover", true, true);
+  dispatchHoverEvent("mouseenter", false, false);
+  dispatchHoverEvent("mouseover", true, false);
+  dispatchHoverEvent("mousemove", true, false);
+
+  return {
+    found: true,
+    ref: refId,
+    status: "hovered",
+    tag: tag.toLowerCase(),
+    label: label.slice(0, 80),
+  };
 }
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     checkSpaDomReadyInFrame,
     clickElementByRefInFrame,
+    hoverElementByRefInFrame,
     scrollTabViewportInFrame,
     extractStampedMediaBlobsInFrame,
   };

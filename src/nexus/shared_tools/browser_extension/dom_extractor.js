@@ -68,6 +68,12 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   const framePrefix = isSubframe ? `s${computeShortHash(currentUrl || "sub")}` : "f0";
   let refCounter = 0;
   let mediaCounter = 0;
+  // Shared element & URL registries prevent double-stamping media or duplicating embedded PDFs/downloads across passes
+  const seenMediaEls = new Set();
+  const embeddedDocuments = [];
+  const seenEmbeddedDocUrls = new Set();
+  const downloadLinks = [];
+  const seenDownloadUrls = new Set();
 
   // Recursively queries `rootNode` and any nested open `shadowRoot` subtrees for `selector`.
   // Pass `strict = true` when validating user-supplied CSS selectors so invalid syntax still throws.
@@ -184,9 +190,12 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     }
   } catch (_e) {}
 
-  // Hard blocklist ensuring non-submit button ref stamping and click_ref never trigger sends, checkouts, or deletions
+  // Hard blocklist ensuring ref stamping, click_ref, and hover_ref never trigger sends, mutations, payments, or deletions
   const BLOCKED_CLICK_RE =
-    /\b(send|submit|book appointment|apply now|complete application|place order|checkout|pay|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
+    /\b(send|submit|save|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply now|complete application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
+  // Catches icon-only mutating controls whose text is empty or symbolic (e.g. `class="delete-btn"` or `data-testid="save_button"`)
+  const BLOCKED_ATTR_RE =
+    /(?:^|[-_\s])(?:send|submit|save|publish|relist|appeal|delete|payment|pay|checkout)[-_](?:btn|button)(?:$|[-_\s])/i;
 
   // Detects password, file, payment card, SSN, or banking controls inside a form so sensitive GET forms stay blocked
   const SENSITIVE_FORM_FIELD_RE =
@@ -339,20 +348,626 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     ]
       .join(" ")
       .toLowerCase();
-    if (attrBundle.includes("send-button") || attrBundle.includes("send_button")) return true;
+    if (attrBundle.includes("send-button") || attrBundle.includes("send_button") || BLOCKED_ATTR_RE.test(attrBundle)) {
+      return true;
+    }
 
+    const labelledByText = resolveAriaLabelledBy(el);
     const shadowHostLabel = resolveShadowHostLabel(el);
     const labelBundle = [
       el.textContent || "",
       typeof el.value === "string" ? el.value : (el.getAttribute && el.getAttribute("value")) || "",
       (el.getAttribute && el.getAttribute("aria-label")) || "",
       (el.getAttribute && el.getAttribute("title")) || "",
+      labelledByText,
       shadowHostLabel,
     ]
       .join(" ")
       .replace(/\s+/g, " ")
       .trim();
     return Boolean(labelBundle && BLOCKED_CLICK_RE.test(labelBundle));
+  };
+
+  // Returns true if an interactive control or any enclosing single-control shadow host is disabled
+  const isControlDisabled = (el) => {
+    if (!el) return true;
+    if (
+      Boolean(el.disabled) ||
+      (el.hasAttribute && el.hasAttribute("disabled")) ||
+      (el.getAttribute && el.getAttribute("aria-disabled") === "true")
+    ) {
+      return true;
+    }
+    let currHost = getShadowHost(el);
+    while (currHost && isSingleControlShadowHost(currHost)) {
+      if (
+        Boolean(currHost.disabled) ||
+        (currHost.hasAttribute && currHost.hasAttribute("disabled")) ||
+        (currHost.getAttribute && currHost.getAttribute("aria-disabled") === "true")
+      ) {
+        return true;
+      }
+      currHost = getShadowHost(currHost);
+    }
+    return false;
+  };
+
+  // Detects clickable styling whether set inline (`style.cursor`) or via CSS stylesheets (`getComputedStyle`)
+  const hasPointerCursor = (el) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.style && String(el.style.cursor || "").toLowerCase() === "pointer") return true;
+    try {
+      const style = window.getComputedStyle(el);
+      if (style && String(style.cursor || "").toLowerCase() === "pointer") return true;
+    } catch (_e) {}
+    return false;
+  };
+
+  // Token-aware matcher catching nav/sidebar/menu/tab/pagination/accordion names inside camelCase or CSS-module classes
+  const NAV_CONTEXT_CLASS_RE =
+    /(?:^|[^a-z])(nav|navbar|sidebar|sidenav|sider|menu|menubar|submenu|flyout|popover|dropdown|rail|tab|tabs|tablist|filter|filters|pagination|paginator|pager|accordion|breadcrumb|expand|collapse)(?:$|[^a-z])/i;
+  const PAGINATION_CLASS_RE = /(?:^|[^a-z])(pagination|paginator|pager)(?:$|[^a-z])/i;
+  const TAB_CONTEXT_CLASS_RE = /(?:^|[^a-z])(tab|tabs|tablist|filter|filters)(?:$|[^a-z])/i;
+  const MENU_CONTEXT_CLASS_RE = /(?:^|[^a-z])(nav|navbar|sidebar|sidenav|sider|menu|menubar|submenu|flyout|rail)(?:$|[^a-z])/i;
+  const TOGGLE_TEXT_RE = /^(expand|collapse|show menu|hide menu|open menu|toggle menu)$/i;
+  const PAGINATION_TEXT_RE = /^(next|prev|previous|next page|previous page|load more|show more|view more)$/i;
+  const NON_CLICKABLE_CONTAINER_TAGS = new Set([
+    "P",
+    "TD",
+    "TH",
+    "TR",
+    "TABLE",
+    "MAIN",
+    "BODY",
+    "HTML",
+    "SECTION",
+    "ARTICLE",
+    "FORM",
+    "FIELDSET",
+    "H1",
+    "H2",
+    "H3",
+    "H4",
+    "H5",
+    "H6",
+  ]);
+  const INTERACTIVE_DESCENDANT_SELECTOR =
+    'button, input:not([type="hidden"]), textarea, select, a[href], [role="button"], [role="tab"], [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [role="treeitem"], [role="link"], [role="checkbox"], [role="radio"], [role="switch"], [role="combobox"], [contenteditable="true"]';
+  const BLOCK_CONTENT_DESCENDANT_SELECTOR = "p, h1, h2, h3, h4, h5, h6, ul, ol, table, form";
+
+  // Splits camelCase boundaries (`sideBarMenu` -> `side Bar Menu`) before running token regexes
+  const normalizeClassTokens = (el) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return "";
+    const raw = [
+      el.className ? el.className.toString() : "",
+      el.id || "",
+      (el.getAttribute && el.getAttribute("data-testid")) || "",
+    ].join(" ");
+    return raw.replace(/([a-z])([A-Z])/g, "$1 $2");
+  };
+
+  // Table group / accordion row & embedded document viewer matchers (Kendo, AG-Grid, Angular Material, generic SPAs)
+  const TABLE_GROUP_ROW_CLASS_RE =
+    /(?:^|[-_\s])(?:k-grouping-row|k-master-row|grouping-row|group-row|group-header|ag-row-group|expand|expanded|expandable|collapse|collapsed|accordion|hierarchy-cell)(?:$|[-_\s])|k-group|grouping|expandable/i;
+  const TABLE_EXPAND_TOGGLE_CLASS_RE =
+    /(?:k-i-expand|k-i-collapse|k-icon|chevron|caret|expand|collapse|accordion|toggle|hierarchy)/i;
+  const TABLE_COLLAPSED_ICON_RE = /(?:k-i-expand|chevron-right|caret-right|arrow-right|collapsed|plus)/i;
+  const TABLE_EXPANDED_ICON_RE = /(?:k-i-collapse|chevron-down|caret-down|arrow-down|expanded|minus)/i;
+  const TABLE_GROUP_COUNT_RE = /\(\d+\)\s*$/;
+  const TABLE_CHEVRON_GLYPH_RE = /^[▸▾▶▼►◄⊞⊟+\-−]\s*/;
+  const NON_CONTENT_FRAME_RE =
+    /recaptcha|hcaptcha|challenges\.cloudflare\.com|doubleclick\.net|googlesyndication\.com|googletagmanager\.com|facebook\.com\/tr|stripe\.com\/v3\/elements-inner/i;
+  const DOC_EXT_RE = /\.(pdf|docx?|xlsx?|pptx?|csv|zip)(?:[?#]|$)/i;
+  const PDF_URL_RE = /\.pdf(?:[?#]|$)/i;
+  const DOC_VIEWER_ROUTE_RE = /\/(?:view-document|document-viewer|pdf-viewer|documents\/view)(?:[/?#]|$)/i;
+  const MEDIA_SKIP_CLASS_RE = /\b(?:avatar|emoji|favicon|sprite|pixel|tracking|spinner)\b/i;
+
+  // Resolves safe media/document URLs (`http(s)`, root-relative, `blob:`, and bounded `data:` URIs); rejects active schemes.
+  const resolveSafeMediaOrDocUrl = (rawUrl, opts = {}) => {
+    const trimmed = String(rawUrl || "").trim();
+    if (!trimmed || trimmed === "#" || /^about:blank$/i.test(trimmed)) return "";
+    if (/^(?:javascript|vbscript|file|chrome|chrome-extension|edge):/i.test(trimmed)) return "";
+    if (opts.allowBlob && /^blob:/i.test(trimmed)) return trimmed;
+    if (opts.allowDataPdf && /^data:application\/pdf[;,]/i.test(trimmed)) return trimmed;
+    if (opts.allowDataImage && /^data:image\/[a-z0-9.+-]+[;,]/i.test(trimmed)) return trimmed;
+    return resolveAbsoluteHttpUrl(trimmed);
+  };
+
+  // Visibility check for `<iframe|embed|object|video|audio>` that are listed in `SKIP_TAGS` for plain-text collectors.
+  const isEmbeddedNodeHidden = (el) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
+    if (el.hasAttribute && (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true")) return true;
+    try {
+      const style = window.getComputedStyle(el);
+      if (style && (style.display === "none" || style.visibility === "hidden")) return true;
+      if (style && style.opacity !== undefined && style.opacity !== "" && parseFloat(style.opacity) === 0) {
+        return true;
+      }
+    } catch (_e) {}
+    return false;
+  };
+
+  // Detects whether `el` sits inside an active modal, dialog, or lightbox preview overlay.
+  const isInModalOrLightbox = (el) => {
+    let curr = el;
+    for (let depth = 0; curr && depth < 12; depth += 1) {
+      if (curr.nodeType === Node.ELEMENT_NODE) {
+        const cTag = (curr.tagName || "").toUpperCase();
+        if (cTag === "BODY" || cTag === "HTML") break;
+        const cRole = ((curr.getAttribute && curr.getAttribute("role")) || "").toLowerCase();
+        const cCls = (curr.className || "").toString();
+        const cTestId = (curr.getAttribute && curr.getAttribute("data-testid")) || "";
+        if (
+          cTag === "DIALOG" ||
+          cRole === "dialog" ||
+          cRole === "alertdialog" ||
+          (curr.getAttribute && curr.getAttribute("aria-modal") === "true") ||
+          /(?:modal|lightbox|preview-overlay|image-viewer)/i.test(`${cCls} ${cTestId}`)
+        ) {
+          return true;
+        }
+      }
+      curr = getParentOrHost(curr);
+    }
+    return false;
+  };
+
+  // Returns true when `el` sits inside site chrome (`<header>`, `<nav>`, `<footer>`) rather than primary content.
+  const isInSiteChrome = (el) => {
+    let curr = getParentOrHost(el);
+    while (curr) {
+      if (curr.nodeType === Node.ELEMENT_NODE) {
+        const cTag = (curr.tagName || "").toUpperCase();
+        if (cTag === "BODY" || cTag === "HTML") break;
+        if (cTag === "HEADER" || cTag === "NAV" || cTag === "FOOTER") return true;
+      }
+      curr = getParentOrHost(curr);
+    }
+    return false;
+  };
+
+  // Stamps `data-nexus-media-id` on visible images/videos/audio/documents across threads, modals, and primary content.
+  // Modal/lightbox & document handles get priority attributes so background thumbnails never crowd them out of the 8-item cap.
+  const stampMediaElement = (el, kind, context = "primary", opts = {}) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return null;
+    if (seenMediaEls.has(el)) {
+      return (el.getAttribute && el.getAttribute("data-nexus-media-id")) || null;
+    }
+    const existingId = el.getAttribute && el.getAttribute("data-nexus-media-id");
+    if (existingId) {
+      seenMediaEls.add(el);
+      return existingId;
+    }
+    if (kind === "image") {
+      if (isElementHidden(el, false)) return null;
+      if (typeof el.closest === "function" && el.closest('mws-link-preview, [class*="link-preview"]')) {
+        return null;
+      }
+      if (context === "primary" && isInSiteChrome(el)) return null;
+      const iCls = (el.className || "").toString().toLowerCase();
+      if (MEDIA_SKIP_CLASS_RE.test(iCls)) return null;
+      const rawSrc = el.currentSrc || el.src || (el.getAttribute && el.getAttribute("src")) || "";
+      const safeSrc = resolveSafeMediaOrDocUrl(rawSrc, { allowBlob: true, allowDataImage: true });
+      // Messaging-thread MockNodes occasionally omit `src` or use non-standard attrs; keep thread check permissive if `rawSrc` absent
+      if (context !== "thread" && !safeSrc) return null;
+
+      // Measure rendered rect first (catches 24x24 CSS icons backed by large PNGs), then natural/attribute dimensions
+      let rectW = 0;
+      let rectH = 0;
+      if (typeof el.getBoundingClientRect === "function") {
+        try {
+          const rect = el.getBoundingClientRect();
+          if (rect) {
+            rectW = Number(rect.width || 0);
+            rectH = Number(rect.height || 0);
+          }
+        } catch (_e) {}
+      }
+      const natW = Number(el.naturalWidth || 0);
+      const natH = Number(el.naturalHeight || 0);
+      const attrW = Number((el.getAttribute && el.getAttribute("width")) || 0);
+      const attrH = Number((el.getAttribute && el.getAttribute("height")) || 0);
+
+      if (context === "thread") {
+        if (attrW > 0 && attrW <= 40) return null;
+        if (rectW > 0 && rectW <= 40) return null;
+      } else if (context === "modal") {
+        if ((rectW > 0 && rectW < 80) || (rectH > 0 && rectH < 60)) return null;
+        if (rectW === 0 && rectH === 0 && ((attrW > 0 && attrW < 80) || (attrH > 0 && attrH < 60))) return null;
+        if (rectW === 0 && rectH === 0 && attrW === 0 && attrH === 0 && ((natW > 0 && natW < 80) || (natH > 0 && natH < 60))) return null;
+      } else {
+        // Primary content: require explicit/natural/rendered evidence >= 120x80 so decorative icons & avatars stay excluded
+        const hasRendered = rectW > 0 || rectH > 0;
+        const hasNatural = natW > 0 || natH > 0;
+        const hasAttr = attrW > 0 || attrH > 0;
+        if (hasRendered) {
+          if ((rectW > 0 && rectW < 120) || (rectH > 0 && rectH < 80)) return null;
+        } else if (hasNatural) {
+          if ((natW > 0 && natW < 120) || (natH > 0 && natH < 80)) return null;
+        } else if (hasAttr) {
+          if ((attrW > 0 && attrW < 120) || (attrH > 0 && attrH < 80)) return null;
+        } else {
+          return null;
+        }
+      }
+    } else if (kind === "video" || kind === "audio") {
+      if (isEmbeddedNodeHidden(el)) return null;
+    }
+
+    seenMediaEls.add(el);
+    mediaCounter += 1;
+    const mediaId = `media_${mediaCounter}`;
+    if (typeof el.setAttribute === "function") {
+      el.setAttribute("data-nexus-media-id", mediaId);
+      if (context === "modal") el.setAttribute("data-nexus-media-priority", "modal");
+      if (kind === "document") el.setAttribute("data-nexus-media-kind", "document");
+      if (opts.docUrl) el.setAttribute("data-nexus-doc-url", opts.docUrl);
+    }
+    return mediaId;
+  };
+
+  // Deduplicates and records embedded document/PDF viewers (`<iframe>`, `<embed>`, `<object>`, top-level PDF).
+  const recordEmbeddedDocument = (el, kind, rawUrl, mimeType = "", title = "") => {
+    const safeUrl = resolveSafeMediaOrDocUrl(rawUrl, { allowBlob: true, allowDataPdf: true });
+    if (!safeUrl || NON_CONTENT_FRAME_RE.test(safeUrl)) return null;
+    const normMime = String(mimeType || "").trim().toLowerCase();
+    const isPdfLike =
+      normMime.includes("pdf") ||
+      PDF_URL_RE.test(safeUrl) ||
+      /^data:application\/pdf/i.test(safeUrl) ||
+      /^blob:/i.test(safeUrl) ||
+      (kind === "iframe" && DOC_VIEWER_ROUTE_RE.test(currentUrl));
+    const dedupeKey = `${kind}|${safeUrl}`;
+    if (seenEmbeddedDocUrls.has(dedupeKey)) {
+      return embeddedDocuments.find((d) => `${d.kind}|${d.url}` === dedupeKey) || null;
+    }
+    seenEmbeddedDocUrls.add(dedupeKey);
+    let mediaId = null;
+    if (isPdfLike && el) {
+      mediaId = stampMediaElement(el, "document", "modal", { docUrl: safeUrl });
+    }
+    const entry = {
+      kind,
+      url: safeUrl,
+      mime_type: normMime || (PDF_URL_RE.test(safeUrl) || /^data:application\/pdf/i.test(safeUrl) ? "application/pdf" : ""),
+      title: String(title || "").replace(/\s+/g, " ").trim(),
+      media_id: mediaId,
+      is_pdf_like: isPdfLike,
+    };
+    embeddedDocuments.push(entry);
+    return entry;
+  };
+
+  // Records deduplicated download/document links (bounded at 25 entries) for `## Embedded Documents & Viewers`.
+  const recordDownloadLink = (url, label, filename = "", refId = "") => {
+    if (!url || downloadLinks.length >= 25 || seenDownloadUrls.has(url)) return;
+    seenDownloadUrls.add(url);
+    downloadLinks.push({
+      url,
+      label: String(label || filename || url).replace(/\s+/g, " ").trim().slice(0, 120),
+      filename: String(filename || "").trim(),
+      ref_id: refId || "",
+    });
+  };
+
+  // Resolves a safe, non-destructive expand/collapse toggle handle for table grouping/accordion rows (`<tr>`/`<td>`).
+  // Strictly enforces `isControlDisabled` and `isBlockedClickElement` on both the inner toggle and the row itself.
+  const resolveTableRowToggle = (tr, cells) => {
+    if (!stampRefs || !tr || tr.nodeType !== Node.ELEMENT_NODE) return null;
+    if (isElementHidden(tr, false)) return null;
+
+    const trClass = (tr.className || "").toString();
+    const trAriaExp = tr.getAttribute && tr.getAttribute("aria-expanded");
+    const trHasExp = trAriaExp === "true" || trAriaExp === "false";
+    const trHasGroupClass = TABLE_GROUP_ROW_CLASS_RE.test(trClass);
+    const trHasOnClick = Boolean(tr.hasAttribute && tr.hasAttribute("onclick"));
+    const trPointer = hasPointerCursor(tr);
+
+    // Search for explicit inner expand/collapse toggle controls (e.g. Kendo `<a class="k-icon k-i-expand">`, chevrons, `td[aria-expanded]`)
+    let innerToggle = null;
+    const toggleCandidates = [];
+    if (typeof tr.querySelectorAll === "function") {
+      try {
+        for (const cand of tr.querySelectorAll(
+          '[aria-expanded], [class*="k-i-expand"], [class*="k-i-collapse"], [class*="chevron"], [class*="caret"], [class*="expand"], [class*="collapse"], [class*="toggle"], [class*="hierarchy"], button, a'
+        )) {
+          if (!cand || isElementHidden(cand, false)) continue;
+          const cTag = (cand.tagName || "").toUpperCase();
+          const cCls = (cand.className || "").toString();
+          const cAriaExp = cand.getAttribute && cand.getAttribute("aria-expanded");
+          const isExplicitToggle =
+            cAriaExp === "true" ||
+            cAriaExp === "false" ||
+            TABLE_EXPAND_TOGGLE_CLASS_RE.test(cCls) ||
+            (cTag === "A" && /^(?:#|javascript:.*|)$/i.test(String((cand.getAttribute && cand.getAttribute("href")) || "").trim()) && (trHasGroupClass || trHasExp));
+          if (isExplicitToggle) toggleCandidates.push(cand);
+        }
+      } catch (_e) {}
+    }
+    if (toggleCandidates.length > 0) {
+      innerToggle = toggleCandidates[0];
+    }
+
+    // Detect clickable `<td>` toggle cells (e.g. `<td style="cursor: pointer">▸ Building Documents (22)</td>` or `colspan` group row)
+    let toggleCell = null;
+    for (const td of cells) {
+      if (!td || isElementHidden(td, false)) continue;
+      const tdCls = (td.className || "").toString();
+      const tdAriaExp = td.getAttribute && td.getAttribute("aria-expanded");
+      const tdText = (td.textContent || "").replace(/\s+/g, " ").trim();
+      const tdPointer = hasPointerCursor(td);
+      const tdOnClick = Boolean(td.hasAttribute && td.hasAttribute("onclick"));
+      const tdTabRaw = td.getAttribute ? td.getAttribute("tabindex") : null;
+      const tdFocusable = tdTabRaw !== null && tdTabRaw !== "" && Number(tdTabRaw) >= 0;
+      const tdHasColspan = Boolean(td.hasAttribute && td.hasAttribute("colspan") && Number(td.getAttribute("colspan")) > 1);
+      const tdHasToggleCue =
+        tdAriaExp === "true" ||
+        tdAriaExp === "false" ||
+        TABLE_EXPAND_TOGGLE_CLASS_RE.test(tdCls) ||
+        TABLE_CHEVRON_GLYPH_RE.test(tdText) ||
+        (tdHasColspan && (trHasGroupClass || tdPointer || tdOnClick || TABLE_GROUP_COUNT_RE.test(tdText))) ||
+        (tdPointer && (tdOnClick || tdFocusable || trHasGroupClass || TABLE_GROUP_COUNT_RE.test(tdText)));
+      if (tdHasToggleCue) {
+        toggleCell = td;
+        break;
+      }
+    }
+
+    const rowLooksExpandable =
+      trHasExp ||
+      trHasGroupClass ||
+      Boolean(innerToggle) ||
+      Boolean(toggleCell) ||
+      ((trPointer || trHasOnClick) && cells.some((c) => TABLE_GROUP_COUNT_RE.test((c.textContent || "").trim()) || TABLE_CHEVRON_GLYPH_RE.test((c.textContent || "").trim())));
+    if (!rowLooksExpandable) return null;
+
+    // Choose the most precise DOM target: inner icon/link -> toggle cell -> row itself
+    const targetEl = innerToggle || toggleCell || tr;
+    // Enforce safety blocks on BOTH the chosen target AND the full row so mutating/payment rows never get stamped
+    if (isControlDisabled(targetEl) || isControlDisabled(tr)) return null;
+    if (isBlockedClickElement(targetEl) || isBlockedClickElement(tr)) return null;
+
+    const rawStateEl = (innerToggle && innerToggle.hasAttribute && innerToggle.hasAttribute("aria-expanded") && innerToggle) ||
+      (toggleCell && toggleCell.hasAttribute && toggleCell.hasAttribute("aria-expanded") && toggleCell) ||
+      (trHasExp && tr) ||
+      null;
+    let stateSuffix = "";
+    if (rawStateEl) {
+      const expVal = rawStateEl.getAttribute("aria-expanded");
+      if (expVal === "true") stateSuffix = ", expanded";
+      else if (expVal === "false") stateSuffix = ", collapsed";
+    } else {
+      const classCue = `${trClass} ${(targetEl.className || "").toString()} ${toggleCell ? (toggleCell.className || "").toString() : ""}`;
+      const glyphText = (toggleCell ? toggleCell.textContent : tr.textContent || "").trim();
+      if (TABLE_EXPANDED_ICON_RE.test(classCue) || /^[▾▼⊟]/.test(glyphText)) stateSuffix = ", expanded";
+      else if (TABLE_COLLAPSED_ICON_RE.test(classCue) || /^[▸▶►⊞]/.test(glyphText)) stateSuffix = ", collapsed";
+    }
+
+    const primaryCellIdx = Math.max(0, toggleCell ? cells.indexOf(toggleCell) : cells.findIndex((c) => Boolean((c.textContent || "").trim())));
+    const rowLabel = (
+      (cells[primaryCellIdx] ? cells[primaryCellIdx].textContent : "") ||
+      tr.textContent ||
+      (targetEl.getAttribute && (targetEl.getAttribute("aria-label") || targetEl.getAttribute("title"))) ||
+      ""
+    )
+      .replace(/\s+/g, " ")
+      .replace(/\|/g, "\\|")
+      .trim()
+      .slice(0, 120);
+    if (!rowLabel) return null;
+
+    return { targetEl, stateSuffix, cellIdx: primaryCellIdx, label: rowLabel };
+  };
+
+  // Walks up to 6 ancestors (stopping at document shells) to classify nav, sidebar, tab, or pagination context
+  const inspectNavContext = (el) => {
+    const ctx = { inChrome: false, inMenu: false, inTabs: false, inPagination: false };
+    let curr = el;
+    for (let depth = 0; curr && depth < 7; depth += 1) {
+      if (curr.nodeType === Node.ELEMENT_NODE) {
+        const cTag = (curr.tagName || "").toUpperCase();
+        if (cTag === "BODY" || cTag === "HTML") break;
+        const cRole = ((curr.getAttribute && curr.getAttribute("role")) || "").toLowerCase();
+        const tokens = normalizeClassTokens(curr);
+        if (
+          cTag === "NAV" ||
+          cTag === "ASIDE" ||
+          cTag === "HEADER" ||
+          cRole === "navigation" ||
+          cRole === "menubar" ||
+          cRole === "menu" ||
+          cRole === "tablist" ||
+          cRole === "tree" ||
+          cRole === "toolbar" ||
+          cRole === "listbox" ||
+          NAV_CONTEXT_CLASS_RE.test(tokens)
+        ) {
+          ctx.inChrome = true;
+        }
+        if (
+          cTag === "NAV" ||
+          cTag === "ASIDE" ||
+          cRole === "navigation" ||
+          cRole === "menubar" ||
+          cRole === "menu" ||
+          cRole === "tree" ||
+          MENU_CONTEXT_CLASS_RE.test(tokens)
+        ) {
+          ctx.inMenu = true;
+        }
+        if (cRole === "tablist" || TAB_CONTEXT_CLASS_RE.test(tokens)) {
+          ctx.inTabs = true;
+        }
+        if (PAGINATION_CLASS_RE.test(tokens)) {
+          ctx.inPagination = true;
+        }
+        if (cTag === "MAIN" || cRole === "main") break;
+      }
+      curr = getParentOrHost(curr);
+    }
+    return ctx;
+  };
+
+  // Extracts plain visible text from a control without recursively stamping nested child refs
+  const extractControlLabel = (el, includeTooltipAttrs = true) => {
+    if (!el) return "";
+    const collectVisibleText = (node) => {
+      if (!node) return "";
+      if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || "";
+      if (node.nodeType !== Node.ELEMENT_NODE) return "";
+      const cTag = (node.tagName || "").toUpperCase();
+      if (SKIP_TAGS.has(cTag) || isElementHidden(node, false)) return "";
+      let out = "";
+      if (node.shadowRoot && node.shadowRoot.childNodes) {
+        for (const sc of node.shadowRoot.childNodes) out += collectVisibleText(sc);
+      }
+      if (node.childNodes) {
+        for (const lc of node.childNodes) out += collectVisibleText(lc);
+      }
+      return out;
+    };
+    const visibleText = collectVisibleText(el).replace(/\s+/g, " ").trim();
+    if (visibleText) return visibleText;
+    if (!includeTooltipAttrs) return "";
+    const attrLbl =
+      (el.getAttribute &&
+        (el.getAttribute("aria-label") ||
+          el.getAttribute("title") ||
+          el.getAttribute("data-tooltip") ||
+          el.getAttribute("data-title") ||
+          el.getAttribute("data-label"))) ||
+      "";
+    if (attrLbl.trim()) return attrLbl.replace(/\s+/g, " ").trim();
+    const labelledBy = resolveAriaLabelledBy(el);
+    if (labelledBy) return labelledBy;
+    const hostLbl = resolveShadowHostLabel(el);
+    if (hostLbl) return hostLbl;
+    // Icon-only fallback: read `<img alt="...">` or `<svg aria-label>` / `<svg><title>`
+    if (typeof el.querySelector === "function") {
+      try {
+        const img = el.querySelector("img[alt]");
+        const imgAlt = img ? (img.getAttribute("alt") || "").replace(/\s+/g, " ").trim() : "";
+        if (imgAlt) return imgAlt;
+        const svg = el.querySelector("svg");
+        if (svg) {
+          const svgAria = (svg.getAttribute && svg.getAttribute("aria-label")) || "";
+          if (svgAria.trim()) return svgAria.replace(/\s+/g, " ").trim();
+          const svgTitle = svg.querySelector && svg.querySelector("title");
+          const svgTitleTxt = svgTitle ? (svgTitle.textContent || "").replace(/\s+/g, " ").trim() : "";
+          if (svgTitleTxt) return svgTitleTxt;
+        }
+      } catch (_e) {}
+    }
+    return "";
+  };
+
+  // Formats compact state metadata (selected / expanded / collapsed) for ARIA tabs, trees, and accordions
+  const getControlStateSuffix = (el, tag) => {
+    const states = [];
+    if (el.getAttribute && el.getAttribute("aria-selected") === "true") {
+      states.push("selected");
+    }
+    const ariaExp = el.getAttribute && el.getAttribute("aria-expanded");
+    if (ariaExp === "true") states.push("expanded");
+    else if (ariaExp === "false") states.push("collapsed");
+    else if (tag === "SUMMARY" && el.parentElement && el.parentElement.tagName && el.parentElement.tagName.toUpperCase() === "DETAILS") {
+      states.push(el.parentElement.hasAttribute("open") ? "expanded" : "collapsed");
+    }
+    return states.length > 0 ? `, ${states.join(", ")}` : "";
+  };
+
+  // Classifies non-input clickable controls (ARIA roles, `<summary>`, disclosure triggers, and compact `cursor: pointer` SPA items)
+  const classifyInteractiveElement = (el, navCtx = null) => {
+    if (!stampRefs || !el || el.nodeType !== Node.ELEMENT_NODE) return null;
+    const tag = (el.tagName || "").toUpperCase();
+    const role = ((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
+    const hasPopup = ((el.getAttribute && el.getAttribute("aria-haspopup")) || "").toLowerCase();
+    const hasExpandedAttr = Boolean(el.hasAttribute && el.hasAttribute("aria-expanded"));
+
+    // 1. Native <button>
+    if (tag === "BUTTON") {
+      if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
+      return { kind: "Button", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+    }
+
+    // 2. Explicit ARIA interactive roles (skip form-control roles handled earlier in nodeToMarkdown)
+    const ROLE_KIND_MAP = {
+      button: "Button",
+      tab: "Tab",
+      menuitem: "MenuItem",
+      menuitemcheckbox: "MenuItem",
+      menuitemradio: "MenuItem",
+      treeitem: "TreeItem",
+      option: "Option",
+      link: "Link",
+    };
+    if (Object.prototype.hasOwnProperty.call(ROLE_KIND_MAP, role)) {
+      if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
+      return { kind: ROLE_KIND_MAP[role], stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+    }
+
+    // 3. Native disclosure/accordion header <summary>
+    if (tag === "SUMMARY") {
+      if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
+      return { kind: "Accordion", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+    }
+
+    // 4. Disclosure / dropdown / flyout triggers (`aria-expanded` or non-listbox `aria-haspopup`)
+    if (hasExpandedAttr || (hasPopup && hasPopup !== "listbox" && hasPopup !== "false")) {
+      if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
+      return { kind: "Toggle", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+    }
+
+    // 5. Non-semantic clickable SPA elements (`<div>`, `<span>`, `<li>`) with pointer cursor / tabindex / onclick / nav context
+    if (tag !== "DIV" && tag !== "SPAN" && tag !== "LI") return null;
+    if (NON_CLICKABLE_CONTAINER_TAGS.has(tag)) return null;
+    if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
+
+    const ctx = navCtx || inspectNavContext(el);
+    const tabindexRaw = el.getAttribute ? el.getAttribute("tabindex") : null;
+    const isFocusable = tabindexRaw !== null && tabindexRaw !== "" && Number(tabindexRaw) >= 0;
+    const hasOnClick = Boolean(el.hasAttribute && el.hasAttribute("onclick"));
+    const hasControls = Boolean(el.hasAttribute && el.hasAttribute("aria-controls"));
+    const pointer = hasPointerCursor(el);
+    const isMenuListItem = tag === "LI" && ctx.inChrome;
+    if (!pointer && !isFocusable && !hasOnClick && !hasControls && !isMenuListItem) {
+      return null;
+    }
+
+    // Anti-wrapper guard: reject tall multi-row panels, product cards, or elements wrapping nested interactive controls
+    if (typeof el.getBoundingClientRect === "function") {
+      try {
+        const rect = el.getBoundingClientRect();
+        if (rect && rect.height > 120) return null;
+      } catch (_e) {}
+    }
+    if (typeof el.querySelectorAll === "function") {
+      try {
+        if (el.querySelectorAll(INTERACTIVE_DESCENDANT_SELECTOR).length > 0) return null;
+        if (el.querySelectorAll(BLOCK_CONTENT_DESCENDANT_SELECTOR).length > 0) return null;
+      } catch (_e) {}
+    }
+
+    const label = extractControlLabel(el, true);
+    if (label && label.length > 80) return null;
+    if (!label) return null;
+    // Reject multi-segment flex containers that inherit `cursor: pointer` across 3+ sibling spans/divs
+    if (tag === "DIV" && el.children && el.children.length > 3 && !ctx.inPagination) {
+      return null;
+    }
+    if (TOGGLE_TEXT_RE.test(label)) {
+      return { kind: "Toggle", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+    }
+    if (ctx.inPagination || PAGINATION_TEXT_RE.test(label)) {
+      return { kind: "Pagination", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+    }
+    if (ctx.inTabs) {
+      return { kind: "Tab", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+    }
+    if (ctx.inMenu) {
+      return { kind: "NavItem", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+    }
+    return { kind: "Clickable", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
   };
 
   // Assigns (or reuses if visited in both main and modal walks) a transient `data-nexus-ref` handle
@@ -732,11 +1347,67 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     }
 
     const el = node;
+    const tag = el.tagName.toUpperCase();
+
+    // Handle embedded document/PDF viewers (`<iframe>`, `<embed>`, `<object>`) and `<video>`/`<audio>`
+    // BEFORE `isElementHidden` because `SKIP_TAGS` intentionally excludes them from plain-text label collectors.
+    if (tag === "IFRAME" || tag === "EMBED" || tag === "OBJECT") {
+      if (isEmbeddedNodeHidden(el)) return "";
+      let rectW = 0;
+      let rectH = 0;
+      if (typeof el.getBoundingClientRect === "function") {
+        try {
+          const r = el.getBoundingClientRect();
+          if (r) {
+            rectW = Number(r.width || 0);
+            rectH = Number(r.height || 0);
+          }
+        } catch (_e) {}
+      }
+      const attrW = Number((el.getAttribute && el.getAttribute("width")) || 0);
+      const attrH = Number((el.getAttribute && el.getAttribute("height")) || 0);
+      // Skip tiny hidden tracking iframes / 1x1 pixels
+      if ((rectW > 0 && rectW < 40) || (rectH > 0 && rectH < 40)) return "";
+      if (rectW === 0 && rectH === 0 && ((attrW > 0 && attrW <= 10) || (attrH > 0 && attrH <= 10))) return "";
+
+      let rawDocUrl = "";
+      if (tag === "OBJECT") {
+        rawDocUrl = (el.getAttribute && el.getAttribute("data")) || el.data || "";
+        if (!rawDocUrl && typeof el.querySelector === "function") {
+          const param = el.querySelector('param[name="src"], param[name="data"], param[name="movie"]');
+          rawDocUrl = param ? (param.getAttribute("value") || "") : "";
+        }
+      } else {
+        rawDocUrl = (el.getAttribute && el.getAttribute("src")) || el.src || "";
+      }
+      const mimeType = (el.getAttribute && el.getAttribute("type")) || "";
+      const frameTitle = (el.getAttribute && (el.getAttribute("title") || el.getAttribute("aria-label") || el.getAttribute("name"))) || "";
+      // Chrome's built-in PDF viewer wraps PDFs in `<embed type="application/x-google-chrome-pdf" src="chrome-extension://...">`
+      const effectiveUrl =
+        /chrome-pdf/i.test(mimeType) && /^chrome-extension:/i.test(rawDocUrl) && PDF_URL_RE.test(currentUrl)
+          ? currentUrl
+          : rawDocUrl;
+      const recorded = recordEmbeddedDocument(el, tag.toLowerCase(), effectiveUrl, /chrome-pdf/i.test(mimeType) ? "application/pdf" : mimeType, frameTitle);
+      if (!recorded) return "";
+      const displayUrl = /^data:/i.test(recorded.url) ? "(embedded data URI PDF)" : recorded.url;
+      const typePart = recorded.mime_type ? ` (${recorded.mime_type})` : "";
+      const titlePart = recorded.title ? ` — ${recorded.title}` : "";
+      const mediaNote = recorded.media_id ? ` \`[${recorded.media_id}]\`` : "";
+      return `\n\n📄 **[Embedded ${tag}${typePart}${titlePart}]:** \`${displayUrl}\`${mediaNote}\n\n`;
+    }
+
+    if (tag === "VIDEO" || tag === "AUDIO") {
+      if (isEmbeddedNodeHidden(el)) return "";
+      const mId = stampMediaElement(el, tag.toLowerCase(), isInModalOrLightbox(el) ? "modal" : "primary");
+      if (!mId) return "";
+      const icon = tag === "VIDEO" ? "🎬" : "🎙️";
+      const label = tag === "VIDEO" ? "Video" : "Audio";
+      return `\n${icon} [${label} \`${mId}\`]\n`;
+    }
+
     if (isElementHidden(el, skipBoilerplate)) {
       return "";
     }
-
-    const tag = el.tagName.toUpperCase();
 
     // Collect children (including open shadowRoot children if web components are used)
     const hasShadowChildren = Boolean(el.shadowRoot && el.shadowRoot.childNodes);
@@ -837,19 +1508,61 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       return text ? `*${text}*` : "";
     }
 
-    // Links: preserve href if it resolves to http/https (including root-relative SPA routes)
+    // Visible images inside active modals/lightboxes and primary content (`save_media=True` capture targets)
+    if (tag === "IMG") {
+      const mCtx = isInModalOrLightbox(el) ? "modal" : "primary";
+      const mId = stampMediaElement(el, "image", mCtx);
+      if (!mId) return "";
+      const altRaw = ((el.getAttribute && el.getAttribute("alt")) || "").replace(/\s+/g, " ").trim();
+      const altSuffix = altRaw && !/^image$/i.test(altRaw) ? `: ${altRaw}` : "";
+      return `\n📷 [Image #${mId.replace("media_", "")}${altSuffix} \`(${mId})\`]\n`;
+    }
+
+    // Links: preserve href if it resolves to http/https (including root-relative SPA routes),
+    // surface downloadable/document links, and stamp `ref=` on nav/sidebar/tab/pagination or SPA action anchors.
     if (tag === "A") {
-      const rawText = renderChildren().replace(/\s+/g, " ").trim();
-      const text =
-        rawText ||
-        ((el.getAttribute("aria-label") || el.getAttribute("title") || "").replace(/\s+/g, " ").trim());
-      if (!text) return "";
+      const rawText = extractControlLabel(el, true).replace(/\s+/g, " ").trim();
+      const downloadAttr = el.hasAttribute && el.hasAttribute("download") ? (el.getAttribute("download") || "") : null;
       const rawHref = el.href || el.getAttribute("href") || "";
       const resolvedHref = resolveAbsoluteHttpUrl(rawHref);
+      const isDownloadOrDoc =
+        downloadAttr !== null ||
+        Boolean(resolvedHref && DOC_EXT_RE.test(resolvedHref)) ||
+        /\bdownload\b/i.test(`${rawText} ${(el.getAttribute && el.getAttribute("aria-label")) || ""} ${(el.getAttribute && el.getAttribute("title")) || ""}`);
+      if (!rawText && !downloadAttr) return "";
+      const displayLabel = rawText || downloadAttr || "Download";
+      const navCtx = stampRefs ? inspectNavContext(el) : null;
       if (resolvedHref) {
-        return `[${text}](${resolvedHref})`;
+        let refId = "";
+        if (stampRefs && (isDownloadOrDoc || (navCtx && navCtx.inChrome)) && !isControlDisabled(el) && !isBlockedClickElement(el)) {
+          refId = assignFormRef(el);
+        }
+        if (isDownloadOrDoc) {
+          recordDownloadLink(resolvedHref, displayLabel, downloadAttr || "", refId);
+        }
+        const dlNote = downloadAttr ? ` *(download: ${downloadAttr})*` : "";
+        if (refId) {
+          return `[${displayLabel}](${resolvedHref})${dlNote} \`[ref=${refId}]\``;
+        }
+        return `[${displayLabel}](${resolvedHref})${dlNote}`;
       }
-      return text;
+      if (stampRefs && displayLabel.length <= 80 && !isControlDisabled(el) && !isBlockedClickElement(el)) {
+        const tabindexRaw = el.getAttribute ? el.getAttribute("tabindex") : null;
+        const isFocusable = tabindexRaw !== null && tabindexRaw !== "" && Number(tabindexRaw) >= 0;
+        const hasActionSignal =
+          isDownloadOrDoc ||
+          hasPointerCursor(el) ||
+          Boolean(navCtx && navCtx.inChrome) ||
+          isFocusable ||
+          Boolean(el.hasAttribute && el.hasAttribute("onclick"));
+        if (hasActionSignal) {
+          const refId = assignFormRef(el);
+          if (refId) {
+            return `\`[Link: ${displayLabel}, ref=${refId}]\``;
+          }
+        }
+      }
+      return displayLabel;
     }
 
     // Unordered and Ordered Lists
@@ -874,17 +1587,69 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     }
 
     if (tag === "LI") {
+      if (stampRefs) {
+        const liSpec = classifyInteractiveElement(el);
+        if (liSpec) {
+          const liLabel = extractControlLabel(el, true);
+          if (liLabel && liLabel.length <= 80) {
+            const refId = assignFormRef(el);
+            if (refId) {
+              return `\`[${liSpec.kind}: ${liLabel}${liSpec.stateSuffix}, ref=${refId}]\``;
+            }
+          }
+        }
+      }
       return renderChildren(listDepth).trim();
     }
 
-    // Tables -> Markdown table rows
+    // Tables -> Markdown table rows (stamping refs on expandable/grouping rows & preserving download/document links)
     if (tag === "TABLE") {
-      const rows = el.querySelectorAll("tr");
+      const rows = Array.from(el.querySelectorAll("tr")).filter((tr) => {
+        if (!tr || isElementHidden(tr, false)) return false;
+        if (typeof tr.closest === "function") {
+          const ownerTbl = tr.closest("table");
+          if (ownerTbl && ownerTbl !== el) return false;
+        }
+        return true;
+      });
       const mdRows = [];
       for (const tr of rows) {
-        const cells = Array.from(tr.querySelectorAll("th, td")).map((cell) =>
-          (cell.textContent || "").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim()
-        );
+        const rawCells = Array.from(tr.querySelectorAll("th, td"));
+        const toggleSpec = stampRefs ? resolveTableRowToggle(tr, rawCells) : null;
+        const toggleRefId = toggleSpec ? assignFormRef(toggleSpec.targetEl) : "";
+
+        const cells = rawCells.map((cell, cIdx) => {
+          if (toggleSpec && toggleRefId && cIdx === toggleSpec.cellIdx) {
+            return `\`[Toggle: ${toggleSpec.label}${toggleSpec.stateSuffix}, ref=${toggleRefId}]\``;
+          }
+          const plainTxt = (cell.textContent || "").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
+          // Preserve downloadable/document `<a href>` URLs inside table cells instead of flattening to plain text
+          if (typeof cell.querySelectorAll === "function") {
+            const anchors = Array.from(cell.querySelectorAll("a"));
+            const linkBits = [];
+            for (const a of anchors) {
+              const dlAttr = a.hasAttribute && a.hasAttribute("download") ? (a.getAttribute("download") || "") : null;
+              const aHref = resolveAbsoluteHttpUrl(a.href || (a.getAttribute && a.getAttribute("href")) || "");
+              const aTxt = (a.textContent || (a.getAttribute && (a.getAttribute("aria-label") || a.getAttribute("title"))) || dlAttr || "")
+                .replace(/\s+/g, " ")
+                .replace(/\|/g, "\\|")
+                .trim();
+              if (aHref && (dlAttr !== null || DOC_EXT_RE.test(aHref) || /\bdownload\b/i.test(aTxt))) {
+                const aRef = stampRefs && !isControlDisabled(a) && !isBlockedClickElement(a) ? assignFormRef(a) : "";
+                recordDownloadLink(aHref, aTxt || dlAttr || "Download", dlAttr || "", aRef);
+                const refPart = aRef ? ` \`[ref=${aRef}]\`` : "";
+                linkBits.push(`[${aTxt || "Download"}](${aHref})${refPart}`);
+              }
+            }
+            if (linkBits.length > 0 && anchors.length === 1 && plainTxt === (anchors[0].textContent || "").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim()) {
+              return linkBits[0];
+            }
+            if (linkBits.length > 0) {
+              return `${plainTxt} (${linkBits.join(", ")})`.trim();
+            }
+          }
+          return plainTxt;
+        });
         if (cells.some(Boolean)) {
           mdRows.push(`| ${cells.join(" | ")} |`);
           if (mdRows.length === 1) {
@@ -965,7 +1730,12 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       );
       const roleAttr = (el.getAttribute("role") || "").toLowerCase();
       const hasPopup = (el.getAttribute("aria-haspopup") || "").toLowerCase();
-      const fieldKind = roleAttr === "combobox" || hasPopup === "listbox" ? "combobox" : inputType;
+      const fieldKind =
+        roleAttr === "combobox" || hasPopup === "listbox"
+          ? "combobox"
+          : roleAttr === "searchbox"
+          ? "searchbox"
+          : inputType;
       const meta = isRequired ? `${fieldKind}, required` : fieldKind;
 
       const parentLabel = el.closest ? el.closest("label") : null;
@@ -1146,21 +1916,18 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       return ph ? `\n\`[Editable: ${refPrefix}placeholder="${ph}"]\`\n` : `\n\`[Editable: ${refPrefix}(empty)]\`\n`;
     }
 
-    // Stamp non-submit action/pagination buttons (or safe read-only GET filter submits) when include_refs=True
-    if (stampRefs && tag === "BUTTON" && !isBlockedClickElement(el)) {
-      const btnLabel = (
-        renderChildren() ||
-        el.getAttribute("aria-label") ||
-        el.getAttribute("title") ||
-        resolveAriaLabelledBy(el) ||
-        resolveShadowHostLabel(el) ||
-        ""
-      )
-        .replace(/\s+/g, " ")
-        .trim();
-      if (btnLabel && btnLabel.length <= 80) {
-        const refId = assignFormRef(el);
-        return `\n\`[Button: ${btnLabel}, ref=${refId}]\`\n`;
+    // Stamp non-destructive clickable controls (native `<button>`, ARIA roles, `<summary>`, disclosure toggles,
+    // and compact `cursor: pointer` SPA nav/tab/pagination/expand items) using plain labels so nested refs never collide
+    if (stampRefs) {
+      const interactiveSpec = classifyInteractiveElement(el);
+      if (interactiveSpec) {
+        const ctrlLabel = extractControlLabel(el, true);
+        if (ctrlLabel && ctrlLabel.length <= 80) {
+          const refId = assignFormRef(el);
+          if (refId) {
+            return `\n\`[${interactiveSpec.kind}: ${ctrlLabel}${interactiveSpec.stateSuffix}, ref=${refId}]\`\n`;
+          }
+        }
       }
     }
 
@@ -1520,48 +2287,33 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           timestamp = extractCleanTimestampText(tsEl);
         }
 
-        // Extract media attachments & stamp `data-nexus-media-id` for optional local disk capture
+        // Extract media attachments & stamp `data-nexus-media-id` via shared stamper (prevents double-stamping)
         const mediaMarkers = [];
-        const seenMediaEls = new Set();
         const imgNodes = node.querySelectorAll ? node.querySelectorAll("img") : [];
         for (const img of imgNodes) {
-          if (seenMediaEls.has(img) || isElementHidden(img, false)) continue;
-          if (typeof img.closest === "function" && img.closest('mws-link-preview, [class*="link-preview"]')) continue;
-          const iCls = (img.className || "").toString().toLowerCase();
-          if (iCls.includes("avatar")) continue;
-          const wAttr = Number(img.getAttribute("width") || 0);
-          if (wAttr > 0 && wAttr <= 40) continue;
-          seenMediaEls.add(img);
-          mediaCounter += 1;
-          const mediaId = `media_${mediaCounter}`;
-          if (typeof img.setAttribute === "function") img.setAttribute("data-nexus-media-id", mediaId);
-          const altRaw = (img.getAttribute("alt") || "").replace(/\s+/g, " ").trim();
+          const mediaId = stampMediaElement(img, "image", "thread");
+          if (!mediaId) continue;
+          const altRaw = ((img.getAttribute && img.getAttribute("alt")) || "").replace(/\s+/g, " ").trim();
           const altSuffix = altRaw && !/^image$/i.test(altRaw) ? `: ${altRaw}` : "";
-          mediaMarkers.push(`📷 [Image Attachment #${mediaCounter}${altSuffix}]`);
+          mediaMarkers.push(`📷 [Image Attachment #${mediaId.replace("media_", "")}${altSuffix}]`);
         }
 
         const vidNodes = node.querySelectorAll ? node.querySelectorAll("video, mws-video-attachment, [data-e2e-video-attachment]") : [];
         for (const vid of vidNodes) {
           if (isElementHidden(vid, false)) continue;
           const targetVid = vid.tagName && vid.tagName.toUpperCase() === "VIDEO" ? vid : (vid.querySelector && vid.querySelector("video")) || vid;
-          if (seenMediaEls.has(targetVid)) continue;
-          seenMediaEls.add(targetVid);
-          mediaCounter += 1;
-          const mediaId = `media_${mediaCounter}`;
-          if (typeof targetVid.setAttribute === "function") targetVid.setAttribute("data-nexus-media-id", mediaId);
-          mediaMarkers.push(`🎬 [Video Attachment #${mediaCounter}]`);
+          const mediaId = stampMediaElement(targetVid, "video", "thread");
+          if (!mediaId) continue;
+          mediaMarkers.push(`🎬 [Video Attachment #${mediaId.replace("media_", "")}]`);
         }
 
         const audNodes = node.querySelectorAll ? node.querySelectorAll("audio, mws-audio-attachment") : [];
         for (const aud of audNodes) {
           if (isElementHidden(aud, false)) continue;
           const targetAud = aud.tagName && aud.tagName.toUpperCase() === "AUDIO" ? aud : (aud.querySelector && aud.querySelector("audio")) || aud;
-          if (seenMediaEls.has(targetAud)) continue;
-          seenMediaEls.add(targetAud);
-          mediaCounter += 1;
-          const mediaId = `media_${mediaCounter}`;
-          if (typeof targetAud.setAttribute === "function") targetAud.setAttribute("data-nexus-media-id", mediaId);
-          mediaMarkers.push(`🎙️ [Audio Attachment #${mediaCounter}]`);
+          const mediaId = stampMediaElement(targetAud, "audio", "thread");
+          if (!mediaId) continue;
+          mediaMarkers.push(`🎙️ [Audio Attachment #${mediaId.replace("media_", "")}]`);
         }
 
         const fileNodes = node.querySelectorAll ? node.querySelectorAll("mws-file-attachment, [data-e2e-file-attachment]") : [];
@@ -1799,18 +2551,184 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return hits / candWords.length >= 0.55;
   };
 
-  // 5. Active Overlay / Chat / Portal Modal Extraction Pass
+  // 3C. Navigation, Collapsed Sidebar & App-Chrome Discovery (ONLY when `include_refs=True` and not messaging SPA)
+  // Surfaces `<nav>`, `<aside>`, `<header>`, and CSS-styled sidebar/menu rails sitting outside `<main>`
+  // (e.g. modern SPAs with zero semantic `<nav>`/`<button>` tags), plus compact unlabeled rail icons for `hover_ref`.
+  const extractNavigationChromeMarkdown = (contentRoots) => {
+    if (!stampRefs) return "";
+    try {
+      const CHROME_SELECTORS = [
+        "nav",
+        "aside",
+        "header",
+        '[role="navigation"]',
+        '[role="menubar"]',
+        '[role="menu"]',
+        '[role="tablist"]',
+        '[role="tree"]',
+        '[class*="sidebar"]',
+        '[class*="Sidebar"]',
+        '[class*="sidenav"]',
+        '[class*="side-menu"]',
+        '[class*="side_menu"]',
+        '[class*="sider"]',
+        '[class*="Sider"]',
+        '[class*="menu"]',
+        '[class*="Menu"]',
+        '[class*="nav"]',
+        '[class*="Nav"]',
+        '[class*="rail"]',
+      ];
+      const candidates = [];
+      const seenCandidates = new Set();
+      for (const sel of CHROME_SELECTORS) {
+        try {
+          for (const el of querySelectorAllDeep(sel, document)) {
+            if (el && !seenCandidates.has(el)) {
+              seenCandidates.add(el);
+              candidates.push(el);
+            }
+          }
+        } catch (_e) {}
+      }
+
+      const acceptedRoots = [];
+      const navLines = [];
+      const seenElements = new Set();
+      const seenHrefLabel = new Set();
+      let unlabeledIconCount = 0;
+
+      for (const rootEl of candidates) {
+        if (!rootEl || rootEl.nodeType !== Node.ELEMENT_NODE) continue;
+        if (isElementHidden(rootEl, false)) continue;
+        const rTag = (rootEl.tagName || "").toUpperCase();
+        if (rTag === "BODY" || rTag === "HTML" || rTag === "MAIN" || rTag === "FOOTER") continue;
+        // Skip privacy/cookie banners and elements inside content roots (except explicit `<nav>`/`<aside>`/`<header>`)
+        const rMeta = `${(rootEl.className || "").toString()} ${rootEl.id || ""} ${(rootEl.getAttribute && rootEl.getAttribute("aria-label")) || ""}`;
+        if (/cookie|consent|gdpr|onetrust/i.test(rMeta)) continue;
+        // Never treat a page shell wrapping `<main>` as a sidebar chrome container
+        if (contentRoots.some((cr) => rootEl === cr || isAncestorOf(rootEl, cr))) continue;
+        const insideNonBodyRoot = contentRoots.some((cr) => cr !== document.body && isAncestorOf(cr, rootEl));
+        const isExplicitNavLandmark = rTag === "NAV" || rTag === "ASIDE" || rTag === "HEADER";
+        if (insideNonBodyRoot && !isExplicitNavLandmark) continue;
+        if (acceptedRoots.some((prev) => isAncestorOf(prev, rootEl))) continue;
+        // Skip large dashboard wrappers whose class happens to include `nav` or `menu`
+        const rawTxtLen = (rootEl.textContent || "").trim().length;
+        if (!isExplicitNavLandmark && rawTxtLen > 3000) continue;
+
+        acceptedRoots.push(rootEl);
+
+        const visitChrome = (node) => {
+          if (!node || node.nodeType !== Node.ELEMENT_NODE || navLines.length >= 80) return;
+          if (isElementHidden(node, false)) return;
+          if (seenElements.has(node)) return;
+          // Skip controls already stamped inline in `cleanMarkdown` to prevent duplicate nav entries
+          if (node.getAttribute && node.getAttribute("data-nexus-ref")) return;
+          const nTag = (node.tagName || "").toUpperCase();
+          if (SKIP_TAGS.has(nTag)) return;
+
+          // Case 1: `<a>` navigation link inside chrome container
+          if (nTag === "A") {
+            const label = extractControlLabel(node, true);
+            const rawHref = node.href || (node.getAttribute && node.getAttribute("href")) || "";
+            const resolvedHref = resolveAbsoluteHttpUrl(rawHref);
+            if (label && label.length <= 80 && !isControlDisabled(node) && !isBlockedClickElement(node)) {
+              const dedupeKey = `${resolvedHref}|${label.toLowerCase()}`;
+              if (!seenHrefLabel.has(dedupeKey)) {
+                seenHrefLabel.add(dedupeKey);
+                seenElements.add(node);
+                const refId = assignFormRef(node);
+                if (resolvedHref) {
+                  navLines.push(`- [${label}](${resolvedHref}) \`[ref=${refId}]\``);
+                } else {
+                  navLines.push(`- \`[Link: ${label}, ref=${refId}]\``);
+                }
+              }
+              return;
+            }
+          }
+
+          // Case 2: Semantic or non-semantic clickable item inside chrome container
+          const chromeCtx = { inChrome: true, inMenu: true, inTabs: false, inPagination: false };
+          const spec = classifyInteractiveElement(node, chromeCtx);
+          if (spec) {
+            const label = extractControlLabel(node, true);
+            if (label && label.length <= 80) {
+              const dedupeKey = `btn|${spec.kind}|${label.toLowerCase()}`;
+              if (!seenHrefLabel.has(dedupeKey)) {
+                seenHrefLabel.add(dedupeKey);
+                seenElements.add(node);
+                const refId = assignFormRef(node);
+                navLines.push(`- \`[${spec.kind}: ${label}${spec.stateSuffix}, ref=${refId}]\``);
+              }
+              return;
+            }
+          }
+
+          // Case 3: Collapsed icon-only rail item (no visible text or tooltip attrs, compact box, clickable pointer)
+          if (
+            unlabeledIconCount < 20 &&
+            (nTag === "DIV" || nTag === "SPAN" || nTag === "LI" || nTag === "BUTTON" || nTag === "A") &&
+            hasPointerCursor(node) &&
+            !isControlDisabled(node) &&
+            !isBlockedClickElement(node)
+          ) {
+            const labelCheck = extractControlLabel(node, true);
+            const hasIconChild =
+              typeof node.querySelector === "function" &&
+              Boolean(node.querySelector("svg, img, i"));
+            let isCompact = true;
+            if (typeof node.getBoundingClientRect === "function") {
+              try {
+                const rect = node.getBoundingClientRect();
+                isCompact = Boolean(rect && rect.width > 0 && rect.width <= 100 && rect.height > 0 && rect.height <= 100);
+              } catch (_e) {}
+            }
+            const hasInteractiveChild =
+              typeof node.querySelectorAll === "function" &&
+              node.querySelectorAll(INTERACTIVE_DESCENDANT_SELECTOR).length > 0;
+            if (!labelCheck && hasIconChild && isCompact && !hasInteractiveChild) {
+              unlabeledIconCount += 1;
+              seenElements.add(node);
+              const refId = assignFormRef(node);
+              navLines.push(`- \`[IconNav: (unlabeled icon — use hover_ref to inspect), ref=${refId}]\``);
+              return;
+            }
+          }
+
+          if (node.shadowRoot && node.shadowRoot.childNodes) {
+            for (const sc of node.shadowRoot.childNodes) visitChrome(sc);
+          }
+          if (node.children) {
+            for (const child of node.children) visitChrome(child);
+          }
+        };
+
+        visitChrome(rootEl);
+      }
+
+      if (navLines.length === 0) return "";
+      const overflow = navLines.length >= 80 ? "\n- *(capped at 80 controls; pass `selector` to inspect deeper menus)*" : "";
+      return `## Navigation & Sidebar Controls\n\n${navLines.join("\n")}${overflow}`;
+    } catch (_err) {
+      return "";
+    }
+  };
+
+  // 5. Active Overlay / Chat / Portal Modal & Hover-Flyout Menu Extraction Pass
   // Captures expanded floating chat windows (e.g. LinkedIn InMail/messaging overlay), semantic
   // ARIA/native dialogs, non-ARIA framework portals (e.g. Luma lux-modal, Radix, Tailwind fixed
-  // portals), and sibling <form> containers rendered outside the selected content root.
+  // portals), mounted hover-flyout menus/popovers (`position: absolute` or `fixed` portals), and
+  // sibling <form> containers rendered outside the selected content root.
   const extractActiveOverlaysMarkdown = () => {
     try {
       const chatBlocks = [];
       const modalBlocks = [];
+      const menuBlocks = [];
       const processedElements = new Set();
 
       // Collect candidates in strict priority order:
-      // 1. Chat overlays -> 2. Semantic dialogs -> 3. Non-ARIA portals/fixed siblings -> 4. Standalone forms
+      // 1. Chat overlays -> 2. Semantic dialogs -> 3. Non-ARIA portals/fixed siblings -> 4. Hover-flyout menus/popovers -> 5. Standalone forms
       const candidates = [];
       const pushSelectorMatches = (sel, kind) => {
         try {
@@ -1844,6 +2762,8 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       const PORTAL_SELECTORS = [
         '[class*="modal"]:not([hidden])',
         '[class*="Modal"]:not([hidden])',
+        '[class*="lightbox"]:not([hidden])',
+        '[class*="Lightbox"]:not([hidden])',
         '[class*="dialog"]:not([hidden])',
         '[class*="Dialog"]:not([hidden])',
         '[class*="drawer"]:not([hidden])',
@@ -1854,6 +2774,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         '[class*="Overlay"]:not([hidden])',
         '[data-testid*="modal"]',
         '[data-testid*="Modal"]',
+        '[data-testid*="lightbox"]',
         '[data-testid*="dialog"]',
         '[data-testid*="Dialog"]',
         "[data-radix-portal]",
@@ -1861,6 +2782,24 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         "[data-portal]",
       ];
       for (const sel of PORTAL_SELECTORS) pushSelectorMatches(sel, "portal");
+
+      // Hover-flyout submenus, dropdown popovers, and tooltips rendered outside `<main>`
+      const MENU_SELECTORS = [
+        '[role="menu"]:not([aria-hidden="true"])',
+        '[role="listbox"]:not([aria-hidden="true"])',
+        '[role="tooltip"]:not([aria-hidden="true"])',
+        '[class*="submenu"]:not([hidden])',
+        '[class*="Submenu"]:not([hidden])',
+        '[class*="popover"]:not([hidden])',
+        '[class*="Popover"]:not([hidden])',
+        '[class*="flyout"]:not([hidden])',
+        '[class*="Flyout"]:not([hidden])',
+        '[class*="dropdown"]:not([hidden])',
+        '[class*="Dropdown"]:not([hidden])',
+        '[class*="popup"]:not([hidden])',
+        '[class*="Popup"]:not([hidden])',
+      ];
+      for (const sel of MENU_SELECTORS) pushSelectorMatches(sel, "menu");
 
       // Scan direct children of <body>, #__next, #root, and #app for CSS-in-JS portals with hashed class names
       const portalParents = [document.body];
@@ -1927,23 +2866,32 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         const controlsCount = getVisibleFormControls(el).length;
         const isInsideSelectedRoot = selectedContentRoots.some((r) => isAncestorOf(r, el));
         let isFixed = false;
+        let isAbsolute = false;
 
-        if (kind === "portal" || kind === "form") {
+        if (kind === "portal" || kind === "form" || kind === "menu") {
           // Dedicated chat selectors own chat containers so minimized chat docks are never re-parsed as forms
           if (classStr.includes("msg-overlay-container") || classStr.includes("chat-window") || classStr.includes("chat-overlay")) {
             continue;
           }
-          // Never treat a selected content root or an app wrapper containing a selected content root as a modal
+          // Never treat a selected content root or an app wrapper containing a selected content root as a modal/menu
           if (selectedContentRoots.includes(el) || selectedContentRoots.some((r) => isAncestorOf(el, r))) {
             continue;
           }
 
           try {
-            isFixed = window.getComputedStyle(el).position === "fixed";
+            const pos = window.getComputedStyle(el).position;
+            isFixed = pos === "fixed";
+            isAbsolute = pos === "absolute";
           } catch (_e) {}
 
           if (kind === "form") {
             if (isInsideSelectedRoot) continue;
+          } else if (kind === "menu") {
+            const mRole = (el.getAttribute("role") || "").toLowerCase();
+            const isAriaMenu = mRole === "menu" || mRole === "listbox" || mRole === "tooltip";
+            // Only extract mounted flyout portals rendered outside the selected content root or floating fixed/absolute
+            if (isInsideSelectedRoot && !isFixed && !isAbsolute && !isAriaMenu) continue;
+            if (!isAriaMenu && !isFixed && !isAbsolute) continue;
           } else {
             if (isInsideSelectedRoot && !isFixed) continue;
             if (typeof el.getBoundingClientRect === "function") {
@@ -1956,7 +2904,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
             const hasModalSignal =
               isFixed ||
               controlsCount > 0 ||
-              /(?:modal|dialog|drawer|sheet|portal)/i.test(`${classStr} ${idStr} ${testIdStr}`);
+              /(?:modal|lightbox|dialog|drawer|sheet|portal)/i.test(`${classStr} ${idStr} ${testIdStr}`);
             if (!hasModalSignal) continue;
           }
         }
@@ -1990,7 +2938,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           }
         }
 
-        const isChatOverlay = kind === "chat" || (controlsCount < 2 && messageElements.length > 0);
+        const isChatOverlay = kind === "chat" || (kind !== "menu" && controlsCount < 2 && messageElements.length > 0);
 
         if (isChatOverlay) {
           processedElements.add(el);
@@ -2184,20 +3132,39 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           if (messages.length > 0) {
             chatBlocks.push(`### ${participant}\n${messages.join("\n\n")}`);
           }
+        } else if (kind === "menu") {
+          const rawMenuContent = nodeToMarkdown(el, 0, false)
+            .replace(/[ \t]+\n/g, "\n")
+            .replace(/\n{3,}/g, "\n\n")
+            .trim();
+          if (!rawMenuContent || rawMenuContent.length < 2) continue;
+          const mRole = (el.getAttribute("role") || "").toLowerCase();
+          if (mRole !== "menu" && mRole !== "listbox" && mRole !== "tooltip" && isSubstantiallyCovered(rawMenuContent, cleanMarkdown)) {
+            continue;
+          }
+          processedElements.add(el);
+          const menuTitle =
+            (el.getAttribute("aria-label") || "").replace(/\s+/g, " ").trim() ||
+            (mRole === "tooltip" ? "Active Tooltip" : "Active Submenu / Popover");
+          menuBlocks.push(`### ${menuTitle}\n\n${rawMenuContent}`);
         } else {
-          // Non-chat modal / dialog / portal / form extraction: render directly as structured Markdown
+          // Non-chat modal / dialog / lightbox / portal / form extraction: render directly as structured Markdown
           const rawContent = nodeToMarkdown(el, 0, false)
             .replace(/[ \t]+\n/g, "\n")
             .replace(/\n{3,}/g, "\n\n")
             .trim();
           const hasControls = controlsCount > 0;
-          if (!rawContent || (rawContent.length < 20 && !hasControls)) continue;
+          const hasMedia =
+            /\[(?:Image|Video|Audio)\s*(?:#|\`)/.test(rawContent) ||
+            /\[Embedded\s+(?:IFRAME|EMBED|OBJECT)/i.test(rawContent) ||
+            Boolean(querySelectorAllDeep("[data-nexus-media-id]", el).length > 0);
+          if (!rawContent || (rawContent.length < 20 && !hasControls && !hasMedia)) continue;
 
           if (kind === "portal" || kind === "form") {
-            if (!hasControls && isSubstantiallyCovered(rawContent, cleanMarkdown)) continue;
+            if (!hasControls && !hasMedia && isSubstantiallyCovered(rawContent, cleanMarkdown)) continue;
             // Allow fixed form portals inside a document.body fallback to be promoted when long pages risk truncation
-            const protectFromTruncation = isFixed && hasControls && cleanMarkdown.length > charBudget * 0.7;
-            if (isInsideSelectedRoot && isSubstantiallyCovered(rawContent, cleanMarkdown) && !protectFromTruncation) {
+            const protectFromTruncation = isFixed && (hasControls || hasMedia) && cleanMarkdown.length > charBudget * 0.7;
+            if (isInsideSelectedRoot && !hasMedia && isSubstantiallyCovered(rawContent, cleanMarkdown) && !protectFromTruncation) {
               continue;
             }
           }
@@ -2234,9 +3201,11 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           modalBlocks.length > 0 ? `---\n## Active Modal / Dialog\n\n${modalBlocks.join("\n\n")}` : "",
         chatMarkdown:
           chatBlocks.length > 0 ? `---\n## Active Chat & Floating Overlays\n\n${chatBlocks.join("\n\n")}` : "",
+        menuMarkdown:
+          menuBlocks.length > 0 ? `---\n## Active Menus & Popovers\n\n${menuBlocks.join("\n\n")}` : "",
       };
     } catch (_err) {
-      return { modalMarkdown: "", chatMarkdown: "" };
+      return { modalMarkdown: "", chatMarkdown: "", menuMarkdown: "" };
     }
   };
 
@@ -2417,14 +3386,44 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         : `*(No visible elements matched CSS selector \`${cssSelector}\`)*`
       : cleanMarkdown;
   } else {
-    const { modalMarkdown, chatMarkdown } = extractActiveOverlaysMarkdown();
+    const { modalMarkdown, chatMarkdown, menuMarkdown } = extractActiveOverlaysMarkdown();
+    const navChromeMarkdown =
+      stampRefs && !messagingThread && !sidebarMarkdown
+        ? extractNavigationChromeMarkdown(selectedContentRoots)
+        : "";
+
+    // Detect top-level Chrome PDF viewer tabs (where `document.contentType === "application/pdf"` has minimal DOM)
+    if (!isSubframe && (document.contentType === "application/pdf" || (PDF_URL_RE.test(currentUrl) && cleanMarkdown.length < 120))) {
+      recordEmbeddedDocument(null, "document", currentUrl, "application/pdf", document.title || "");
+    }
+
+    const embeddedLines = [];
+    for (const docItem of embeddedDocuments) {
+      const displayUrl = /^data:/i.test(docItem.url) ? "(embedded data URI PDF)" : docItem.url;
+      const mimeNote = docItem.mime_type ? ` \`${docItem.mime_type}\`` : "";
+      const titleNote = docItem.title ? ` — ${docItem.title}` : "";
+      const captureNote = docItem.media_id
+        ? ` *(media_id: \`${docItem.media_id}\` — pass \`save_media=True\` to capture)*`
+        : docItem.is_pdf_like
+        ? " *(pass `save_media=True` to attempt read-only PDF capture)*"
+        : "";
+      embeddedLines.push(`- **${docItem.kind.toUpperCase()}**${mimeNote}${titleNote}: \`${displayUrl}\`${captureNote}`);
+    }
+    for (const dl of downloadLinks) {
+      const fnameNote = dl.filename ? ` *(download: ${dl.filename})*` : "";
+      const refNote = dl.ref_id ? ` \`[ref=${dl.ref_id}]\`` : "";
+      embeddedLines.push(`- **Download:** [${dl.label}](${dl.url})${fnameNote}${refNote}`);
+    }
+    const embeddedDocsMarkdown =
+      embeddedLines.length > 0 ? `## Embedded Documents & Viewers\n\n${embeddedLines.join("\n")}` : "";
 
     // 6. Universal Coverage Deduplication, Budget Protection & Section Assembly
-    // Prioritize `cleanMarkdown` (live rendered DOM body) first so metadata/JSON-LD never triples
-    // payload size, while reserving budget for active modals/overlays so long background pages
-    // cannot truncate away active form dialogs or chat threads.
+    // Prioritize `navChromeMarkdown` (only when `include_refs=True`) and `embeddedDocsMarkdown` before `cleanMarkdown`
+    // so long dashboards never truncate away sidebar menus, `Expand` toggles, or opaque `/view-document/` viewers.
     const baseSections = [];
     if (siteName) baseSections.push(`**Site:** ${siteName}`);
+    if (embeddedDocsMarkdown) baseSections.push(embeddedDocsMarkdown);
+    if (navChromeMarkdown) baseSections.push(navChromeMarkdown);
     if (cleanMarkdown) baseSections.push(cleanMarkdown);
 
     // Track cumulative reference text so accepting JSON-LD also suppresses duplicate metaDescription
@@ -2450,6 +3449,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     }
 
     const overlaySections = [];
+    if (menuMarkdown) overlaySections.push(menuMarkdown);
     if (modalMarkdown) overlaySections.push(modalMarkdown);
     if (chatMarkdown) overlaySections.push(chatMarkdown);
 
@@ -2693,6 +3693,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     },
     page_status: pageStatus,
     media_count: mediaCounter,
+    embedded_documents: embeddedDocuments,
   };
 }
 
