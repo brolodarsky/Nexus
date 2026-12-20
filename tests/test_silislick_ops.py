@@ -16,6 +16,8 @@ if str(ROOT) not in sys.path:
 
 from silislick import ops_db, silislick_ledger, silislick_review, silislick_sync, silislick_xray
 from silislick.clients.common import ChannelAuthError, execute_with_resilience
+from silislick.clients.shopify import ShopifyClient
+from silislick.clients.walmart import WalmartClient
 
 
 def _seed_temp_db(tmp_path: Path) -> Path:
@@ -424,3 +426,169 @@ def test_review_packet_generation_html_and_md(tmp_path: Path):
     assert "Damascus Santoku" in md_text
     assert "dummy_wm_secret" not in md_text
     assert "dummy_sp_secret" not in md_text
+
+
+def test_walmart_update_inventory_multinode_payload():
+    client = WalmartClient("id", "secret")
+    captured: list[tuple[str, str, dict]] = []
+
+    def fake_request(method: str, path: str, *, params=None, json_body=None):
+        captured.append((method, path, json_body))
+        return {"ok": True}
+
+    with patch.object(client, "_request", side_effect=fake_request):
+        res = client.update_inventory("SKU 1", 7, ship_node="10001024505")
+
+    assert res == {"ok": True}
+    assert captured == [
+        (
+            "PUT",
+            "/v3/inventories/SKU%201",
+            {
+                "inventories": {
+                    "nodes": [
+                        {
+                            "shipNode": "10001024505",
+                            "inputQty": {"unit": "EACH", "amount": 7},
+                        }
+                    ]
+                }
+            },
+        )
+    ]
+    client.close()
+
+
+def test_shopify_set_inventory_quantities_uses_2026_10_schema():
+    client = ShopifyClient("silislick.myshopify.com", "cid", "csec")
+    captured: list[tuple[str, dict]] = []
+
+    def fake_graphql(query: str, variables: dict | None = None):
+        captured.append((query, variables or {}))
+        return {"inventorySetQuantities": {"inventoryAdjustmentGroup": {"changes": []}, "userErrors": []}}
+
+    with patch.object(client, "graphql", side_effect=fake_graphql):
+        res = client.set_inventory_quantities(
+            [
+                {
+                    "inventoryItemId": "gid://shopify/InventoryItem/1",
+                    "locationId": "gid://shopify/Location/3314692",
+                    "quantity": 4,
+                    "changeFromQuantity": 5,
+                }
+            ],
+            idempotency_key="fixed-key-123",
+        )
+
+    assert res["userErrors"] == []
+    assert len(captured) == 1
+    query, vars_ = captured[0]
+    assert "@idempotent(key: $idempotencyKey)" in query
+    assert "quantityAfterChange" in query
+    assert "quantityAfter\n" not in query
+    assert vars_["idempotencyKey"] == "fixed-key-123"
+    assert vars_["input"]["quantities"][0]["changeFromQuantity"] == 5
+    client.close()
+
+
+def test_log_transfer_moves_stock_and_excludes_in_transit_from_home_avail(tmp_path: Path):
+    db_path = _seed_temp_db(tmp_path)
+
+    silislick_ledger.cmd_log_transfer(
+        db_path,
+        canonical_sku="STK-BLK-4",
+        qty=7,
+        to_pool="walmart_wfs_inbound",
+        source_ref="6458364WFB",
+    )
+
+    with silislick_ledger.connect_db(db_path) as conn:
+        snap = ops_db.compute_allocation_snapshot(conn)
+        txs = conn.execute(
+            "SELECT pool_name, delta_qty, source_ref FROM inventory_transactions WHERE source_ref = ? ORDER BY id",
+            ("6458364WFB",),
+        ).fetchall()
+        in_transit = conn.execute(
+            "SELECT qty FROM stock_pools WHERE canonical_sku = ? AND pool_name = 'walmart_wfs_inbound' AND disposition = 'in_transit'",
+            ("STK-BLK-4",),
+        ).fetchone()
+        # Verify blade+handle variant naming distinguishes Full Black Blade vs Rainbow Blade
+        assert "Full Black Blade" in snap["STK-FBLK-4"]["product_name"]
+        assert "Rainbow Blade" in snap["STK-BLK-4"]["product_name"]
+        assert "Full Black Blade" in snap["SS-FBLK-BLK"]["product_name"]
+        assert "Rainbow Blade" in snap["SS-BLK-BLK"]["product_name"]
+        assert ops_db.resolve_canonical_sku(conn, platform_sku="STK-BLKBLK-4") == ("STK-FBLK-4", 1)
+        assert ops_db.resolve_canonical_sku(conn, platform_sku="37533182370749") == ("SS-FBLK-BLK", 1)
+
+    assert snap["STK-BLK-4"]["home_clean"] == 11
+    assert snap["STK-BLK-4"]["effective_home_avail"] == 11
+    assert in_transit["qty"] == 7
+    assert [(r["pool_name"], r["delta_qty"], r["source_ref"]) for r in txs] == [
+        ("home_closet", -7, "6458364WFB"),
+        ("walmart_wfs_inbound", 7, "6458364WFB"),
+    ]
+
+    with pytest.raises(ValueError, match="Insufficient stock"):
+        silislick_ledger.cmd_log_transfer(
+            db_path,
+            canonical_sku="STK-BLK-4",
+            qty=99,
+            to_pool="walmart_wfs_inbound",
+            source_ref="6458364WFB",
+        )
+
+
+def test_two_tier_inventory_model_separates_hard_oversells_from_hackensack_notices(tmp_path: Path):
+    db_path = _seed_temp_db(tmp_path)
+    env_path = _write_dummy_env(tmp_path)
+    plans_dir = tmp_path / "plans"
+
+    with silislick_ledger.connect_db(db_path) as conn:
+        snap = ops_db.compute_allocation_snapshot(conn)
+
+    # Verify Home-only values stay intact while Home+NJ totals compute accurately
+    assert snap["R5-RED"]["effective_home_avail"] == 11
+    assert snap["R5-RED"]["effective_total_avail"] == 1601
+    assert snap["SS-BLK-BLK"]["effective_home_avail"] == 29
+    assert snap["SS-BLK-BLK"]["effective_total_avail"] == 348  # 118 prebuilt + min(1331, 230, 1830)
+    assert snap["DAM-SAN-HAM"]["effective_home_avail"] == 4
+    assert snap["DAM-SAN-HAM"]["effective_total_avail"] == 4
+
+    with (
+        patch.object(silislick_xray.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
+        patch.object(silislick_xray.ShopifyClient, "from_env", return_value=_FakeShopifyClient()),
+        patch.object(silislick_sync.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
+        patch.object(silislick_sync.ShopifyClient, "from_env", return_value=_FakeShopifyClient()),
+    ):
+        report = silislick_xray.run_xray(db_path, env_path, json_out=tmp_path / "xray.json")
+        cc = report["crosscheck"]
+
+        hard_skus = {(o["platform"], o["platform_sku"]) for o in cc["oversells"]}
+        pickup_skus = {(p["platform"], p["platform_sku"]) for p in cc["hackensack_pickup_notices"]}
+
+        assert hard_skus == {("walmart", "ced_10479236292"), ("shopify", "XB-63AG-JXR4")}
+        assert pickup_skus == {("walmart", "RAIN5-RED"), ("shopify", "P7-FHA8-YCXU")}
+
+        # Default cap_scope="total" caps only hard oversells / inactive phantoms
+        _, total_plan = silislick_sync.create_dry_run_plan(
+            "oversell_caps", db_path=db_path, env_path=env_path, plans_dir=plans_dir
+        )
+        assert total_plan["cap_scope"] == "total"
+        total_ops = {(o["platform"], o["platform_sku"]): o["after"] for o in total_plan["operations"]}
+        assert total_ops == {
+            ("walmart", "ced_10479236292"): {"sf_avail_qty": 0},
+            ("shopify", "XB-63AG-JXR4"): {"loc_avail_qty": 4},
+        }
+
+        # Opt-in cap_scope="home" also trims NJ-backed active listings down to Home Closet
+        _, home_plan = silislick_sync.create_dry_run_plan(
+            "oversell_caps", db_path=db_path, env_path=env_path, plans_dir=plans_dir, cap_scope="home"
+        )
+        assert home_plan["cap_scope"] == "home"
+        home_ops = {(o["platform"], o["platform_sku"]): o["after"] for o in home_plan["operations"]}
+        assert home_ops == {
+            ("walmart", "ced_10479236292"): {"sf_avail_qty": 0},
+            ("walmart", "RAIN5-RED"): {"sf_avail_qty": 11},
+            ("shopify", "XB-63AG-JXR4"): {"loc_avail_qty": 4},
+            ("shopify", "P7-FHA8-YCXU"): {"loc_avail_qty": 11},
+        }

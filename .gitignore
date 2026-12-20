@@ -74,10 +74,11 @@ src/nexus/hitl.db
 # Global logs
 logs/
 
-# SiliSlick runtime plans, DB backups, review packets, and operational logs (gitignored)
+# SiliSlick runtime plans, DB backups, review packets, labels, and operational logs (gitignored)
 silislick/plans/
 silislick/backups/
 silislick/reviews/
+silislick/labels/
 silislick/logs/
 
 __pycache__/

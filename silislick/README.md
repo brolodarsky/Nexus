@@ -7,7 +7,7 @@ Automated, human-approved inventory, pricing, and storefront health toolkit for 
 ## Safe 4-Stage Workflow (Zero Unattended Live Writes)
 
 1. **Read-Only X-Ray (`silislick_xray.py`)**
-   Pulls live listings, stock, prices, orders, returns, and blog content from Walmart and Shopify, compares them against verified physical stock (`home_closet`) and Starter Set Bills of Materials (`product_bom`) in `silislick.db`, and flags oversells, pricing gaps, and spam.
+   Pulls live listings, stock, prices, orders, returns, and blog content from Walmart and Shopify, compares them against the **2-tier inventory model** (`Home + Hackensack` total clean stock for hard oversells vs. `Home Closet` alone for soft `P2` pickup notices, plus Starter Set Bills of Materials `product_bom`) in `silislick.db`, and flags oversells, pricing gaps, and spam.
 2. **Staged `--dry-run` Plans (`silislick_sync.py --dry-run`)**
    Computes exact before $\rightarrow$ after diffs and saves a JSON plan in `silislick/plans/` while enforcing automated guardrails (never price below `COGS + estimated fees` without `--allow-loss`; never zero/deactivate `>5` items without `--confirm-batch`).
 3. **Human Visual Review Packet (`silislick_review.py`)**
@@ -23,15 +23,16 @@ Automated, human-approved inventory, pricing, and storefront health toolkit for 
 | :--- | :--- |
 | `silislick.db` | Local SQLite WAL master ledger (`products`, `stock_pools`, `product_bom`, `sku_crosswalk`, `channel_listings`, `sync_runs`, `mutation_audit`, `alert_events`, `api_credentials_meta`, `channel_orders`, `channel_returns`). Gitignored. |
 | `.env` / `.env.example` | Isolated SiliSlick business API credentials (`.env` is gitignored; never commit or print secrets). |
-| `silislick_ledger.py` | Layer A physical inventory CLI (`init`, `summary`, `drift`, `restock-plan`, `log-return`, `promote-return`, `kit`). |
+| `silislick_ledger.py` | Layer A physical inventory CLI (`init`, `summary`, `drift`, `restock-plan`, `log-return`, `promote-return`, `kit`, `log-transfer`). |
 | `ops_db.py` | Shared ops schema migration, deterministic SKU/UPC crosswalk, `Protocol §1.3` allocation/BOM math, deduplicated alerts, and SQLite online backup retention. |
 | `clients/common.py` | Secret-safe `.env` loader (`dotenv_values`), `429`/`5xx` `Retry-After` jittered backoff, and `401`/`403` single-refresh circuit breaker. |
 | `clients/walmart.py` | Official Walmart Marketplace API v3 OAuth client (`15m` in-memory token). |
 | `clients/shopify.py` | Official Shopify Admin GraphQL `2026-10` Dev Dashboard client (`24h` in-memory token). |
 | `silislick_xray.py` | Strictly read-only live audit across Walmart + Shopify updating `silislick.db` and `silislick/logs/latest_xray.json`. |
 | `silislick_sync.py` | HITL `--dry-run` $\rightarrow$ `--apply --approve` $\rightarrow$ `--rollback` mutation engine. |
+| `silislick_wfs.py` | End-to-end Walmart WFS inbound CLI (`status`, `preview`, `create-shipment`, `box-label`, `quote`, `buy-label`). |
 | `silislick_review.py` | Generates Print-to-PDF HTML+CSS and Markdown review packets in `silislick/reviews/` from live X-Ray + staged plans. |
-| `plans/`, `backups/`, `reviews/`, `logs/` | Runtime artifacts (all gitignored). |
+| `plans/`, `backups/`, `reviews/`, `labels/`, `logs/` | Runtime artifacts and downloaded PDF labels (all gitignored). |
 
 ---
 
@@ -61,8 +62,40 @@ Automated, human-approved inventory, pricing, and storefront health toolkit for 
 .venv\Scripts\python.exe silislick\silislick_sync.py --rollback silislick\backups\<pre_write_file>.json --approve
 
 # 7. Run unit & guardrail tests (100% mocked HTTP, zero live calls)
-.venv\Scripts\pytest.exe tests\test_silislick_ops.py -v
+.venv\Scripts\pytest.exe tests\test_silislick_ops.py tests\test_silislick_wfs.py -v
 ```
+
+---
+
+## WFS Inbound Workflow (`silislick_wfs.py`)
+
+Configure default return/origin contact fields locally in `silislick/.env` (`WFS_RETURN_*` keys from `.env.example`—never commit personal addresses or phone numbers). Downloaded PDFs are saved to `silislick/labels/` (gitignored).
+
+```powershell
+# 1. Inspect an existing WFS shipment, its SKU lines, and live FedEx rate quote (read-only)
+.venv\Scripts\python.exe silislick\silislick_wfs.py status --shipment-id 6458364WFB
+
+# 2. Preview FC routing from a manifest JSON (read-only)
+.venv\Scripts\python.exe silislick\silislick_wfs.py preview --manifest silislick\plans\wfs_manifest.json
+
+# 3. Stage shipment creation (dry-run by default; add --approve to create live)
+.venv\Scripts\python.exe silislick\silislick_wfs.py create-shipment --manifest silislick\plans\wfs_manifest.json
+.venv\Scripts\python.exe silislick\silislick_wfs.py create-shipment --manifest silislick\plans\wfs_manifest.json --approve
+
+# 4. Download WFS FC receiving box label PDF
+.venv\Scripts\python.exe silislick\silislick_wfs.py box-label --shipment-id 6458364WFB
+
+# 5. Request a read-only FedEx carrier rate quote (repeatable --box LxWxH@WEIGHT)
+.venv\Scripts\python.exe silislick\silislick_wfs.py quote --shipment-id <SHIPMENT_ID> --box 19x13x12@31.2
+
+# 6. Double-gated carrier booking + label PDF (dry-run without --approve; hard --max-cost cap)
+.venv\Scripts\python.exe silislick\silislick_wfs.py buy-label --shipment-id <SHIPMENT_ID> --quote-id <QUOTE_ID> --max-cost 15.00
+.venv\Scripts\python.exe silislick\silislick_wfs.py buy-label --shipment-id <SHIPMENT_ID> --quote-id <QUOTE_ID> --max-cost 15.00 --approve
+```
+
+**Live API Notes:**
+- `GET /v3/token/detail` reports `"fulfillment": "no_access"` on this seller account even though all WFS endpoints return HTTP `200`.
+- Legacy carrier endpoints (`carrier-rate-quotes`, `carrier-rate-quote/confirm`, `carrier-label/{shipmentId}`) are scheduled for Walmart sunset on **Feb 9, 2027**. `silislick_wfs.py` and `WalmartClient` default to Walmart's new WFS Preferred Carrier endpoints (`inbound-shipments-quote`, `v4/fulfillment/inbound-shipments-booking`, `generate-label`), with `--legacy` / `use_legacy=True` kept as an explicit fallback.
 
 ---
 

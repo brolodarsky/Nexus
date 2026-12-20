@@ -38,9 +38,14 @@ MULTIPACK_UPC_MAP: dict[str, tuple[str, int]] = {
     "852684998452": ("DAM-ETCHED-5PC", 1),
 }
 
-# Explicit SKU alias map bridging Shopify/Walmart historical SKU strings to canonical_sku
+# Explicit SKU alias map bridging Shopify/Walmart/Temu historical SKU strings to canonical_sku.
+# Blade+handle convention: `STK-BLKBLK-*` -> `STK-FBLK-*` (full black blade + black handle) vs.
+# `STK-BLK-*` (rainbow blade + black handle); `SS-FBLK-BLK` (full black blade + black handle) vs.
+# `SS-BLK-BLK` (rainbow blade + black handle). Same rule for `BLU` (rainbow) vs. `FBLU` (full blue).
 EXTRA_SKU_MAP: dict[str, tuple[str, int]] = {
     **ledger.WALMART_SKU_MAP,
+    "37533182370749": ("SS-FBLK-BLK", 1),
+    "35456565694973": ("SS-FBLK-BLK", 1),
     "9Y-M81U-ERJM": ("R5-BLK", 1),
     "B5-RBZY-1XTA": ("R5-GRN", 1),
     "P7-FHA8-YCXU": ("R5-RED", 1),
@@ -339,20 +344,32 @@ def compute_allocation_snapshot(conn: sqlite3.Connection) -> dict[str, dict[str,
             "home_clean": home_clean,
             "home_quarantine": home_quar,
             "nj_clean": nj_clean,
+            "total_clean": home_clean + nj_clean,
             "prebuilt_home": home_clean,
             "buildable_home": 0,
+            "buildable_total": 0,
             "effective_home_avail": home_clean,
+            "effective_total_avail": home_clean + nj_clean,
             "bom_components": [],
         }
 
     for parent_sku, comps in bom_by_parent.items():
         if parent_sku not in snap:
             continue
-        buildable = min(snap[c]["home_clean"] // max(1, q) for c, q in comps)
-        snap[parent_sku]["buildable_home"] = buildable
-        snap[parent_sku]["effective_home_avail"] = snap[parent_sku]["home_clean"] + buildable
+        buildable_home = min(snap[c]["home_clean"] // max(1, q) for c, q in comps)
+        buildable_total = min((snap[c]["home_clean"] + snap[c]["nj_clean"]) // max(1, q) for c, q in comps)
+        snap[parent_sku]["buildable_home"] = buildable_home
+        snap[parent_sku]["buildable_total"] = buildable_total
+        snap[parent_sku]["effective_home_avail"] = snap[parent_sku]["home_clean"] + buildable_home
+        snap[parent_sku]["effective_total_avail"] = snap[parent_sku]["total_clean"] + buildable_total
         snap[parent_sku]["bom_components"] = [
-            {"component_sku": c, "qty_per_kit": q, "home_clean": snap[c]["home_clean"]} for c, q in comps
+            {
+                "component_sku": c,
+                "qty_per_kit": q,
+                "home_clean": snap[c]["home_clean"],
+                "nj_clean": snap[c]["nj_clean"],
+            }
+            for c, q in comps
         ]
 
     return snap

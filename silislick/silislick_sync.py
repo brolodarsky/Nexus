@@ -471,9 +471,13 @@ def _build_repricing_plan(
 def _build_oversell_cap_plan(
     alloc: dict[str, dict[str, Any]],
     live: dict[str, Any],
+    *,
+    cap_scope: str = "total",
 ) -> list[dict[str, Any]]:
-    """Draft full cross-channel self-fulfilled caps against `home_closet` + `inventoryPolicy=CONTINUE->DENY`."""
+    """Draft cross-channel self-fulfilled caps (`total` = Home+Hackensack default; `home` = Home Closet only) + `CONTINUE->DENY`."""
     ops: list[dict[str, Any]] = []
+    use_home_only = cap_scope == "home"
+    scope_label = "Home Closet" if use_home_only else "Home+Hackensack total"
 
     for wsku, row in sorted(live["walmart"].items()):
         sf_qty = row["sf_avail_qty"]
@@ -489,12 +493,12 @@ def _build_oversell_cap_plan(
             target = 0
             reason = "Zero SF qty on uncataloged legacy Walmart SKU"
         else:
-            eff_home = info["effective_home_avail"]
-            max_offers = eff_home // max(1, mult)
-            target = 0 if eff_home <= 0 else (1 if eff_home <= 3 else max_offers)
+            eff_avail = info["effective_home_avail"] if use_home_only else info["effective_total_avail"]
+            max_offers = eff_avail // max(1, mult)
+            target = 0 if eff_avail <= 0 else (1 if eff_avail <= 3 else max_offers)
             reason = (
-                f"Cap Walmart SF to Home Closet backing ({eff_home} avail / {mult}-pk = {max_offers}; "
-                f"{'low-stock <=3 safety cap' if 0 < eff_home <= 3 else 'BOM+Home cap'})"
+                f"Cap Walmart SF to {scope_label} backing ({eff_avail} avail / {mult}-pk = {max_offers}; "
+                f"{'low-stock <=3 safety cap' if 0 < eff_avail <= 3 else 'BOM+' + scope_label + ' cap'})"
             )
         if sf_qty > target:
             ops.append(
@@ -538,10 +542,10 @@ def _build_oversell_cap_plan(
             target = 0
             reason = f"Zero loc 3314692 phantom qty on {row['status']} / uncataloged Shopify listing"
         else:
-            eff_home = info["effective_home_avail"]
-            max_offers = eff_home // max(1, mult)
-            target = 0 if eff_home <= 0 else (1 if eff_home <= 3 else max_offers)
-            reason = f"Cap Shopify loc 3314692 to Home Closet backing ({eff_home} avail / {mult}-pk)"
+            eff_avail = info["effective_home_avail"] if use_home_only else info["effective_total_avail"]
+            max_offers = eff_avail // max(1, mult)
+            target = 0 if eff_avail <= 0 else (1 if eff_avail <= 3 else max_offers)
+            reason = f"Cap Shopify loc 3314692 to {scope_label} backing ({eff_avail} avail / {mult}-pk)"
         if loc_qty > target:
             ops.append(
                 {
@@ -602,6 +606,7 @@ def create_dry_run_plan(
     db_path: Path = DEFAULT_DB_PATH,
     env_path: Path = DEFAULT_ENV_PATH,
     plans_dir: Path = PLANS_DIR,
+    cap_scope: str = "total",
 ) -> tuple[Path, dict[str, Any]]:
     """Generate and persist a `--dry-run` plan JSON and record `dry_run_staged` in `mutation_audit`."""
     need_wm = action in ("non_kittable_zero", "repricing", "oversell_caps")
@@ -622,7 +627,7 @@ def create_dry_run_plan(
         elif action == "repricing":
             ops, loss_violations = _build_repricing_plan(alloc, live)
         elif action == "oversell_caps":
-            ops = _build_oversell_cap_plan(alloc, live)
+            ops = _build_oversell_cap_plan(alloc, live, cap_scope=cap_scope)
         elif action == "shopify_blog_quarantine":
             ops = _build_shopify_blog_quarantine_plan(live)
         else:
@@ -640,6 +645,7 @@ def create_dry_run_plan(
         plan = {
             "plan_id": plan_path.stem,
             "action": action,
+            "cap_scope": cap_scope,
             "dry_run": True,
             "created_at": now,
             "db_path": str(db_path),
@@ -975,6 +981,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--approve", action="store_true", help="Explicit human approval gate required by --apply")
     parser.add_argument("--confirm-batch", action="store_true", help="Required if >5 items are zeroed/unpublished")
     parser.add_argument("--allow-loss", action="store_true", help="Override COGS+fees loss-floor guardrail")
+    parser.add_argument(
+        "--home-only",
+        action="store_true",
+        help="Cap oversell_caps strictly to Home Closet instead of default Home+Hackensack total",
+    )
     parser.add_argument("--approved-by", default="Bill")
     return parser
 
@@ -984,7 +995,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         if not args.action:
             raise SystemExit("--action is required with --dry-run")
-        plan_path, plan = create_dry_run_plan(args.action, db_path=args.db, env_path=args.env)
+        cap_scope = "home" if args.home_only else "total"
+        plan_path, plan = create_dry_run_plan(args.action, db_path=args.db, env_path=args.env, cap_scope=cap_scope)
         print_plan_preview(plan_path, plan)
         return 0
 

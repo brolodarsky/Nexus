@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from typing import Any
 
 import httpx
@@ -402,18 +403,19 @@ class ShopifyClient:
         *,
         reason: str = "correction",
         name: str = "available",
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         """Set inventory quantities via `inventorySetQuantities` (requires `write_inventory` scope)."""
         mutation = """
-        mutation InventorySetQuantities($input: InventorySetQuantitiesInput!) {
-          inventorySetQuantities(input: $input) {
+        mutation InventorySetQuantities($input: InventorySetQuantitiesInput!, $idempotencyKey: String!) {
+          inventorySetQuantities(input: $input) @idempotent(key: $idempotencyKey) {
             inventoryAdjustmentGroup {
               createdAt
               reason
               changes {
                 name
                 delta
-                quantityAfter
+                quantityAfterChange
               }
             }
             userErrors {
@@ -427,11 +429,12 @@ class ShopifyClient:
         data = self.graphql(
             mutation,
             {
+                "idempotencyKey": idempotency_key or str(uuid.uuid4()),
                 "input": {
                     "name": name,
                     "reason": reason,
                     "quantities": quantities,
-                }
+                },
             },
         )["inventorySetQuantities"]
         if data.get("userErrors"):

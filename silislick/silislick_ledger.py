@@ -45,37 +45,37 @@ EXPORTS_DIR = (
 #                nj_boxes, old_catalog_home_qty, verified_home_qty, is_approx, notes)
 PRODUCTS_SEED: list[tuple[Any, ...]] = [
     # --- 1. Rainbow 5 (5-Pc Kitchen Knife Sets) ---
-    ("R5-BLK", "Rainbow 5", "Rainbow 5 Black", "707129312525", "B07TZ9JCCG", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 44.0, 0, 11, 0, ""),
+    ("R5-BLK", "Rainbow 5", "Rainbow 5 Black (Rainbow Blade + Black Handle)", "707129312525", "B07TZ9JCCG", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 44.0, 0, 11, 0, ""),
     ("R5-GRN", "Rainbow 5", "Rainbow 5 Green", "820103141048", "B00PTRJZBE", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 56.0, 0, 7, 0, "Requires X000P1KLS1 FNSKU sticker for FBA"),
     ("R5-RED", "Rainbow 5", "Rainbow 5 Red", "8526849984766", "B012UHOELQ", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 53.0, 0, 11, 0, "Requires X000TTLCK5 FNSKU sticker for FBA"),
-    ("R5-BLU", "Rainbow 5", "Rainbow 5 Blue", "680044622019", "B08YBX3324", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 11.0, 0, 3, 0, ""),
-    ("R5-FBLK", "Rainbow 5", "Rainbow 5 Full Black", "680044620251", "B09N22RJH6", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 5.0, 0, 9, 0, ""),
-    ("R5-FBLU", "Rainbow 5", "Rainbow 5 Full Blue", "680044620268", "B09N23CR1X", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 5.0, 0, 8, 0, ""),
+    ("R5-BLU", "Rainbow 5", "Rainbow 5 Blue (Rainbow Blade + Blue Handle)", "680044622019", "B08YBX3324", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 11.0, 0, 3, 0, ""),
+    ("R5-FBLK", "Rainbow 5", "Rainbow 5 Full Black (Full Black Blade + Black Handle)", "680044620251", "B09N22RJH6", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 5.0, 0, 9, 0, ""),
+    ("R5-FBLU", "Rainbow 5", "Rainbow 5 Full Blue (Full Blue Blade + Blue Handle)", "680044620268", "B09N23CR1X", 5.00, 6, 30, 1.25, "23.0x15.0x9.0", 42.0, 5.0, 0, 8, 0, ""),
     # --- 2. Starter Sets (5-Pc Knife Set + Magnetic Rack) ---
-    ("SS-BLK-BLK", "Starter Sets", "SS Black Handle + Black Rack", "680044620169", "B07YNYF3NR", 7.95, 5, 20, 2.00, "17.0x14.0x10.0", 41.0, 5.0, 0, 18, 0, "Urgent FBA restock (Rec 12, 0 FBA)"),
+    ("SS-BLK-BLK", "Starter Sets", "SS Black Handle + Black Rack (Rainbow Blade)", "680044620169", "B07YNYF3NR", 7.95, 5, 20, 2.00, "17.0x14.0x10.0", 41.0, 5.0, 0, 18, 0, "Urgent FBA restock (Rec 12, 0 FBA)"),
     ("SS-RED-RED", "Starter Sets", "SS Red Handle + Red Rack", "680044620145", "B07MNTKB9T", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 49, 4, 0, "Confirmed 4 clean sellable units on 2026-12-15 (down from 49 unverified removal count)"),
-    ("SS-BLK-RED", "Starter Sets", "SS Black Handle + Red Rack", "707129312617", "B07YNVPTS3", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, ""),
+    ("SS-BLK-RED", "Starter Sets", "SS Black Handle + Red Rack (Rainbow Blade)", "707129312617", "B07YNVPTS3", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, ""),
     ("SS-RED-BLK", "Starter Sets", "SS Red Handle + Black Rack", "680044620152", "B07MGZ6PCJ", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, ""),
     ("SS-GRN-BLK", "Starter Sets", "SS Green Handle + Black Rack", "680044620138", "B07MNM2D3N", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, ""),
     ("SS-GRN-RED", "Starter Sets", "SS Green Handle + Red Rack", "680044620121", "B07MNJVZ2N", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, ""),
-    ("SS-BLU-BLK", "Starter Sets", "SS Blue Handle + Black Rack", "680044620206", "B095Z6KZ9Z", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, ""),
-    ("SS-FBLK-BLK", "Starter Sets", "SS Full Black + Black Rack", "680044620459", "B0BZGR9C52", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, "11 units live at FBA"),
-    ("SS-FBLK-RED", "Starter Sets", "SS Full Black + Red Rack", "680044620466", "B0BZGSBM64", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, "9 units live at FBA"),
-    ("SS-FBLU-BLK", "Starter Sets", "SS Full Blue + Black Rack", "680044620435", "B0BZGX4B6D", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, ""),
-    ("SS-FBLU-RED", "Starter Sets", "SS Full Blue + Red Rack", "680044620442", "B0BZGV198B", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, "1 unit live at FBA"),
+    ("SS-BLU-BLK", "Starter Sets", "SS Blue Handle + Black Rack (Rainbow Blade)", "680044620206", "B095Z6KZ9Z", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, ""),
+    ("SS-FBLK-BLK", "Starter Sets", "SS Full Black + Black Rack (Full Black Blade + Black Handle)", "680044620459", "B0BZGR9C52", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, "11 units live at FBA"),
+    ("SS-FBLK-RED", "Starter Sets", "SS Full Black + Red Rack (Full Black Blade + Black Handle)", "680044620466", "B0BZGSBM64", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, "9 units live at FBA"),
+    ("SS-FBLU-BLK", "Starter Sets", "SS Full Blue + Black Rack (Full Blue Blade + Blue Handle)", "680044620435", "B0BZGX4B6D", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, ""),
+    ("SS-FBLU-RED", "Starter Sets", "SS Full Blue + Red Rack (Full Blue Blade + Blue Handle)", "680044620442", "B0BZGV198B", 7.95, 5, 20, 2.00, "23.0x15.0x9.0", 42.0, 0.0, 0, 0, 0, "1 unit live at FBA"),
     # --- 3. Steak Knife Sets (4-Pack & 6-Pack) ---
-    ("STK-BLK-4", "Steak Sets", "STK Black 4-Pk", "680044621975", "B08YC6H1PS", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 4.0, 0, 18, 0, ""),
-    ("STK-BLK-6", "Steak Sets", "STK Black 6-Pk", "680044621982", "B08YC2WQ6S", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 0.5, 0, 8, 0, ""),
+    ("STK-BLK-4", "Steak Sets", "STK Black 4-Pk (Rainbow Blade + Black Handle)", "680044621975", "B08YC6H1PS", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 4.0, 0, 18, 0, ""),
+    ("STK-BLK-6", "Steak Sets", "STK Black 6-Pk (Rainbow Blade + Black Handle)", "680044621982", "B08YC2WQ6S", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 0.5, 0, 8, 0, ""),
     ("STK-RED-4", "Steak Sets", "STK Red 4-Pk", "680044621999", "B08YBSPFPS", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 7.0, 2, 18, 0, ""),
     ("STK-RED-6", "Steak Sets", "STK Red 6-Pk", "680044622002", "B08YC357SK", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 7.0, 50, 40, 0, ""),
-    ("STK-BLU-4", "Steak Sets", "STK Blue 4-Pk", "680044620213", "B09DKFJQTB", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 4.5, 0, 11, 0, ""),
-    ("STK-BLU-6", "Steak Sets", "STK Blue 6-Pk", "680044620220", "B09DK2T1CX", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 3.5, 0, 10, 0, ""),
+    ("STK-BLU-4", "Steak Sets", "STK Blue 4-Pk (Rainbow Blade + Blue Handle)", "680044620213", "B09DKFJQTB", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 4.5, 0, 11, 0, ""),
+    ("STK-BLU-6", "Steak Sets", "STK Blue 6-Pk (Rainbow Blade + Blue Handle)", "680044620220", "B09DK2T1CX", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 3.5, 0, 10, 0, ""),
     ("STK-GRN-4", "Steak Sets", "STK Green 4-Pk", "680044620237", "B09KW49818", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 0.0, 0, 0, 0, "Confirmed SOLD OUT physically (0); Walmart YTD lost -$7.65 @ $10"),
     ("STK-GRN-6", "Steak Sets", "STK Green 6-Pk", "680044620244", "B09KWQWJ2M", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 2.0, 0, 20, 1, "Approximate home closet count ('appr 20' on 2026-12-15 sheet)"),
-    ("STK-FBLK-4", "Steak Sets", "STK Full Black 4-Pk", "680044620275", "B09N8T9FMN", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 3.0, 0, 5, 0, ""),
-    ("STK-FBLK-6", "Steak Sets", "STK Full Black 6-Pk", "680044620299", "B09N8RG5BF", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 3.5, 0, 6, 0, ""),
-    ("STK-FBLU-4", "Steak Sets", "STK Full Blue 4-Pk", "680044620282", "B09N8V1H97", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 4.5, 0, 4, 0, ""),
-    ("STK-FBLU-6", "Steak Sets", "STK Full Blue 6-Pk", "680044620305", "B09N8PPGWT", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 4.5, 0, 15, 0, ""),
+    ("STK-FBLK-4", "Steak Sets", "STK Full Black 4-Pk (Full Black Blade + Black Handle)", "680044620275", "B09N8T9FMN", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 3.0, 0, 5, 0, ""),
+    ("STK-FBLK-6", "Steak Sets", "STK Full Black 6-Pk (Full Black Blade + Black Handle)", "680044620299", "B09N8RG5BF", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 3.5, 0, 6, 0, ""),
+    ("STK-FBLU-4", "Steak Sets", "STK Full Blue 4-Pk (Full Blue Blade + Blue Handle)", "680044620282", "B09N8V1H97", 4.25, 15, 30, 0.70, "13.0x12.5x11.0", 21.5, 4.5, 0, 4, 0, ""),
+    ("STK-FBLU-6", "Steak Sets", "STK Full Blue 6-Pk (Full Blue Blade + Blue Handle)", "680044620305", "B09N8PPGWT", 5.95, 15, 30, 1.00, "18.0x12.5x11.0", 31.5, 4.5, 0, 15, 0, ""),
     # --- 4. 12" Magnetic Knife Bars ---
     ("MR-BLK-1", "Magnetic Bars", '12" Magnetic Bar — Black', "707129312495", "B074WNB6Q5", 1.95, 25, 50, 0.75, "13.0x9.0x9.0", 30.0, 3.0, 0, 80, 0, "0 FBA available; 15.76% historical conversion"),
     ("MR-RED-1", "Magnetic Bars", '12" Magnetic Bar — Red', "8526849984452", "B0116ALQ3M", 1.95, 25, 50, 0.75, "13.0x9.0x9.0", 30.0, 9.0, 0, 65, 0, "0 FBA available"),
@@ -700,6 +700,15 @@ def cmd_summary(db_path: Path) -> None:
         fba_total = conn.execute(
             "SELECT COALESCE(SUM(listed_qty), 0) FROM channel_listings WHERE platform = 'amazon_fba'"
         ).fetchone()[0]
+        in_transit_rows = conn.execute(
+            """
+            SELECT pool_name, SUM(qty) AS qty
+            FROM stock_pools
+            WHERE disposition = 'in_transit' AND qty > 0
+            GROUP BY pool_name
+            ORDER BY pool_name
+            """
+        ).fetchall()
 
     print(f"{'Family':15} | {'NJ':>6} | {'Home':>5} | {'Quar':>4} | {'Total Phys':>10} | {'Home COGS':>10} | {'Total COGS':>11}")
     print("-" * 78)
@@ -722,6 +731,9 @@ def cmd_summary(db_path: Path) -> None:
         f"{tot_phys:10d} | ${tot_hm_cogs:9.2f} | ${tot_cogs:10.2f}"
     )
     print(f"Live Amazon FBA New Available Units (2026-12-13 snapshot): {fba_total}")
+    if in_transit_rows:
+        summary_str = ", ".join(f"{r['pool_name']}={r['qty']} units" for r in in_transit_rows)
+        print(f"In-Transit Outbound Pools: {summary_str}")
 
 
 def get_buildable_at_home_map(conn: sqlite3.Connection) -> dict[str, tuple[int, str]]:
@@ -1164,6 +1176,125 @@ def cmd_promote_return(
     print(f"Promoted {qty} {canonical_sku} from quarantine ({q_old}->{q_new}) to clean home_closet ({h_old}->{h_new})")
 
 
+def cmd_log_transfer(
+    db_path: Path,
+    *,
+    canonical_sku: str,
+    qty: int,
+    from_pool: str = "home_closet",
+    from_disposition: str = "sellable_clean",
+    from_label_state: str = "factory_upc",
+    to_pool: str = "walmart_wfs_inbound",
+    to_disposition: str = "in_transit",
+    to_label_state: str = "walmart_wfs_box",
+    reason: str = "Outbound shipment / pool transfer",
+    actor: str = "Bill & Leonard",
+    source_ref: str = "",
+    notes: str = "",
+) -> None:
+    """Atomically transfer `qty` units between stock pools (e.g., `home_closet` -> `walmart_wfs_inbound`)."""
+    if qty <= 0:
+        raise ValueError("--qty must be positive")
+    now = utc_now_iso()
+    with connect_db(db_path) as conn:
+        exists = conn.execute("SELECT 1 FROM products WHERE canonical_sku = ?", (canonical_sku,)).fetchone()
+        if not exists:
+            raise ValueError(f"Unknown canonical_sku: {canonical_sku}")
+
+        src_row = conn.execute(
+            """
+            SELECT qty FROM stock_pools
+            WHERE canonical_sku = ? AND pool_name = ?
+              AND disposition = ? AND label_state = ?
+            """,
+            (canonical_sku, from_pool, from_disposition, from_label_state),
+        ).fetchone()
+        src_old = src_row["qty"] if src_row else 0
+        if src_old < qty:
+            raise ValueError(
+                f"Insufficient stock for {canonical_sku} in {from_pool} "
+                f"({from_disposition}/{from_label_state}): have {src_old}, need {qty}"
+            )
+
+        dst_row = conn.execute(
+            """
+            SELECT qty FROM stock_pools
+            WHERE canonical_sku = ? AND pool_name = ?
+              AND disposition = ? AND label_state = ?
+            """,
+            (canonical_sku, to_pool, to_disposition, to_label_state),
+        ).fetchone()
+        dst_old = dst_row["qty"] if dst_row else 0
+
+        src_new = src_old - qty
+        dst_new = dst_old + qty
+
+        conn.execute(
+            """
+            UPDATE stock_pools SET qty = ?, updated_at = ?
+            WHERE canonical_sku = ? AND pool_name = ?
+              AND disposition = ? AND label_state = ?
+            """,
+            (src_new, now, canonical_sku, from_pool, from_disposition, from_label_state),
+        )
+        conn.execute(
+            """
+            INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
+            VALUES (?, ?, ?, ?, ?, 0, ?, ?)
+            ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
+                qty = excluded.qty,
+                updated_at = excluded.updated_at,
+                notes = excluded.notes
+            """,
+            (canonical_sku, to_pool, to_disposition, to_label_state, dst_new, now, notes or reason),
+        )
+        conn.execute(
+            """
+            INSERT INTO inventory_transactions (
+                canonical_sku, pool_name, disposition, label_state,
+                old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                canonical_sku,
+                from_pool,
+                from_disposition,
+                from_label_state,
+                src_old,
+                src_new,
+                -qty,
+                f"{reason} -> {to_pool}",
+                actor,
+                source_ref,
+                now,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO inventory_transactions (
+                canonical_sku, pool_name, disposition, label_state,
+                old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                canonical_sku,
+                to_pool,
+                to_disposition,
+                to_label_state,
+                dst_old,
+                dst_new,
+                qty,
+                f"{reason} <- {from_pool}",
+                actor,
+                source_ref,
+                now,
+            ),
+        )
+    print(f"Transferred {qty} {canonical_sku}: {from_pool} ({src_old}->{src_new}) -> {to_pool} ({dst_old}->{dst_new})")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for `silislick_ledger.py`."""
     parser = argparse.ArgumentParser(description="SiliSlick SQLite Master Inventory Ledger CLI")
@@ -1195,6 +1326,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_kit.add_argument("--qty", required=True, type=int, help="Number of Starter Sets to kit")
     p_kit.add_argument("--actor", default="Leonard")
     p_kit.add_argument("--notes", default="")
+
+    p_tr = sub.add_parser("log-transfer", help="Atomically transfer stock between pools (e.g., outbound WFS/FBA shipment)")
+    p_tr.add_argument("--sku", required=True, help="Canonical SKU")
+    p_tr.add_argument("--qty", required=True, type=int, help="Unit count to transfer")
+    p_tr.add_argument("--from-pool", default="home_closet")
+    p_tr.add_argument("--from-disposition", default="sellable_clean")
+    p_tr.add_argument("--from-label-state", default="factory_upc")
+    p_tr.add_argument("--to-pool", default="walmart_wfs_inbound")
+    p_tr.add_argument("--to-disposition", default="in_transit")
+    p_tr.add_argument("--to-label-state", default="walmart_wfs_box")
+    p_tr.add_argument("--reason", default="Outbound shipment / pool transfer")
+    p_tr.add_argument("--actor", default="Bill & Leonard")
+    p_tr.add_argument("--source-ref", default="")
+    p_tr.add_argument("--notes", default="")
     return parser
 
 
@@ -1234,6 +1379,22 @@ def main(argv: Optional[list[str]] = None) -> int:
             canonical_sku=args.sku,
             qty=args.qty,
             actor=args.actor,
+            notes=args.notes,
+        )
+    elif args.command == "log-transfer":
+        cmd_log_transfer(
+            args.db,
+            canonical_sku=args.sku,
+            qty=args.qty,
+            from_pool=args.from_pool,
+            from_disposition=args.from_disposition,
+            from_label_state=args.from_label_state,
+            to_pool=args.to_pool,
+            to_disposition=args.to_disposition,
+            to_label_state=args.to_label_state,
+            reason=args.reason,
+            actor=args.actor,
+            source_ref=args.source_ref,
             notes=args.notes,
         )
     return 0

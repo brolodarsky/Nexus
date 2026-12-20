@@ -4,6 +4,31 @@ All notable changes to the `silislick/` inventory, marketplace API, and review-p
 
 ---
 
+## [0.3.3] - 2026-12-19
+### Changed
+- `silislick/ops_db.py`, `silislick/silislick_xray.py`, `silislick/silislick_sync.py`: Implemented the **2-Tier Inventory Model** separating **Hard Oversells** (`listed > Home + Hackensack` total clean physical stock, or inactive/uncataloged phantom qty) from soft **`P2` Hackensack Pickup Notices** (`listed > Home Closet`, fully backed by `Home + Hackensack` via a 15-min pickup). `oversell_caps` now defaults to `Home + Hackensack` total (`cap_scope="total"`); pass `--home-only` to cap strictly to `Home Closet`.
+- `tests/test_silislick_ops.py`: Added `test_two_tier_inventory_model_separates_hard_oversells_from_hackensack_notices` verifying `effective_home_avail` vs. `effective_total_avail`, X-Ray tier separation, and `--home-only` toggle (`8 passed`).
+
+---
+
+## [0.3.2] - 2026-12-19
+### Added
+- `silislick/silislick_ledger.py`: Added atomic `log-transfer` CLI subcommand (`cmd_log_transfer`) to move stock between pools with dual audit entries in `inventory_transactions` (e.g., `home_closet` -> `walmart_wfs_inbound` `in_transit`), and added an `In-Transit Outbound Pools` summary line to `cmd_summary`.
+- `tests/test_silislick_ops.py`: Added `test_log_transfer_moves_stock_and_excludes_in_transit_from_home_avail` verifying pool transfer audit rows, insufficient-stock rejection, exclusion of `in_transit` from `effective_home_avail`, blade+handle variant labels, and SKU alias resolution (`7 passed`).
+
+### Changed
+- `silislick/silislick_ledger.py` & `silislick/ops_db.py`: Updated `PRODUCTS_SEED` product names and `EXTRA_SKU_MAP` aliases to explicitly distinguish blade+handle variants (`STK-BLKBLK-*` / `STK-FBLK-*` full black blade+handle vs. `STK-BLK-*` rainbow blade+black handle; `SS-FBLK-BLK` full black blade+handle vs. `SS-BLK-BLK` rainbow blade+black handle; same for `BLU` vs. `FBLU`), plus Temu numeric aliases `37533182370749` and `35456565694973` -> `SS-FBLK-BLK`.
+
+---
+
+## [0.3.1] - 2026-12-17
+### Fixed
+- `silislick/clients/walmart.py`: Updated `WalmartClient.update_inventory` for multi-node `PUT /v3/inventories/{sku}` to URL-encode `sku` and send the official Walmart v3 `{"inventories": {"nodes": [{"shipNode": ..., "inputQty": {"unit": "EACH", "amount": ...}}]}}` payload.
+- `silislick/clients/shopify.py`: Updated `ShopifyClient.set_inventory_quantities` to match Shopify Admin GraphQL `2026-10` (`@idempotent(key: $idempotencyKey)` directive and `quantityAfterChange` on `InventoryChange`).
+- `tests/test_silislick_ops.py`: Added unit tests covering both the Walmart multi-node `PUT /v3/inventories/{sku}` payload and Shopify `2026-10` `inventorySetQuantities` schema (`6 passed`).
+
+---
+
 ## [0.3.0] - 2026-12-16
 ### Added
 - `silislick/silislick_review.py`: Reusable plain-English **Print-to-PDF HTML+CSS Review Packet** and **Markdown companion** generator reading `silislick.db`, `silislick/logs/latest_xray.json`, and latest staged `silislick/plans/*.json` files so Bill and Leonard can visually review and check off multi-channel changes before any live write.

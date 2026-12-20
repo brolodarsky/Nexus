@@ -638,9 +638,10 @@ def build_crosscheck_report(
     walmart_data: dict[str, Any] | None,
     shopify_data: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Cross-check live Walmart + Shopify snapshots against `silislick.db` physical stock + BOM."""
+    """Cross-check live Walmart + Shopify snapshots against `silislick.db` 2-tier stock (`Home` vs. `Home + Hackensack`)."""
     alloc = compute_allocation_snapshot(conn)
     oversells: list[dict[str, Any]] = []
+    hackensack_pickup_notices: list[dict[str, Any]] = []
     target_flags: list[dict[str, Any]] = []
     starter_bom_rows: list[dict[str, Any]] = []
     continue_policy_risks: list[dict[str, Any]] = []
@@ -667,8 +668,11 @@ def build_crosscheck_report(
             sf_qty = rec["sf_avail_qty"]
             wfs_qty = rec["wfs_avail_qty"]
             eff_home = info["effective_home_avail"] if info else 0
-            max_sf_offers = eff_home // max(1, mult)
-            safe_cap = 0 if eff_home <= 0 else (1 if eff_home <= 3 else max_sf_offers)
+            eff_total = info["effective_total_avail"] if info else 0
+            nj_clean = info["nj_clean"] if info else 0
+            is_active = rec["lifecycle"] == "ACTIVE"
+            max_total_offers = eff_total // max(1, mult)
+            safe_cap = 0 if (not info or not is_active or eff_total <= 0) else (1 if eff_total <= 3 else max_total_offers)
 
             if csku in TARGET_NON_KITTABLE_SKUS or wsku in ("DAMAS-5-WAL", "ced_10479236292", "DAM-CHEF-WAVE", "STK-GRE-4", "DAM-SAN-HAM"):
                 target_flags.append(
@@ -677,7 +681,7 @@ def build_crosscheck_report(
                         "platform_sku": wsku,
                         "canonical_sku": csku,
                         "home_clean": info["home_clean"] if info else 0,
-                        "nj_clean": info["nj_clean"] if info else 0,
+                        "nj_clean": nj_clean,
                         "sf_avail": sf_qty,
                         "wfs_avail": wfs_qty,
                         "price_usd": rec["price_usd"],
@@ -686,7 +690,8 @@ def build_crosscheck_report(
                     }
                 )
 
-            if sf_qty > 0 and (not info or sf_qty * mult > eff_home):
+            exposed = sf_qty * mult
+            if sf_qty > 0 and (not info or not is_active or exposed > eff_total):
                 oversells.append(
                     {
                         "platform": "walmart",
@@ -696,10 +701,28 @@ def build_crosscheck_report(
                         "published_status": rec["published_status"],
                         "listed_qty": sf_qty,
                         "units_per_offer": mult,
-                        "exposed_units": sf_qty * mult,
+                        "exposed_units": exposed,
                         "effective_home_avail": eff_home,
+                        "effective_total_avail": eff_total,
+                        "nj_clean": nj_clean,
                         "recommended_cap": safe_cap,
                         "is_kitted": bool(info["is_kitted_bundle"]) if info else False,
+                    }
+                )
+            elif sf_qty > 0 and info and is_active and exposed > eff_home:
+                hackensack_pickup_notices.append(
+                    {
+                        "platform": "walmart",
+                        "platform_sku": wsku,
+                        "canonical_sku": csku,
+                        "listed_qty": sf_qty,
+                        "units_per_offer": mult,
+                        "exposed_units": exposed,
+                        "effective_home_avail": eff_home,
+                        "effective_total_avail": eff_total,
+                        "nj_clean": nj_clean,
+                        "home_shortfall": exposed - eff_home,
+                        "is_kitted": bool(info["is_kitted_bundle"]),
                     }
                 )
 
@@ -754,8 +777,11 @@ def build_crosscheck_report(
             mult = rec["units_per_offer"]
             loc_qty = rec["primary_loc_qty"]
             eff_home = info["effective_home_avail"] if info else 0
-            max_offers = eff_home // max(1, mult)
-            safe_cap = 0 if eff_home <= 0 else (1 if eff_home <= 3 else max_offers)
+            eff_total = info["effective_total_avail"] if info else 0
+            nj_clean = info["nj_clean"] if info else 0
+            is_active = rec["status"] == "ACTIVE"
+            max_total_offers = eff_total // max(1, mult)
+            safe_cap = 0 if (not info or not is_active or eff_total <= 0) else (1 if eff_total <= 3 else max_total_offers)
 
             if csku in TARGET_NON_KITTABLE_SKUS:
                 target_flags.append(
@@ -764,7 +790,7 @@ def build_crosscheck_report(
                         "platform_sku": ssku,
                         "canonical_sku": csku,
                         "home_clean": info["home_clean"] if info else 0,
-                        "nj_clean": info["nj_clean"] if info else 0,
+                        "nj_clean": nj_clean,
                         "primary_loc_qty": loc_qty,
                         "secondary_loc_qty": rec["secondary_loc_qty"],
                         "price_usd": rec["price_usd"],
@@ -773,7 +799,8 @@ def build_crosscheck_report(
                     }
                 )
 
-            if loc_qty > 0 and (not info or loc_qty * mult > eff_home):
+            exposed = loc_qty * mult
+            if loc_qty > 0 and (not info or not is_active or exposed > eff_total):
                 oversells.append(
                     {
                         "platform": "shopify",
@@ -783,10 +810,28 @@ def build_crosscheck_report(
                         "published_status": rec["inventory_policy"],
                         "listed_qty": loc_qty,
                         "units_per_offer": mult,
-                        "exposed_units": loc_qty * mult,
+                        "exposed_units": exposed,
                         "effective_home_avail": eff_home,
+                        "effective_total_avail": eff_total,
+                        "nj_clean": nj_clean,
                         "recommended_cap": safe_cap,
                         "is_kitted": bool(info["is_kitted_bundle"]) if info else False,
+                    }
+                )
+            elif loc_qty > 0 and info and is_active and exposed > eff_home:
+                hackensack_pickup_notices.append(
+                    {
+                        "platform": "shopify",
+                        "platform_sku": ssku,
+                        "canonical_sku": csku,
+                        "listed_qty": loc_qty,
+                        "units_per_offer": mult,
+                        "exposed_units": exposed,
+                        "effective_home_avail": eff_home,
+                        "effective_total_avail": eff_total,
+                        "nj_clean": nj_clean,
+                        "home_shortfall": exposed - eff_home,
+                        "is_kitted": bool(info["is_kitted_bundle"]),
                     }
                 )
 
@@ -833,6 +878,7 @@ def build_crosscheck_report(
     return {
         "target_flags": target_flags,
         "oversells": oversells,
+        "hackensack_pickup_notices": hackensack_pickup_notices,
         "starter_bom_rows": starter_bom_rows,
         "continue_policy_risks": continue_policy_risks,
         "pricing_flags": pricing_flags,
@@ -868,14 +914,30 @@ def _record_xray_alerts(
             severity=sev,
             platform=ov["platform"],
             target=ov["platform_sku"],
-            condition="oversell_vs_home_closet",
+            condition="oversell_vs_total_physical",
             message=(
                 f"{ov['platform']} {ov['platform_sku']} ({ov['canonical_sku']}) exposes {ov['exposed_units']} units "
-                f"vs {ov['effective_home_avail']} Home Closet (cap -> {ov['recommended_cap']})"
+                f"vs {ov['effective_total_avail']} Total Phys (Home+NJ) [status={ov['lifecycle']}] (cap -> {ov['recommended_cap']})"
             ),
             payload=ov,
         )
         counts[sev] += 1
+
+    for pn in crosscheck.get("hackensack_pickup_notices", []):
+        record_alert(
+            conn,
+            severity="P2",
+            platform=pn["platform"],
+            target=pn["platform_sku"],
+            condition="exceeds_home_closet_nj_backed",
+            message=(
+                f"{pn['platform']} {pn['platform_sku']} ({pn['canonical_sku']}) listed {pn['exposed_units']} "
+                f"> Home Closet {pn['effective_home_avail']} (NJ-backed; Total={pn['effective_total_avail']}; "
+                f"15-min Hackensack pickup covers shortfall of {pn['home_shortfall']})"
+            ),
+            payload=pn,
+        )
+        counts["P2"] += 1
 
     for pf in crosscheck["pricing_flags"]:
         record_alert(
@@ -977,6 +1039,7 @@ def run_xray(
             "shopify_variants": len(shopify_data["listings"]) if shopify_data else 0,
             "shopify_spam_blog_candidates": shopify_data["spam_candidates_count"] if shopify_data else 0,
             "oversells_flagged": len(crosscheck["oversells"]),
+            "hackensack_pickup_notices": len(crosscheck["hackensack_pickup_notices"]),
             "pricing_flags": len(crosscheck["pricing_flags"]),
             "alerts_recorded": alert_counts,
             "errors": errors,
@@ -1055,13 +1118,23 @@ def print_xray_report(report: dict[str, Any]) -> None:
             f"Home={tf['home_clean']:2d} NJ={tf['nj_clean']:2d} | {qty_str:24} | ${tf['price_usd']:6.2f} | {st}"
         )
 
-    print(f"\n=== 2. SELF-FULFILLED OVERSELLS VS HOME CLOSET ({len(cc['oversells'])} flagged) ===")
+    print(f"\n=== 2A. HARD OVERSELLS (Exceeds Home + Hackensack Total Stock) ({len(cc['oversells'])} flagged) ===")
     for ov in sorted(cc["oversells"], key=lambda x: (x["platform"], -x["exposed_units"])):
         ktag = " [BOM-KIT]" if ov["is_kitted"] else ""
         print(
             f"  [{ov['platform']:7}] {ov['platform_sku']:20} ({str(ov['canonical_sku']):14}{ktag}) | "
-            f"Listed={ov['listed_qty']:4d} (x{ov['units_per_offer']}={ov['exposed_units']:4d}) > HomeAvail={ov['effective_home_avail']:2d} "
-            f"-> Cap={ov['recommended_cap']:2d} | {ov['lifecycle']}/{ov['published_status']}"
+            f"Listed={ov['listed_qty']:4d} (x{ov['units_per_offer']}={ov['exposed_units']:4d}) > TotalAvail={ov['effective_total_avail']:4d} "
+            f"(Home={ov['effective_home_avail']:2d}, NJ={ov['nj_clean']:4d}) -> Cap={ov['recommended_cap']:2d} | {ov['lifecycle']}/{ov['published_status']}"
+        )
+
+    notices = cc.get("hackensack_pickup_notices", [])
+    print(f"\n=== 2B. HACKENSACK PICKUP HEADS-UP (Backed by Home + NJ, > Home Closet) ({len(notices)} notices) ===")
+    for pn in sorted(notices, key=lambda x: (x["platform"], -x["home_shortfall"])):
+        ktag = " [BOM-KIT]" if pn["is_kitted"] else ""
+        print(
+            f"  [{pn['platform']:7}] {pn['platform_sku']:20} ({str(pn['canonical_sku']):14}{ktag}) | "
+            f"Listed={pn['listed_qty']:4d} (x{pn['units_per_offer']}={pn['exposed_units']:4d}) > Home={pn['effective_home_avail']:2d} "
+            f"(Shortfall={pn['home_shortfall']:2d}; TotalAvail={pn['effective_total_avail']:4d}, NJ-backed)"
         )
 
     print(f"\n=== 3. SHOPIFY `inventoryPolicy=CONTINUE` ACTIVE RISKS ({len(cc['continue_policy_risks'])}) ===")
