@@ -6,6 +6,7 @@ Prunes aged files from strictly allowlisted scratch/staging directories:
 - `logs/browser_media/`      (read-only Chrome Bridge images/PDFs saved via `save_media=True`)
 - `logs/pdf_work/`           (coordinate-gridded inspection PNGs and fill preview PNGs)
 - `logs/pdf_outputs/`        (filled PDF outputs awaiting review/attachment)
+- `logs/media_audio/`        (extracted `<20 MB` audio files & 1-FPS visual proxies)
 
 Strict safety invariant:
 - Never touches `logs/uploads/` (referenced by persisted `chats.db` messages), SQLite DBs
@@ -35,6 +36,7 @@ MANAGED_CACHE_SUBDIRS: tuple[str, ...] = (
     "browser_media",
     "pdf_work",
     "pdf_outputs",
+    "media_audio",
 )
 
 
@@ -143,7 +145,7 @@ def prune_ephemeral_caches(
                     bucket["retained_files"] += 1
                     bucket["retained_bytes"] += st.st_size
 
-            # Keep the 4 top-level staging directories intact; only prune empty nested child directories.
+            # Keep the 5 top-level staging directories intact; only prune empty nested child directories.
             if current_dir != root:
                 if dry_run:
                     try:

@@ -924,18 +924,18 @@ def modify_file(
     section_heading: Optional[str] = None,
     section_mode: Optional[Literal["append", "replace"]] = None,
 ) -> str:
-    """Surgically patch a Vault note via ONE mutually exclusive mode: `target`/`replacement`, `edits`, or `section_heading`.
+    """Patch a Vault note using ONE mode: `target`/`replacement`, `edits`, or `section_heading`.
 
-    Rejects mixed modes & ambiguous matches; stacks onto pending HITL edits; verifies `[[Wiki-Links]]` and `{{cache:<key>}}`.
+    Rejects mixed modes/ambiguous matches; stacks HITL edits; checks `[[Wiki-Links]]` & `{{cache:<key>}}`.
 
     Args:
-        file_path: Vault-relative path or unique filename.
-        target: Unique contiguous text block to replace (mutually exclusive with `edits` and `section_heading`).
-        replacement: Replacement text (or appended / FULL section body when `section_heading` is set; supports `{{cache:<key>}}`).
-        reasoning: Concise justification for HITL review.
-        edits: Optional list of `{"target": "...", "replacement": "..."}` dicts applied atomically (mutually exclusive with `target`, `replacement`, `section_heading`).
-        section_heading: Optional heading or `'# Parent > ## Child'` path for zero-echo section edits (mutually exclusive with `target` and `edits`; never pass as scoping metadata for `target`).
-        section_mode: Only with `section_heading`: `'append'` (default; appends to section end) or `'replace'` (overwrites ENTIRE section body).
+        file_path: Vault path or unique filename.
+        target: Unique text block to replace.
+        replacement: New text (or section body with `section_heading`; supports `{{cache:<key>}}`).
+        reasoning: HITL review reason.
+        edits: Atomic list of `{"target", "replacement"}` dicts.
+        section_heading: Heading or `'# Parent > ## Child'` path (never pair with `target`/`edits`).
+        section_mode: `'append'` (default) or `'replace'` (full section body).
     """
     from nexus.core.hitl_queue import add_transaction, get_file_mutation_lock, get_pending_for_file
     from nexus.shared_tools.vault_reader import apply_markdown_section_edit, resolve_vault_note_path
@@ -1732,19 +1732,16 @@ def fetch_emails(
     message_ids: Optional[List[str]] = None,
     save_attachments: bool = False,
 ) -> str:
-    """Two-phase Gmail search and selective body hydration across connected accounts.
-
-    Scans `in:inbox` metadata+snippets by default (`include_body=False`), then batch-hydrates full bodies
-    and `cache://email/<id>` captures via `message_ids=[...]`. Follow `[[Protocol - Email Triage]]` on sweeps.
+    """Two-phase Gmail scan & hydration (`cache://email/<id>`). Follow `[[Protocol - Email Triage]]` on sweeps.
 
     Args:
-        count: Max emails to return during scan (default: 10).
-        include_archived: Set True to include non-inbox archived mail (default: False).
-        query: Optional Gmail search syntax (combine terms with `OR`).
-        account: `'all'` (default), `'default'`, or specific account alias/email.
-        include_body: Set True to hydrate up to 20 full bodies immediately (default: False).
-        message_ids: Exact Gmail IDs to batch-hydrate full bodies and `cache://email/<id>` captures.
-        save_attachments: Save raw attachments/inline photos to logs/email_attachments/<id>/ (default: False).
+        count: Max scan emails (default 10).
+        include_archived: Include non-inbox mail.
+        query: Gmail search filter (`OR` terms).
+        account: `'all'`, `'default'`, or alias/email.
+        include_body: Hydrate up to 20 bodies immediately.
+        message_ids: Exact IDs to batch-hydrate.
+        save_attachments: Save attachments to `logs/email_attachments/<id>/`.
     """
     from nexus.shared_tools import gmail_engine
 
@@ -2458,26 +2455,26 @@ def read_browser_tabs(
     text_filter: Optional[str] = None,
     profile: Optional[str] = None,
 ) -> str:
-    """Extract Markdown from live Chrome tabs concurrently (`Promise.all` across `tab_ids`), with optional `selector`/`text_filter` slicing, SPA nav, scrolling, `hover_ref`, `click_ref`, `save_media`, and multi-profile routing to `cache://tab/<slug>`.
+    """Read live Chrome tabs concurrently to `cache://tab/<slug>` with optional slicing, nav, scroll, hover/click, and media capture.
 
-    For sibling URLs, prefer opening them together via `open_browser_tabs` and reading all returned `tab_ids` in one `read_browser_tabs` call instead of sequential `navigate_url` hops.
+    Open sibling URLs together via `open_browser_tabs`, then read all `tab_ids` in one call.
 
     Args:
-        tab_ids: Optional Chrome `tab_id` integers to read concurrently.
-        group_name: Optional Chrome Tab Group title filter.
-        query: Optional title/URL substring filter.
-        active_only: Set True for only the focused tab.
+        tab_ids: Chrome `tab_id` ints to read concurrently.
+        group_name: Tab Group title filter.
+        query: Title/URL substring filter.
+        active_only: Focused tab only.
         max_chars: Max Markdown chars per tab (default: 35000).
-        include_refs: Stamp `ref` handles on form controls, SPA nav/sidebar/tab/pagination/expand controls, and safe GET filter submits (hard-blocks Save/Submit/Publish/Delete/Relist/Appeal/Payment).
-        navigate_url: HTTP(S) URL to navigate a single tab to first.
-        scroll_direction: Scroll `up`, `down`, `top`, or `bottom` before reading.
-        scroll_passes: Viewport scroll passes (`0-10`) before extraction.
-        hover_ref: `ref` handle to hover before clicking/reading (reveals JS flyout submenus or tooltips).
-        click_ref: Non-destructive or safe GET filter `ref` handle to click before reading.
-        save_media: Save visible thread/modal/primary images and read-only PDF/blob documents to `logs/browser_media/`.
-        selector: Optional CSS selector scoping DOM extraction.
-        text_filter: Optional heading/text slice filter applied before truncation.
-        profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
+        include_refs: Stamp `ref` handles on form/SPA nav/expand controls & GET filter submits (blocks destructive actions).
+        navigate_url: HTTP(S) URL to open in a single tab first.
+        scroll_direction: `up`, `down`, `top`, or `bottom`.
+        scroll_passes: Scroll passes (`0-10`).
+        hover_ref: `ref` to hover for JS flyouts/tooltips.
+        click_ref: Non-destructive or safe GET `ref` to click first.
+        save_media: Save thread/modal/primary images & PDFs to `logs/browser_media/`.
+        selector: CSS selector to scope DOM extraction.
+        text_filter: Heading/text slice before truncation.
+        profile: Chrome profile label or `profile_id`.
     """
     from nexus.shared_tools.browser_bridge import format_tab_reads_as_markdown, read_tabs
 
@@ -2835,27 +2832,107 @@ def send_telegram_notification(message: str) -> str:
         return f"Error sending Telegram notification: {exc}"
 
 
-# ── 8. Media Transcription Tool (Gemini File API) ────────────────────────────
+# ── 8. Media Conversion & Transcription Tools (FFmpeg + Gemini File API) ─────
 
-# `file_path: str` relative (to Vault/Project) or absolute path to an audio or video file.
+# `file_path: str` media path, filename, or `"latest"` for newest OBS recording in `~/Videos`.
+# `output_format: str` target format (`"ogg"` default speech Opus, `"mp3"`, `"m4a"`, `"wav"`, `"flac"`, `"copy"`).
+# `max_size_mb: float` per-file MiB cap (default `19.0`, guaranteeing `<20 MB`; `<= 0` disables).
+# `audio_tracks: str` OBS track selector (`"mix"` default, `"first"`, `"0"`, `"1"`, `"0,1"`).
+# `-> str` returns compact Markdown listing probe details, recent OBS recordings, or extracted audio file(s).
+@tool
+def extract_media_audio(
+    file_path: str = "latest",
+    output_format: str = "ogg",
+    max_size_mb: float = 19.0,
+    audio_tracks: str = "mix",
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    trim_silence: bool = False,
+    output_path: Optional[str] = None,
+    probe_only: bool = False,
+    list_recent: bool = False,
+) -> str:
+    """List/probe OBS videos or extract `<20 MB` audio (`logs/media_audio/`).
+
+    Args:
+        file_path: Path or `'latest'` (`~/Videos`).
+        output_format: `ogg`, `mp3`, `m4a`, `wav`, `flac`, `copy`.
+        max_size_mb: Max MiB/file (default 19).
+        audio_tracks: `mix`, `first`, `0`, `1`, `0,1`.
+        start_time: Clip start (`MM:SS`/sec).
+        end_time: Clip end (`MM:SS`/sec).
+        trim_silence: Drop pauses >1.5s.
+        output_path: Output path override.
+        probe_only: Inspect streams only.
+        list_recent: List `~/Videos` recordings.
+    """
+    from nexus.shared_tools.media_engine import (
+        extract_audio,
+        format_extract_result_markdown,
+        format_probe_markdown,
+        list_recent_recordings,
+        probe_media,
+    )
+
+    try:
+        if list_recent:
+            rows = list_recent_recordings(limit=10)
+            if not rows:
+                return "No video recordings found in `~/Videos`."
+            return "\n".join(
+                f"- `{r['name']}` ({r['size_mb']} MB, {r['modified_at']}) — `{r['path']}`"
+                for r in rows
+            )
+        if probe_only:
+            return format_probe_markdown(probe_media(file_path))
+        result = extract_audio(
+            file_path=file_path,
+            output_path=output_path,
+            output_format=output_format,
+            max_size_mb=max_size_mb,
+            audio_tracks=audio_tracks,
+            start_time=start_time,
+            end_time=end_time,
+            trim_silence=trim_silence,
+        )
+        return format_extract_result_markdown(result)
+    except Exception as exc:
+        return f"Error processing media '{file_path}': {exc}"
+
+
+# `file_path: str` relative (to Vault/Project/`~/Videos`), absolute path, or `"latest"` OBS recording.
 # `output_note_path: Optional[str]` optional relative path in Vault to save Markdown transcript note.
 # `include_timestamps: bool` whether to format transcript with [MM:SS] timestamps at speaker turns.
 # `save_to_vault: bool` whether to persist the formatted transcript note into the Obsidian Vault.
-# `-> str` returns the complete verbatim transcript text (never summarized or abridged).
+# `include_visuals: bool` upload a 1-FPS 720p visual proxy and annotate `[Screen: ...]` actions.
+# `audio_tracks: str` OBS audio track selector (`"mix"` default, `"0"`, `"1"`, `"0,1"`).
+# `start_time / end_time: Optional[str]` optional clip bounds (`MM:SS` or seconds).
+# `full_transcript: bool` False (default) returns compact digest + `cache://media/<slug>` + line index when >6000 chars.
+# `-> str` returns compact digest/index or full verbatim transcript.
 @tool
 def transcribe_media(
     file_path: str,
     output_note_path: Optional[str] = None,
     include_timestamps: bool = True,
     save_to_vault: bool = True,
+    include_visuals: bool = False,
+    audio_tracks: str = "mix",
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    full_transcript: bool = False,
 ) -> str:
-    """Transcribe an audio or video file verbatim via Gemini File API and optionally save to Vault.
+    """Transcribe media (or `'latest'` OBS) via Gemini; caches at `cache://media/<slug>`.
 
     Args:
-        file_path: Path to audio/video file (`.mp3`, `.wav`, `.m4a`, `.ogg`, `.mp4`, `.mov`, etc.).
-        output_note_path: Optional Vault-relative path to save transcript (defaults under `0. Inbox/Transcripts/`).
-        include_timestamps: Include `[MM:SS]` timestamps (default: True).
-        save_to_vault: Save formatted Markdown note into Vault (default: True).
+        file_path: Path or `'latest'` (`~/Videos`).
+        output_note_path: Vault path (default `0. Inbox/Transcripts/`).
+        include_timestamps: `[MM:SS]` markers (default True).
+        save_to_vault: Save Vault note (default True).
+        include_visuals: 1-FPS proxy for `[Screen: ...]`.
+        audio_tracks: `mix`, `first`, `0`, `1`, `0,1`.
+        start_time: Clip start (`MM:SS`/sec).
+        end_time: Clip end (`MM:SS`/sec).
+        full_transcript: Inline >6000 chars.
     """
     from nexus.shared_tools.transcribe_media import transcribe_media_file
 
@@ -2865,6 +2942,12 @@ def transcribe_media(
             output_note_path=output_note_path,
             include_timestamps=include_timestamps,
             save_to_vault=save_to_vault,
+            include_visuals=include_visuals,
+            audio_tracks=audio_tracks,
+            start_time=start_time,
+            end_time=end_time,
+            include_digest=True,
+            max_inline_chars=None if full_transcript else 6000,
         )
     except Exception as exc:
         return f"Error transcribing media file '{file_path}': {exc}"

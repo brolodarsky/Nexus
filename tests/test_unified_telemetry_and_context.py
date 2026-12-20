@@ -344,6 +344,7 @@ def test_modular_instructions_and_subagent_capability_profiles(monkeypatch: pyte
         "open_browser_tabs",
         "close_browser_tabs",
         "fill_browser_form",
+        "extract_media_audio",
         "transcribe_media",
         "render_resume_documents",
         "ingest_phone_chat",

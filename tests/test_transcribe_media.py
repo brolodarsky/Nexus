@@ -244,7 +244,7 @@ def test_transcribe_media_missing_api_key(
 
 @patch("nexus.shared_tools.transcribe_media.transcribe_media_file")
 def test_transcribe_media_tool_wrapper(mock_transcribe: MagicMock):
-    """Verifies the @tool transcribe_media executes cleanly and returns verbatim text."""
+    """Verifies the @tool transcribe_media executes cleanly with compact digest defaults."""
     mock_transcribe.return_value = "Verbatim speech from tool wrapper."
 
     res = transcribe_media.invoke({"file_path": "meeting.mp4"})
@@ -254,6 +254,12 @@ def test_transcribe_media_tool_wrapper(mock_transcribe: MagicMock):
         output_note_path=None,
         include_timestamps=True,
         save_to_vault=True,
+        include_visuals=False,
+        audio_tracks="mix",
+        start_time=None,
+        end_time=None,
+        include_digest=True,
+        max_inline_chars=6000,
     )
 
 
@@ -298,3 +304,144 @@ def test_cli_main_success(mock_transcribe: MagicMock, capsys: pytest.CaptureFixt
         model="gemini-4-hydrogen",
         custom_prompt=None,
     )
+
+
+# ── 5. FFmpeg Fast-Path, Digest Split, Cache & Path-Traversal Tests ──────────
+
+@patch("nexus.shared_tools.transcribe_media._persist_media_capture_cache")
+@patch("nexus.shared_tools.transcribe_media.extract_audio")
+@patch("nexus.shared_tools.transcribe_media.probe_media")
+@patch("nexus.shared_tools.transcribe_media.genai.Client")
+@patch("nexus.shared_tools.transcribe_media.settings")
+def test_transcribe_video_pre_extracts_audio_and_returns_compact_digest(
+    mock_settings: MagicMock,
+    mock_client_class: MagicMock,
+    mock_probe: MagicMock,
+    mock_extract_audio: MagicMock,
+    mock_cache_put: MagicMock,
+    tmp_path: Path,
+):
+    """Valid videos pre-extract `<19 MB` Ogg Opus audio, cache full text, and compact outputs >max_inline_chars."""
+    mock_settings.gemini_api_key = "fake_key"
+    mock_settings.google_api_key = None
+    mock_settings.gemini_model_low = "gemini-3.5-flash-lite"
+
+    src_video = tmp_path / "obs_meeting.mkv"
+    src_video.write_bytes(b"\x1A\x45\xDF\xA3" + b"\x00" * 1024)
+    tmp_ogg = tmp_path / "pre_extracted.ogg"
+    tmp_ogg.write_bytes(b"OggS" + b"\x00" * 256)
+
+    mock_probe.return_value = MagicMock(
+        container_valid=True,
+        duration_seconds=120.0,
+        audio_streams=[MagicMock(stream_ordinal=0), MagicMock(stream_ordinal=1)],
+        video_streams=[MagicMock(codec="h264")],
+    )
+    mock_extract_audio.return_value = {
+        "outputs": [{"path": str(tmp_ogg), "size_mb": 0.4, "start_offset_sec": 0.0}],
+        "duration_human": "02:00",
+        "split_count": 1,
+        "total_output_mb": 0.4,
+        "audio_tracks_used": [0, 1],
+        "audio_tracks_detected": 2,
+    }
+    mock_cache_put.return_value = "cache://media/transcript-obs-meeting"
+
+    mock_client = MagicMock()
+    mock_client_class.return_value = mock_client
+    mock_file = MagicMock(name="files/pre_audio", state=types.FileState.ACTIVE, video_metadata=None)
+    mock_file.name = "files/pre_audio"
+    mock_client.files.upload.return_value = mock_file
+
+    long_verbatim = "\n".join(
+        f"[00:{i % 60:02d}] Speaker 1: Detailed sentence number {i} discussing OBS architecture with extra context."
+        for i in range(100)
+    )
+    mock_client.models.generate_content.return_value = MagicMock(
+        text=(
+            "## Executive Summary & Timestamped Timeline\n"
+            "- Covered OBS pre-extraction.\n"
+            "=== VERBATIM TRANSCRIPT ===\n"
+            f"{long_verbatim}"
+        )
+    )
+
+    out = transcribe_media_file(
+        file_path=src_video,
+        save_to_vault=False,
+        include_digest=True,
+        max_inline_chars=200,
+    )
+
+    # Confirm Gemini uploaded the tiny extracted `.ogg`, not the raw `.mkv`
+    assert mock_client.files.upload.call_args[1]["file"] == tmp_ogg
+    assert mock_client.files.upload.call_args[1]["config"].mime_type == "audio/ogg"
+    assert not tmp_ogg.exists()  # temp artifact cleaned up in finally
+    mock_client.files.delete.assert_called_once_with(name="files/pre_audio")
+
+    # Confirm compact output carries cache handle, digest, and sampled line index without dumping all 100 lines
+    assert "cache://media/transcript-obs-meeting" in out
+    assert "Covered OBS pre-extraction." in out
+    assert "Verbatim Transcript Line Index" in out
+    assert len(out) < len(long_verbatim)
+    assert "Detailed sentence number 50 " not in out
+
+
+@patch("nexus.shared_tools.transcribe_media._persist_media_capture_cache")
+@patch("nexus.shared_tools.transcribe_media.build_visual_proxy")
+@patch("nexus.shared_tools.transcribe_media.probe_media")
+@patch("nexus.shared_tools.transcribe_media.genai.Client")
+@patch("nexus.shared_tools.transcribe_media.settings")
+def test_transcribe_silent_video_auto_switches_to_visual_proxy(
+    mock_settings: MagicMock,
+    mock_client_class: MagicMock,
+    mock_probe: MagicMock,
+    mock_proxy: MagicMock,
+    mock_cache_put: MagicMock,
+    tmp_path: Path,
+):
+    """Silent videos (`0` audio streams) auto-switch to a 1-FPS visual proxy + `[Screen: ...]` prompt."""
+    mock_settings.gemini_api_key = "fake_key"
+    mock_settings.google_api_key = None
+    mock_settings.gemini_model_low = "gemini-3.5-flash-lite"
+
+    src_video = tmp_path / "silent_screen.mkv"
+    src_video.write_bytes(b"\x1A\x45\xDF\xA3" + b"\x00" * 512)
+    proxy_mp4 = tmp_path / "silent_proxy.mp4"
+    proxy_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 256)
+
+    mock_probe.return_value = MagicMock(
+        container_valid=True,
+        duration_seconds=30.0,
+        audio_streams=[],
+        video_streams=[MagicMock(codec="h264")],
+    )
+    mock_proxy.return_value = {
+        "proxy_path": str(proxy_mp4),
+        "proxy_size_mb": 0.2,
+        "duration_human": "00:30",
+    }
+    mock_cache_put.return_value = None
+
+    mock_client = MagicMock()
+    mock_client_class.return_value = mock_client
+    mock_file = MagicMock(state=types.FileState.ACTIVE, video_metadata=None)
+    mock_file.name = "files/proxy_vid"
+    mock_client.files.upload.return_value = mock_file
+    mock_client.models.generate_content.return_value = MagicMock(text="[00:05] [Screen: User opened terminal]")
+
+    out = transcribe_media_file(file_path=src_video, save_to_vault=False, include_digest=True)
+    assert "[Screen: User opened terminal]" in out
+    assert "auto-switched to 1-FPS visual analysis" in out
+    assert "[Screen:" in mock_client.models.generate_content.call_args.kwargs["contents"][1]
+    assert not proxy_mp4.exists()
+
+
+@patch("nexus.shared_tools.transcribe_media.settings")
+def test_transcribe_media_rejects_vault_path_traversal(mock_settings: MagicMock, temp_audio_file: Path):
+    """Refuses saving transcript notes outside `Vault/`."""
+    mock_settings.gemini_api_key = "fake_key"
+    mock_settings.google_api_key = None
+
+    with pytest.raises(ValueError, match="outside the Vault"):
+        transcribe_media_file(temp_audio_file, output_note_path="../../evil.md", save_to_vault=True)
