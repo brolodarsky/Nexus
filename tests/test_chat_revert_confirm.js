@@ -49,6 +49,7 @@ Module._load = function (request) {
     request === "@/components/MarkdownMessage" ||
     request === "@/lib/api" ||
     request === "@/components/AgentTraceVisualizer" ||
+    request === "@/components/tts" ||
     request === "./MessageBranchTrigger" ||
     request === "./types"
   ) {
@@ -56,6 +57,7 @@ Module._load = function (request) {
       __esModule: true,
       default: () => null,
       ThinkingPanel: () => null,
+      SpeakButton: () => null,
       resolveImageUrl: (u) => u,
       copyTextToClipboard: async () => true,
       extractTurnCost: () => null,

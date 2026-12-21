@@ -3,6 +3,7 @@ import { Inter } from "next/font/google";
 import { Geist_Mono } from "next/font/google";
 import Sidebar from "@/components/Sidebar";
 import ServiceWorkerRegister from "@/components/ServiceWorkerRegister";
+import { TtsMiniPlayer, TtsPlayerProvider } from "@/components/tts";
 import "katex/dist/katex.min.css";
 import "./globals.css";
 
@@ -53,9 +54,12 @@ export default function RootLayout({
     >
       <body className="min-h-full flex bg-bg-primary text-text-primary">
         <ServiceWorkerRegister />
-        <Sidebar />
-        {/* pb-16 md:pb-0 reserves 4rem (64px) bottom clearance on mobile viewports (< 768px) so page content is never obscured behind the fixed h-16 mobile bottom navigation bar */}
-        <main className="flex-1 overflow-y-auto pb-16 md:pb-0 min-w-0">{children}</main>
+        <TtsPlayerProvider>
+          <Sidebar />
+          {/* pb-16 md:pb-0 reserves 4rem (64px) bottom clearance on mobile viewports (< 768px) so page content is never obscured behind the fixed h-16 mobile bottom navigation bar */}
+          <main className="flex-1 overflow-y-auto pb-16 md:pb-0 min-w-0">{children}</main>
+          <TtsMiniPlayer />
+        </TtsPlayerProvider>
       </body>
     </html>
   );

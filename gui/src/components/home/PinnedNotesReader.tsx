@@ -17,6 +17,7 @@ import MarkdownMessage from "@/components/MarkdownMessage";
 import NoteFrontmatter, { splitNoteFrontmatter } from "@/components/NoteFrontmatter";
 import ColumnResizeHandle, { useResizableColumn } from "@/components/ColumnResizeHandle";
 import { NoteLineNumberToggle, useNoteLineNumbers } from "@/components/NoteLineNumberToggle";
+import { SpeakButton } from "@/components/tts";
 import type { PinnedNotesReaderProps } from "./types";
 
 /**
@@ -168,6 +169,17 @@ export default function PinnedNotesReader({
                   showLineNumbers={showLineNumbers}
                   onToggle={toggleLineNumbers}
                   compact
+                />
+
+                {/* Cloud TTS Read-Aloud Button */}
+                <SpeakButton
+                  variant="compact"
+                  sourceId={`note:${activeReaderPath}`}
+                  title={activeNote.title}
+                  subtitle={activeNote.folder || "Vault Root"}
+                  sourceType="note"
+                  rawText={cleanContent}
+                  disabled={activeNote.loading || !markdownBody.trim()}
                 />
 
                 {/* Copy Markdown */}

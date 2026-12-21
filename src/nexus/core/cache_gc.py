@@ -7,6 +7,7 @@ Prunes aged files from strictly allowlisted scratch/staging directories:
 - `logs/pdf_work/`           (coordinate-gridded inspection PNGs and fill preview PNGs)
 - `logs/pdf_outputs/`        (filled PDF outputs awaiting review/attachment)
 - `logs/media_audio/`        (extracted `<20 MB` audio files & 1-FPS visual proxies)
+- `logs/tts_audio/`          (cached OpenAI TTS MP3 chunks & chunk manifests)
 
 Strict safety invariant:
 - Never touches `logs/uploads/` (referenced by persisted `chats.db` messages), SQLite DBs
@@ -37,6 +38,7 @@ MANAGED_CACHE_SUBDIRS: tuple[str, ...] = (
     "pdf_work",
     "pdf_outputs",
     "media_audio",
+    "tts_audio",
 )
 
 

@@ -17,6 +17,7 @@ import NoteFrontmatter, { splitNoteFrontmatter } from "@/components/NoteFrontmat
 import ColumnResizeHandle, { useResizableColumn } from "@/components/ColumnResizeHandle";
 import { NoteLineNumberToggle, useNoteLineNumbers } from "@/components/NoteLineNumberToggle";
 import RawNoteViewer from "@/components/RawNoteViewer";
+import { SpeakButton } from "@/components/tts";
 
 // normalizeNoteTarget: Strips optional `#heading` anchors, normalizes Windows backslashes,
 // and drops any redundant leading `Vault/` prefix so wikilinks and HITL paths resolve uniformly.
@@ -549,6 +550,17 @@ export default function BrainExplorerPage() {
                   <NoteLineNumberToggle
                     showLineNumbers={showLineNumbers}
                     onToggle={toggleLineNumbers}
+                  />
+
+                  {/* Cloud TTS Read-Aloud Button */}
+                  <SpeakButton
+                    variant="button"
+                    sourceId={`note:${selectedNote.path}`}
+                    title={selectedNote.name.replace(/\.md$/, "")}
+                    subtitle={currentPath || "Vault Root"}
+                    sourceType="note"
+                    rawText={cleanContent}
+                    disabled={loadingNote || !markdownBody.trim()}
                   />
 
                   {/* Copy Markdown Button */}

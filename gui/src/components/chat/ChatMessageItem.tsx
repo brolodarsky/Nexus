@@ -14,6 +14,7 @@ import MarkdownMessage from "@/components/MarkdownMessage";
 import { resolveImageUrl, type BranchMode, type Conversation } from "@/lib/api";
 // ThinkingPanel: Lossless agent execution trace viewer with Graph View, full step payloads, and raw JSON
 import { ThinkingPanel } from "@/components/AgentTraceVisualizer";
+import { SpeakButton } from "@/components/tts";
 import MessageBranchTrigger from "./MessageBranchTrigger";
 import {
   copyTextToClipboard,
@@ -404,6 +405,23 @@ const ChatMessageItem = memo(function ChatMessageItem({
           </span>
 
           <div className="flex items-center gap-1.5 flex-wrap">
+            {!isUser && Boolean(message.content?.trim()) && (
+              <SpeakButton
+                variant="icon"
+                sourceId={`msg:${conversationId ?? "local"}:${message.id ?? messageIndex}`}
+                title={
+                  isBranchSystemBadge
+                    ? message.agent === "branch_context"
+                      ? "Parent Context Brief"
+                      : "Distilled Branch Merge"
+                    : "Agent message"
+                }
+                subtitle={modelBadgeLabel ?? undefined}
+                sourceType="message"
+                rawText={message.content}
+              />
+            )}
+
             <MessageBranchTrigger
               messageIndex={messageIndex}
               messageId={message.id}

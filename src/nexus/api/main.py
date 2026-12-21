@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from nexus.api.routers import agents, browser, chat_branches, hitl, tools, vault
+from nexus.api.routers import agents, browser, chat_branches, hitl, tools, tts, vault
 from nexus.api.security import HostValidationMiddleware, get_or_create_api_token, verify_api_token
 from nexus.core.cache_gc import prune_ephemeral_caches
 from nexus.core.config import warn_if_langsmith_enabled
@@ -124,6 +124,7 @@ app.include_router(vault.router, prefix="/api/vault", tags=["vault"], dependenci
 app.include_router(hitl.router, prefix="/api/hitl", tags=["hitl"], dependencies=_auth_deps)
 app.include_router(browser.router, prefix="/api/browser", tags=["browser"])
 app.include_router(tools.router, prefix="/api/tools", tags=["tools"], dependencies=_auth_deps)
+app.include_router(tts.router, prefix="/api/tts", tags=["tts"], dependencies=_auth_deps)
 
 
 # ── Health Check & Mobile Bridge Status ───────────────────────

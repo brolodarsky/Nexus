@@ -89,6 +89,12 @@ def test_query_token_strictly_scoped_to_media_get_routes(
     assert client.get("/api/tools/resume/file?path=NonExistent.md").status_code == 401
     assert client.get(f"/api/tools/resume/file?path=NonExistent.md&token={auth_env}").status_code in (400, 403, 404)
 
+    # TTS JSON config route must reject ?token=, while <audio> GET route allows ?token=
+    sample_chunk_id = "a" * 32
+    assert client.get(f"/api/tts/config?token={auth_env}").status_code == 401
+    assert client.get(f"/api/tts/audio/{sample_chunk_id}").status_code == 401
+    assert client.get(f"/api/tts/audio/{sample_chunk_id}?token={auth_env}").status_code == 404
+
 
 def test_host_header_validation_and_localhost_only_mode(auth_env: str, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify HostValidationMiddleware blocks DNS rebinding while permitting LAN/Tailscale unless localhost-only."""

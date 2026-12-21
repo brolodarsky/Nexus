@@ -91,9 +91,14 @@ class EngineSettings(BaseSettings):
     # Pending transactions are never pruned; setting `<= 0` disables automatic retention pruning.
     nexus_hitl_retention_days: int = 90
     # Retention window (days) for pruning ephemeral local staging caches under `logs/`
-    # (`email_attachments`, `browser_media`, `pdf_work`, `pdf_outputs`, `media_audio`). Never touches `logs/uploads/` or DBs.
+    # (`email_attachments`, `browser_media`, `pdf_work`, `pdf_outputs`, `media_audio`, `tts_audio`). Never touches `logs/uploads/` or DBs.
     # Overridden in `.env` via `NEXUS_EPHEMERAL_CACHE_RETENTION_DAYS`; setting `<= 0` disables automatic pruning.
     nexus_ephemeral_cache_retention_days: int = 14
+    # GUI Cloud Text-to-Speech (OpenAI Audio Speech API — `src/nexus/core/tts.py`, `/api/tts/*`):
+    # - nexus_tts_model: Default synthesis model (`NEXUS_TTS_MODEL` in `.env`; supports `gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`).
+    # - nexus_tts_voice: Default voice preset (`NEXUS_TTS_VOICE` in `.env`; e.g. `coral`, `sage`, `alloy`).
+    nexus_tts_model: str = "gpt-4o-mini-tts"
+    nexus_tts_voice: str = "coral"
     tavily_api_key: Optional[str] = None
     
     # Gmail: auth lives in .secrets/token_gmail*.json (see shared_tools/gmail_engine.py); supports multiple accounts.

@@ -12,6 +12,7 @@ import React, { useMemo } from "react";
 import Link from "next/link";
 import MarkdownMessage from "@/components/MarkdownMessage";
 import { splitNoteFrontmatter } from "@/components/NoteFrontmatter";
+import { SpeakButton } from "@/components/tts";
 import type { PinnedNoteCardProps } from "./types";
 
 /**
@@ -105,6 +106,17 @@ export default function PinnedNoteCard({
               </svg>
             </button>
           )}
+
+          {/* Cloud TTS Read-Aloud */}
+          <SpeakButton
+            variant="icon"
+            sourceId={`note:${path}`}
+            title={displayTitle || path}
+            subtitle={displayFolder}
+            sourceType="note"
+            rawText={rawContent || ""}
+            disabled={!previewBody}
+          />
 
           {/* Copy Raw Markdown */}
           <button

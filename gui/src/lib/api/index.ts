@@ -11,4 +11,5 @@ export * from "./branches";
 export * from "./vault";
 export * from "./hitl";
 export * from "./tools";
+export * from "./tts";
 
