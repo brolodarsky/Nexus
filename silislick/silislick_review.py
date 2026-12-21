@@ -145,13 +145,13 @@ def _store_label(platform: str) -> str:
     return {"walmart": "Walmart", "shopify": "Shopify (silislick.com)"}.get(platform, platform.title())
 
 
-def _closet_summary(ctx: dict[str, Any], canonical_sku: str | None) -> str:
+def _owned_summary(ctx: dict[str, Any], canonical_sku: str | None) -> str:
     if not canonical_sku or canonical_sku not in ctx["alloc"]:
         return "0 (Not in catalog)"
     info = ctx["alloc"][canonical_sku]
     if info["is_kitted_bundle"]:
-        return f"{info['effective_home_avail']} ({info['prebuilt_home']} built + {info['buildable_home']} kittable)"
-    return str(info["home_clean"])
+        return f"{info['effective_owned_avail']} ({info['prebuilt_owned']} built + {info['buildable_owned']} kittable)"
+    return str(info["owned_clean"])
 
 
 def _plain_reason(op: dict[str, Any]) -> str:
@@ -230,7 +230,7 @@ def _group_shopify_oversell_rows(ctx: dict[str, Any], ops: list[dict[str, Any]])
                 "platform_sku": sku,
                 "canonical_sku": op["canonical_sku"],
                 "name": _friendly_name(ctx, "shopify", sku, op["canonical_sku"]),
-                "closet": _closet_summary(ctx, op["canonical_sku"]),
+                "closet": _owned_summary(ctx, op["canonical_sku"]),
                 "qty_before": None,
                 "qty_after": None,
                 "policy_change": "Already Protected (DENY)",
@@ -296,12 +296,12 @@ def render_markdown(ctx: dict[str, Any]) -> str:
         "---",
         "",
         f"## 2. Plan A — Urgent Out-of-Stock & Low-Stock Cleanup ({len(ops_a)} Changes)",
-        "| Approve? | Product | Store | Real Closet Qty | Live Qty → Proposed Qty | Plain-English Reason |",
+        "| Approve? | Product | Store | Owned Stock | Live Qty → Proposed Qty | Plain-English Reason |",
         "| :---: | :--- | :--- | :---: | :---: | :--- |",
     ]
     for op in ops_a:
         name = _friendly_name(ctx, op["platform"], op["platform_sku"], op["canonical_sku"])
-        closet = _closet_summary(ctx, op["canonical_sku"])
+        closet = _owned_summary(ctx, op["canonical_sku"])
         b_qty = op["before"].get("sf_avail_qty", op["before"].get("loc_avail_qty"))
         a_qty = op["after"].get("sf_avail_qty", op["after"].get("loc_avail_qty"))
         lines.append(
@@ -344,13 +344,13 @@ def render_markdown(ctx: dict[str, Any]) -> str:
             "*Starter Sets remain ACTIVE because you can hand-assemble them from closet components (`product_bom`). Walmart Warehouse (WFS) stock and Shopify's secondary Amazon-synced location are untouched.*",
             "",
             f"### 4A. Walmart Fort Lee Self-Ship Caps ({len(wm_caps)} Items)",
-            "| Approve? | Product | Real Closet / Buildable | Walmart WFS | Fort Lee Listed → Safe Cap |",
+            "| Approve? | Product | Owned Stock / Buildable | Walmart WFS | Fort Lee Listed → Safe Cap |",
             "| :---: | :--- | :---: | :---: | :---: |",
         ]
     )
     for op in wm_caps:
         name = _friendly_name(ctx, "walmart", op["platform_sku"], op["canonical_sku"])
-        closet = _closet_summary(ctx, op["canonical_sku"])
+        closet = _owned_summary(ctx, op["canonical_sku"])
         wfs = ctx["listings_map"].get(("walmart", op["platform_sku"]), {}).get("wfs_or_fba_qty", 0)
         lines.append(
             f"| ☐ | **{name}** (`{op['platform_sku']}`) | {closet} | {wfs} | `{op['before']['sf_avail_qty']} → {op['after']['sf_avail_qty']}` |"
@@ -360,7 +360,7 @@ def render_markdown(ctx: dict[str, Any]) -> str:
         [
             "",
             f"### 4B. Shopify (`silislick.com`) Self-Ship Caps & Out-of-Stock Blocking ({len(sp_caps_grouped)} Products)",
-            "| Approve? | Product | Real Closet / Buildable | Website Qty → Safe Cap | Sell When Out of Stock? |",
+            "| Approve? | Product | Owned Stock / Buildable | Website Qty → Safe Cap | Sell When Out of Stock? |",
             "| :---: | :--- | :---: | :---: | :--- |",
         ]
     )
@@ -421,7 +421,7 @@ def render_html(ctx: dict[str, Any]) -> str:
     plan_a_rows = []
     for op in ops_a:
         name = _friendly_name(ctx, op["platform"], op["platform_sku"], op["canonical_sku"])
-        closet = _closet_summary(ctx, op["canonical_sku"])
+        closet = _owned_summary(ctx, op["canonical_sku"])
         b_qty = op["before"].get("sf_avail_qty", op["before"].get("loc_avail_qty"))
         a_qty = op["after"].get("sf_avail_qty", op["after"].get("loc_avail_qty"))
         plan_a_rows.append(
@@ -464,7 +464,7 @@ def render_html(ctx: dict[str, Any]) -> str:
     wm_cap_rows = []
     for op in wm_caps:
         name = _friendly_name(ctx, "walmart", op["platform_sku"], op["canonical_sku"])
-        closet = _closet_summary(ctx, op["canonical_sku"])
+        closet = _owned_summary(ctx, op["canonical_sku"])
         wfs = ctx["listings_map"].get(("walmart", op["platform_sku"]), {}).get("wfs_or_fba_qty", 0)
         wm_cap_rows.append(
             f"""<tr>

@@ -5,12 +5,13 @@ Implements the three-layer SiliSlick inventory architecture (Physical Stock Pool
 Per-Platform Channel Listings) backed by `silislick/silislick.db` using pure Python 3.12 standard library.
 
 Design principles:
-- Physical stock pools (`home_closet`, `hackensack_2244`, `home_returns_quarantine`) are mutated only by
-  verified physical counts, pull/pack commits, or explicit return-quarantine intake/promotion.
+- Physical stock pools (`owned_local`, `returns_quarantine`) are mutated only by
+  verified physical counts, pull/pack/ship commits, automated shipped-order deductions, or explicit
+  return-quarantine intake/promotion.
 - Uninspected or relabeled returns (e.g., Walmart UPC-relabeled return boxes or Amazon automated removal
-  shipments) land in `home_returns_quarantine` so they never pollute clean FBA-ready `home_closet` stock.
+  shipments) land in `returns_quarantine` so they never pollute clean sellable `owned_local` stock.
 - Layer B (`sku_crosswalk`) & Layer C (`channel_listings`) ingest Seller Central / Sellerboard exports
-  read-only to detect cross-channel oversell risk and generate zero-Hackensack Home-Closet FBA pick plans.
+  and live API snapshots to detect cross-channel oversell risk and generate `owned_local` FBA pick plans.
 """
 
 from __future__ import annotations
@@ -27,6 +28,9 @@ from typing import Any, Optional
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 DEFAULT_DB_PATH = SCRIPT_DIR / "silislick.db"
+# Canonical Layer A physical pool identifiers (unified possession-boundary model — Stage 2.5)
+POOL_OWNED_LOCAL = "owned_local"
+POOL_RETURNS_QUARANTINE = "returns_quarantine"
 EXPORTS_DIR = (
     PROJECT_ROOT
     / "Vault"
@@ -319,17 +323,139 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(products)").fetchall()}
     if "is_kitted_bundle" not in cols:
         conn.execute("ALTER TABLE products ADD COLUMN is_kitted_bundle INTEGER NOT NULL DEFAULT 0")
+    # Automatically consolidate legacy split Home/Hackensack pools into unified `owned_local`
+    migrate_to_owned_local_pool(conn)
 
 
-def seed_products_and_physical_pools(conn: sqlite3.Connection) -> None:
-    """Seed the 38 catalog SKUs, Hackensack NJ stock, and 2026-12-15 verified Home Closet stock."""
+# Idempotent schema/data migration collapsing split physical pools into possession-boundary pools.
+# Keeps historical `inventory_transactions` untouched for auditability and appends one delta=0 marker per SKU.
+def migrate_to_owned_local_pool(conn: sqlite3.Connection) -> dict[str, int]:
+    """Consolidate legacy `home_closet` + `hackensack_2244` -> `owned_local` and `home_returns_quarantine` -> `returns_quarantine`."""
     now = utc_now_iso()
-    has_prior_home_tx = (
-        conn.execute(
-            "SELECT COUNT(*) FROM inventory_transactions WHERE reason = '2026-12-15 Home Closet physical tally sheet'"
-        ).fetchone()[0]
-        > 0
-    )
+    migrated = {"owned_local_skus": 0, "quarantine_skus": 0}
+
+    # Phase 1: Check whether any legacy Home or Hackensack stock_pools rows still exist
+    legacy_local_count = conn.execute(
+        "SELECT COUNT(*) FROM stock_pools WHERE pool_name IN ('home_closet', 'hackensack_2244')"
+    ).fetchone()[0]
+    if legacy_local_count > 0:
+        # Sum across legacy + any already-present `owned_local` rows grouped by SKU/disposition/label_state
+        grouped = conn.execute(
+            """
+            SELECT
+                canonical_sku,
+                disposition,
+                label_state,
+                SUM(qty) AS total_qty,
+                MAX(is_approx) AS max_approx
+            FROM stock_pools
+            WHERE pool_name IN ('home_closet', 'hackensack_2244', ?)
+            GROUP BY canonical_sku, disposition, label_state
+            """,
+            (POOL_OWNED_LOCAL,),
+        ).fetchall()
+        for r in grouped:
+            total_qty = int(r["total_qty"] or 0)
+            conn.execute(
+                """
+                INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
+                    qty = excluded.qty,
+                    is_approx = excluded.is_approx,
+                    updated_at = excluded.updated_at,
+                    notes = excluded.notes
+                """,
+                (
+                    r["canonical_sku"],
+                    POOL_OWNED_LOCAL,
+                    r["disposition"],
+                    r["label_state"],
+                    total_qty,
+                    int(r["max_approx"] or 0),
+                    now,
+                    "Consolidated home_closet + hackensack_2244 into unified owned_local pool",
+                ),
+            )
+            if total_qty > 0:
+                conn.execute(
+                    """
+                    INSERT INTO inventory_transactions (
+                        canonical_sku, pool_name, disposition, label_state,
+                        old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    """,
+                    (
+                        r["canonical_sku"],
+                        POOL_OWNED_LOCAL,
+                        r["disposition"],
+                        r["label_state"],
+                        total_qty,
+                        total_qty,
+                        "Consolidated home_closet + hackensack_2244 -> owned_local",
+                        "silislick_ops_migration",
+                        "stage_2_5_pool_unification",
+                        now,
+                    ),
+                )
+            migrated["owned_local_skus"] += 1
+        conn.execute("DELETE FROM stock_pools WHERE pool_name IN ('home_closet', 'hackensack_2244')")
+
+    # Phase 2: Rename legacy `home_returns_quarantine` rows into `returns_quarantine`
+    legacy_quar_count = conn.execute(
+        "SELECT COUNT(*) FROM stock_pools WHERE pool_name = 'home_returns_quarantine'"
+    ).fetchone()[0]
+    if legacy_quar_count > 0:
+        q_grouped = conn.execute(
+            """
+            SELECT
+                canonical_sku,
+                disposition,
+                label_state,
+                SUM(qty) AS total_qty,
+                MAX(is_approx) AS max_approx
+            FROM stock_pools
+            WHERE pool_name IN ('home_returns_quarantine', ?)
+            GROUP BY canonical_sku, disposition, label_state
+            """,
+            (POOL_RETURNS_QUARANTINE,),
+        ).fetchall()
+        for r in q_grouped:
+            conn.execute(
+                """
+                INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
+                    qty = excluded.qty,
+                    is_approx = excluded.is_approx,
+                    updated_at = excluded.updated_at,
+                    notes = excluded.notes
+                """,
+                (
+                    r["canonical_sku"],
+                    POOL_RETURNS_QUARANTINE,
+                    r["disposition"],
+                    r["label_state"],
+                    int(r["total_qty"] or 0),
+                    int(r["max_approx"] or 0),
+                    now,
+                    "Consolidated home_returns_quarantine into returns_quarantine pool",
+                ),
+            )
+            migrated["quarantine_skus"] += 1
+        conn.execute("DELETE FROM stock_pools WHERE pool_name = 'home_returns_quarantine'")
+
+    return migrated
+
+
+def seed_products_and_physical_pools(conn: sqlite3.Connection, *, reset_stock: bool = False) -> None:
+    """Seed the 38 catalog SKUs and unified `owned_local` baseline stock (Home + Hackensack combined).
+
+    `reset_stock=False` (default) never overwrites existing `owned_local` rows, protecting post-seed
+    WFS/FBA outbound transfers and automated shipped-order deductions when `init` is re-run.
+    """
+    now = utc_now_iso()
 
     for row in PRODUCTS_SEED:
         (
@@ -345,7 +471,7 @@ def seed_products_and_physical_pools(conn: sqlite3.Connection) -> None:
             master_dims,
             master_wt,
             nj_boxes,
-            old_hm,
+            _old_hm,
             new_hm,
             is_approx,
             notes,
@@ -377,57 +503,57 @@ def seed_products_and_physical_pools(conn: sqlite3.Connection) -> None:
             (sku, family, name, upc_ean, asin, cogs, per_inner, per_master, single_wt, master_dims, master_wt, is_kitted, notes),
         )
 
-        if is_kitted:
-            pass  # Inserted after all products exist so PRAGMA foreign_keys=ON succeeds on fresh DBs
-
+        # Combined possession-boundary seed (NJ cartons * master pack + verified Dec 15 Home count)
         nj_units = int(round(nj_boxes * per_master))
-        conn.execute(
+        owned_seed_qty = nj_units + new_hm
+        existing = conn.execute(
             """
-            INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
-            VALUES (?, 'hackensack_2244', 'sellable_clean', 'factory_upc', ?, 0, ?, ?)
-            ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
-                qty = excluded.qty,
-                updated_at = excluded.updated_at,
-                notes = excluded.notes
+            SELECT qty FROM stock_pools
+            WHERE canonical_sku = ? AND pool_name = ?
+              AND disposition = 'sellable_clean' AND label_state = 'factory_upc'
             """,
-            (sku, nj_units, now, f"Catalog.xlsx baseline ({nj_boxes} boxes x {per_master}/bx)"),
-        )
+            (sku, POOL_OWNED_LOCAL),
+        ).fetchone()
 
-        # Upsert verified 2026-12-15 Home Closet stock; only append baseline audit tx once per DB
-        home_note = "Verified 2026-12-15 physical sheet (Leonard + Bill)" + (" [approx]" if is_approx else "")
-        conn.execute(
-            """
-            INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
-            VALUES (?, 'home_closet', 'sellable_clean', 'factory_upc', ?, ?, ?, ?)
-            ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
-                qty = excluded.qty,
-                is_approx = excluded.is_approx,
-                updated_at = excluded.updated_at,
-                notes = excluded.notes
-            """,
-            (sku, new_hm, is_approx, now, home_note),
-        )
-
-        if not has_prior_home_tx:
+        if existing is None or reset_stock:
+            seed_note = (
+                f"2026-12-15 baseline owned_local ({nj_boxes} NJ bx={nj_units} + {new_hm} Home)"
+                + (" [approx]" if is_approx else "")
+            )
+            old_val = int(existing["qty"]) if existing is not None else 0
             conn.execute(
                 """
-                INSERT INTO inventory_transactions (
-                    canonical_sku, pool_name, disposition, label_state,
-                    old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
-                )
-                VALUES (?, 'home_closet', 'sellable_clean', 'factory_upc', ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
+                VALUES (?, ?, 'sellable_clean', 'factory_upc', ?, ?, ?, ?)
+                ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
+                    qty = excluded.qty,
+                    is_approx = excluded.is_approx,
+                    updated_at = excluded.updated_at,
+                    notes = excluded.notes
                 """,
-                (
-                    sku,
-                    old_hm,
-                    new_hm,
-                    new_hm - old_hm,
-                    "2026-12-15 Home Closet physical tally sheet",
-                    "Leonard & Bill",
-                    "Printable - SiliSlick Inventory Tally Sheet (3 photos)",
-                    now,
-                ),
+                (sku, POOL_OWNED_LOCAL, owned_seed_qty, is_approx, now, seed_note),
             )
+            if existing is None or old_val != owned_seed_qty:
+                conn.execute(
+                    """
+                    INSERT INTO inventory_transactions (
+                        canonical_sku, pool_name, disposition, label_state,
+                        old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
+                    )
+                    VALUES (?, ?, 'sellable_clean', 'factory_upc', ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sku,
+                        POOL_OWNED_LOCAL,
+                        old_val,
+                        owned_seed_qty,
+                        owned_seed_qty - old_val,
+                        "2026-12-15 baseline owned_local seed (Home + Hackensack)",
+                        "Leonard & Bill",
+                        "Catalog.xlsx + Printable Tally Sheet",
+                        now,
+                    ),
+                )
 
     for parent_sku, bom_items in STARTER_SET_BOM.items():
         for comp_sku, qty_per_kit in bom_items:
@@ -660,29 +786,24 @@ def cmd_init(db_path: Path) -> None:
 
 
 def cmd_summary(db_path: Path) -> None:
-    """Print family-by-family physical stock, FBA live qty, and COGS valuation."""
+    """Print family-by-family unified `owned_local` stock, quarantine, FBA live qty, and COGS valuation."""
     with connect_db(db_path) as conn:
+        ensure_schema(conn)
         rows = conn.execute(
             """
             SELECT
                 p.family,
-                SUM(COALESCE(nj.qty, 0)) AS nj_units,
-                SUM(COALESCE(hm.qty, 0)) AS hm_units,
+                SUM(COALESCE(ol.qty, 0)) AS owned_units,
                 SUM(COALESCE(qr.qty, 0)) AS qr_units,
-                SUM(COALESCE(nj.qty, 0) + COALESCE(hm.qty, 0)) AS total_clean_physical,
-                SUM((COALESCE(nj.qty, 0) + COALESCE(hm.qty, 0)) * p.unit_cogs_usd) AS total_cogs_usd,
-                SUM(COALESCE(hm.qty, 0) * p.unit_cogs_usd) AS hm_cogs_usd
+                SUM(COALESCE(ol.qty, 0) * p.unit_cogs_usd) AS owned_cogs_usd
             FROM products p
-            LEFT JOIN stock_pools nj
-                ON nj.canonical_sku = p.canonical_sku AND nj.pool_name = 'hackensack_2244'
-                AND nj.disposition = 'sellable_clean'
-            LEFT JOIN stock_pools hm
-                ON hm.canonical_sku = p.canonical_sku AND hm.pool_name = 'home_closet'
-                AND hm.disposition = 'sellable_clean'
+            LEFT JOIN stock_pools ol
+                ON ol.canonical_sku = p.canonical_sku AND ol.pool_name = ?
+                AND ol.disposition = 'sellable_clean'
             LEFT JOIN (
                 SELECT canonical_sku, SUM(qty) AS qty
                 FROM stock_pools
-                WHERE pool_name = 'home_returns_quarantine'
+                WHERE pool_name = ?
                 GROUP BY canonical_sku
             ) qr ON qr.canonical_sku = p.canonical_sku
             GROUP BY p.family
@@ -694,7 +815,8 @@ def cmd_summary(db_path: Path) -> None:
                 WHEN 'Damascus' THEN 5
                 WHEN 'Sharpeners' THEN 6
                 ELSE 7 END
-            """
+            """,
+            (POOL_OWNED_LOCAL, POOL_RETURNS_QUARANTINE),
         ).fetchall()
 
         fba_total = conn.execute(
@@ -710,47 +832,41 @@ def cmd_summary(db_path: Path) -> None:
             """
         ).fetchall()
 
-    print(f"{'Family':15} | {'NJ':>6} | {'Home':>5} | {'Quar':>4} | {'Total Phys':>10} | {'Home COGS':>10} | {'Total COGS':>11}")
-    print("-" * 78)
-    tot_nj = tot_hm = tot_qr = tot_phys = 0
-    tot_hm_cogs = tot_cogs = 0.0
+    print(f"{'Family':15} | {'Owned':>7} | {'Quar':>4} | {'Owned COGS':>12}")
+    print("-" * 48)
+    tot_owned = tot_qr = 0
+    tot_cogs = 0.0
     for r in rows:
         print(
-            f"{r['family']:15} | {r['nj_units']:6d} | {r['hm_units']:5d} | {r['qr_units']:4d} | "
-            f"{r['total_clean_physical']:10d} | ${r['hm_cogs_usd']:9.2f} | ${r['total_cogs_usd']:10.2f}"
+            f"{r['family']:15} | {r['owned_units']:7d} | {r['qr_units']:4d} | ${r['owned_cogs_usd']:11.2f}"
         )
-        tot_nj += r["nj_units"]
-        tot_hm += r["hm_units"]
+        tot_owned += r["owned_units"]
         tot_qr += r["qr_units"]
-        tot_phys += r["total_clean_physical"]
-        tot_hm_cogs += r["hm_cogs_usd"]
-        tot_cogs += r["total_cogs_usd"]
-    print("-" * 78)
-    print(
-        f"{'GRAND TOTAL':15} | {tot_nj:6d} | {tot_hm:5d} | {tot_qr:4d} | "
-        f"{tot_phys:10d} | ${tot_hm_cogs:9.2f} | ${tot_cogs:10.2f}"
-    )
-    print(f"Live Amazon FBA New Available Units (2026-12-13 snapshot): {fba_total}")
+        tot_cogs += r["owned_cogs_usd"]
+    print("-" * 48)
+    print(f"{'GRAND TOTAL':15} | {tot_owned:7d} | {tot_qr:4d} | ${tot_cogs:11.2f}")
+    print(f"Live Amazon FBA New Available Units: {fba_total}")
     if in_transit_rows:
         summary_str = ", ".join(f"{r['pool_name']}={r['qty']} units" for r in in_transit_rows)
         print(f"In-Transit Outbound Pools: {summary_str}")
 
 
-def get_buildable_at_home_map(conn: sqlite3.Connection) -> dict[str, tuple[int, str]]:
-    """Compute max kittable units at Home Closet for every BOM parent SKU without mutating stock."""
+def get_buildable_owned_map(conn: sqlite3.Connection) -> dict[str, tuple[int, str]]:
+    """Compute max kittable Starter Sets from unified `owned_local` components without mutating stock."""
     rows = conn.execute(
         """
         SELECT
             b.parent_sku,
             b.component_sku,
             b.qty_per_kit,
-            COALESCE(hm.qty, 0) AS comp_home_qty
+            COALESCE(ol.qty, 0) AS comp_owned_qty
         FROM product_bom b
-        LEFT JOIN stock_pools hm
-            ON hm.canonical_sku = b.component_sku AND hm.pool_name = 'home_closet'
-            AND hm.disposition = 'sellable_clean'
+        LEFT JOIN stock_pools ol
+            ON ol.canonical_sku = b.component_sku AND ol.pool_name = ?
+            AND ol.disposition = 'sellable_clean'
         ORDER BY b.parent_sku, b.component_sku
-        """
+        """,
+        (POOL_OWNED_LOCAL,),
     ).fetchall()
     grouped: dict[str, list[sqlite3.Row]] = {}
     for r in rows:
@@ -758,34 +874,36 @@ def get_buildable_at_home_map(conn: sqlite3.Connection) -> dict[str, tuple[int, 
 
     result: dict[str, tuple[int, str]] = {}
     for parent_sku, comps in grouped.items():
-        max_kits = min(c["comp_home_qty"] // max(1, c["qty_per_kit"]) for c in comps)
-        recipe = " + ".join(f"{c['component_sku']}({c['comp_home_qty']})" for c in comps)
+        max_kits = min(c["comp_owned_qty"] // max(1, c["qty_per_kit"]) for c in comps)
+        recipe = " + ".join(f"{c['component_sku']}({c['comp_owned_qty']})" for c in comps)
         result[parent_sku] = (max_kits, recipe)
     return result
 
 
 def cmd_drift(db_path: Path) -> None:
-    """Audit Amazon FBM backing and separate true non-kittable 0/low stock from BOM-buildable Starter Sets."""
+    """Audit self-fulfilled backing against `owned_local` and separate non-kittable 0/low stock from BOM-buildable Starter Sets."""
     with connect_db(db_path) as conn:
-        buildable_map = get_buildable_at_home_map(conn)
+        ensure_schema(conn)
+        buildable_map = get_buildable_owned_map(conn)
         fbm_rows = conn.execute(
             """
             SELECT
                 c.canonical_sku,
                 p.product_name,
-                COALESCE(hm.qty, 0) AS home_qty,
+                COALESCE(ol.qty, 0) AS owned_qty,
                 GROUP_CONCAT(c.platform_sku || '=' || c.listed_qty || '(x' || x.units_per_offer || ')', ', ') AS offers,
                 SUM(c.listed_qty * x.units_per_offer) AS physical_units_exposed
             FROM channel_listings c
             JOIN sku_crosswalk x ON x.platform = c.platform AND x.platform_sku = c.platform_sku
             JOIN products p ON p.canonical_sku = c.canonical_sku
-            LEFT JOIN stock_pools hm
-                ON hm.canonical_sku = c.canonical_sku AND hm.pool_name = 'home_closet'
-                AND hm.disposition = 'sellable_clean'
+            LEFT JOIN stock_pools ol
+                ON ol.canonical_sku = c.canonical_sku AND ol.pool_name = ?
+                AND ol.disposition = 'sellable_clean'
             WHERE c.platform = 'amazon_fbm' AND c.listed_qty > 0
             GROUP BY c.canonical_sku
             ORDER BY p.family, c.canonical_sku
-            """
+            """,
+            (POOL_OWNED_LOCAL,),
         ).fetchall()
 
         walmart_rows = conn.execute(
@@ -797,17 +915,13 @@ def cmd_drift(db_path: Path) -> None:
                 p.is_kitted_bundle,
                 c.ytd_units,
                 c.ytd_refunds,
-                COALESCE(hm.qty, 0) AS home_qty,
-                COALESCE(nj.qty, 0) AS nj_qty,
+                COALESCE(ol.qty, 0) AS owned_qty,
                 COALESCE(fba.fba_qty, 0) AS fba_qty
             FROM channel_listings c
             JOIN products p ON p.canonical_sku = c.canonical_sku
-            LEFT JOIN stock_pools hm
-                ON hm.canonical_sku = c.canonical_sku AND hm.pool_name = 'home_closet'
-                AND hm.disposition = 'sellable_clean'
-            LEFT JOIN stock_pools nj
-                ON nj.canonical_sku = c.canonical_sku AND nj.pool_name = 'hackensack_2244'
-                AND nj.disposition = 'sellable_clean'
+            LEFT JOIN stock_pools ol
+                ON ol.canonical_sku = c.canonical_sku AND ol.pool_name = ?
+                AND ol.disposition = 'sellable_clean'
             LEFT JOIN (
                 SELECT canonical_sku, SUM(listed_qty) AS fba_qty
                 FROM channel_listings
@@ -815,21 +929,22 @@ def cmd_drift(db_path: Path) -> None:
                 GROUP BY canonical_sku
             ) fba ON fba.canonical_sku = c.canonical_sku
             WHERE c.platform = 'walmart'
-              AND (COALESCE(hm.qty, 0) + COALESCE(nj.qty, 0)) <= 5
-            ORDER BY p.is_kitted_bundle ASC, (COALESCE(hm.qty, 0) + COALESCE(nj.qty, 0)) ASC, c.ytd_units DESC
-            """
+              AND COALESCE(ol.qty, 0) <= 5
+            ORDER BY p.is_kitted_bundle ASC, COALESCE(ol.qty, 0) ASC, c.ytd_units DESC
+            """,
+            (POOL_OWNED_LOCAL,),
         ).fetchall()
 
-    print("=== 1. AMAZON FBM PHYSICAL BACKING AUDIT (Home Closet vs. Exposed Units) ===")
+    print("=== 1. AMAZON FBM PHYSICAL BACKING AUDIT (owned_local vs. Exposed Units) ===")
     oversell_count = 0
     for r in fbm_rows:
-        buffer_left = r["home_qty"] - r["physical_units_exposed"]
+        buffer_left = r["owned_qty"] - r["physical_units_exposed"]
         flag = "OVERSELL" if buffer_left < 0 else "OK"
         if buffer_left < 0:
             oversell_count += 1
         print(
-            f"[{flag:8}] {r['canonical_sku']:14} | Home={r['home_qty']:2d} | Exposed={r['physical_units_exposed']:2d} | "
-            f"Buffer={buffer_left:+3d} | Offers: {r['offers']}"
+            f"[{flag:8}] {r['canonical_sku']:14} | Owned={r['owned_qty']:4d} | Exposed={r['physical_units_exposed']:2d} | "
+            f"Buffer={buffer_left:+4d} | Offers: {r['offers']}"
         )
     print(f"Total Amazon FBM oversell conflicts: {oversell_count}\n")
 
@@ -838,26 +953,25 @@ def cmd_drift(db_path: Path) -> None:
 
     print("=== 2A. TRUE NON-KITTABLE ZERO / LOW STOCK (API Zero/Cap Candidates) ===")
     for r in non_kitted:
-        total_phys = r["home_qty"] + r["nj_qty"]
         print(
-            f"{r['platform_sku']:14} -> {r['canonical_sku']:14} | Phys(Hm+NJ)={total_phys:2d} "
+            f"{r['platform_sku']:14} -> {r['canonical_sku']:14} | Owned={r['owned_qty']:2d} "
             f"(FBA={r['fba_qty']:2d}) | WM YTD={r['ytd_units']:2d} | {r['product_name']}"
         )
 
     print("\n=== 2B. KITTED-ON-DEMAND STARTER SETS (NOT True OOS — Buildable From Components) ===")
     for r in kitted:
-        total_phys = r["home_qty"] + r["nj_qty"]
         buildable, recipe = buildable_map.get(r["canonical_sku"], (0, ""))
         print(
-            f"{r['platform_sku']:14} -> {r['canonical_sku']:14} | PreBuilt={total_phys:2d} | "
-            f"BuildableAtHome={buildable:2d} (FBA={r['fba_qty']:2d}) | {recipe}"
+            f"{r['platform_sku']:14} -> {r['canonical_sku']:14} | PreBuilt={r['owned_qty']:3d} | "
+            f"BuildableOwned={buildable:4d} (FBA={r['fba_qty']:2d}) | {recipe}"
         )
 
 
 def cmd_restock_plan(db_path: Path) -> None:
-    """Generate Tier 1 Ready-to-Pick vs. Tier 2 Optional Kitted Home-Closet FBA Plan."""
+    """Generate Tier 1 Ready-to-Pick vs. Tier 2 Optional Kitted FBA Plan from `owned_local`."""
     with connect_db(db_path) as conn:
-        buildable_map = get_buildable_at_home_map(conn)
+        ensure_schema(conn)
+        buildable_map = get_buildable_owned_map(conn)
         rec_rows = conn.execute(
             """
             SELECT
@@ -872,24 +986,21 @@ def cmd_restock_plan(db_path: Path) -> None:
                 c.recommended_restock_qty AS rec_qty,
                 c.sales_30d,
                 c.price_usd,
-                COALESCE(hm.qty, 0) AS home_qty,
-                COALESCE(nj.qty, 0) AS nj_qty,
+                COALESCE(ol.qty, 0) AS owned_qty,
                 p.single_weight_lbs
             FROM channel_listings c
             JOIN sku_crosswalk x ON x.platform = c.platform AND x.platform_sku = c.platform_sku
             JOIN products p ON p.canonical_sku = c.canonical_sku
-            LEFT JOIN stock_pools hm
-                ON hm.canonical_sku = c.canonical_sku AND hm.pool_name = 'home_closet'
-                AND hm.disposition = 'sellable_clean'
-            LEFT JOIN stock_pools nj
-                ON nj.canonical_sku = c.canonical_sku AND nj.pool_name = 'hackensack_2244'
-                AND nj.disposition = 'sellable_clean'
+            LEFT JOIN stock_pools ol
+                ON ol.canonical_sku = c.canonical_sku AND ol.pool_name = ?
+                AND ol.disposition = 'sellable_clean'
             WHERE c.platform = 'amazon_fba' AND c.recommended_restock_qty > 0
             ORDER BY c.recommended_restock_qty DESC, c.sales_30d DESC
-            """
+            """,
+            (POOL_OWNED_LOCAL,),
         ).fetchall()
 
-        zero_fba_home_bars = conn.execute(
+        zero_fba_bars = conn.execute(
             """
             SELECT
                 c.platform_sku AS fba_msku,
@@ -898,41 +1009,42 @@ def cmd_restock_plan(db_path: Path) -> None:
                 x.asin,
                 x.fnsku,
                 x.requires_x00_sticker,
-                COALESCE(hm.qty, 0) AS home_qty,
+                COALESCE(ol.qty, 0) AS owned_qty,
                 p.single_weight_lbs
             FROM channel_listings c
             JOIN sku_crosswalk x ON x.platform = c.platform AND x.platform_sku = c.platform_sku
             JOIN products p ON p.canonical_sku = c.canonical_sku
-            JOIN stock_pools hm
-                ON hm.canonical_sku = p.canonical_sku AND hm.pool_name = 'home_closet'
-                AND hm.disposition = 'sellable_clean'
+            JOIN stock_pools ol
+                ON ol.canonical_sku = p.canonical_sku AND ol.pool_name = ?
+                AND ol.disposition = 'sellable_clean'
             WHERE c.platform = 'amazon_fba'
               AND p.family = 'Magnetic Bars'
               AND x.units_per_offer = 1
               AND c.listed_qty = 0
-              AND hm.qty > 0
-            ORDER BY hm.qty DESC
-            """
+              AND ol.qty > 0
+            ORDER BY ol.qty DESC
+            """,
+            (POOL_OWNED_LOCAL,),
         ).fetchall()
 
-    print("=== WAVE 1 HOME-CLOSET FBA REPLENISHMENT PICK / LABEL / PACK PLAN ===")
-    print("Source: Dad's Home Closet ONLY (0 Hackensack Room 2244 pulls required)\n")
+    print("=== WAVE 1 OWNED_LOCAL FBA REPLENISHMENT PICK / LABEL / PACK PLAN ===")
+    print("Source: Unified owned_local pool (Home + Hackensack combined)\n")
     print("--- TIER 1: Ready-to-Pick (Pre-Built / Zero Kitting Required) ---")
     total_rec_shipped = 0
     total_weight = 0.0
     tier2_kitted: list[sqlite3.Row] = []
     for r in rec_rows:
-        pick_qty = min(r["rec_qty"], r["home_qty"])
+        pick_qty = min(r["rec_qty"], r["owned_qty"])
         if pick_qty == 0 and r["is_kitted_bundle"]:
             tier2_kitted.append(r)
             continue
         label = f"X00 STICKER ({r['fnsku']})" if r["requires_x00_sticker"] else "NO STICKER (B0 UPC)"
-        left_at_home = r["home_qty"] - pick_qty
+        left_owned = r["owned_qty"] - pick_qty
         total_rec_shipped += pick_qty
         total_weight += pick_qty * r["single_weight_lbs"]
         print(
-            f"{r['fba_msku']:14} | {r['asin']} | Rec:{r['rec_qty']:2d} | Home:{r['home_qty']:2d} | "
-            f"Pick:{pick_qty:2d} (Leave:{left_at_home:2d}) | {label:24} | {r['product_name']}"
+            f"{r['fba_msku']:14} | {r['asin']} | Rec:{r['rec_qty']:2d} | Owned:{r['owned_qty']:4d} | "
+            f"Pick:{pick_qty:2d} (Leave:{left_owned:4d}) | {label:24} | {r['product_name']}"
         )
     print(f"\nTier 1 Ready-to-Pick Units: {total_rec_shipped} (Est. product weight: {total_weight:.1f} lbs)")
 
@@ -942,14 +1054,14 @@ def cmd_restock_plan(db_path: Path) -> None:
             buildable, recipe = buildable_map.get(r["canonical_sku"], (0, ""))
             print(
                 f"{r['fba_msku']:14} | {r['asin']} | Rec:{r['rec_qty']:2d} | PreBuilt:0 | "
-                f"BuildableAtHome:{buildable:2d} | Components: {recipe}"
+                f"BuildableOwned:{buildable:4d} | Components: {recipe}"
             )
 
-    print("\n--- High-ROI 0-FBA Home Closet Add-Ons (12\" Magnetic Knife Bars) ---")
-    for r in zero_fba_home_bars:
+    print("\n--- High-ROI 0-FBA Owned Add-Ons (12\" Magnetic Knife Bars) ---")
+    for r in zero_fba_bars:
         label = f"X00 STICKER ({r['fnsku']})" if r["requires_x00_sticker"] else "NO STICKER (B0 UPC)"
         print(
-            f"{r['fba_msku']:14} | {r['asin']} | FBA:0 | Home:{r['home_qty']:2d} | {label:24} | {r['product_name']}"
+            f"{r['fba_msku']:14} | {r['asin']} | FBA:0 | Owned:{r['owned_qty']:4d} | {label:24} | {r['product_name']}"
         )
 
 
@@ -961,11 +1073,12 @@ def cmd_kit(
     actor: str,
     notes: str,
 ) -> None:
-    """Assemble `qty` Starter Sets in `home_closet` by atomically consuming BOM components."""
+    """Assemble `qty` Starter Sets in `owned_local` by atomically consuming BOM components."""
     if qty <= 0:
         raise ValueError("--qty must be positive")
     now = utc_now_iso()
     with connect_db(db_path) as conn:
+        ensure_schema(conn)
         bom_rows = conn.execute(
             "SELECT component_sku, qty_per_kit FROM product_bom WHERE parent_sku = ? ORDER BY component_sku",
             (canonical_sku,),
@@ -979,23 +1092,23 @@ def cmd_kit(
             row = conn.execute(
                 """
                 SELECT qty FROM stock_pools
-                WHERE canonical_sku = ? AND pool_name = 'home_closet'
+                WHERE canonical_sku = ? AND pool_name = ?
                   AND disposition = 'sellable_clean' AND label_state = 'factory_upc'
                 """,
-                (b["component_sku"],),
+                (b["component_sku"], POOL_OWNED_LOCAL),
             ).fetchone()
             have = row["qty"] if row else 0
             if have < needed:
-                raise ValueError(f"Insufficient home_closet {b['component_sku']}: have {have}, need {needed}")
+                raise ValueError(f"Insufficient owned_local {b['component_sku']}: have {have}, need {needed}")
             comp_updates.append((b["component_sku"], have, have - needed))
 
         p_row = conn.execute(
             """
             SELECT qty FROM stock_pools
-            WHERE canonical_sku = ? AND pool_name = 'home_closet'
+            WHERE canonical_sku = ? AND pool_name = ?
               AND disposition = 'sellable_clean' AND label_state = 'factory_upc'
             """,
-            (canonical_sku,),
+            (canonical_sku, POOL_OWNED_LOCAL),
         ).fetchone()
         p_old = p_row["qty"] if p_row else 0
         p_new = p_old + qty
@@ -1004,10 +1117,10 @@ def cmd_kit(
             conn.execute(
                 """
                 UPDATE stock_pools SET qty = ?, updated_at = ?
-                WHERE canonical_sku = ? AND pool_name = 'home_closet'
+                WHERE canonical_sku = ? AND pool_name = ?
                   AND disposition = 'sellable_clean' AND label_state = 'factory_upc'
                 """,
-                (c_new, now, comp_sku),
+                (c_new, now, comp_sku, POOL_OWNED_LOCAL),
             )
             conn.execute(
                 """
@@ -1015,21 +1128,21 @@ def cmd_kit(
                     canonical_sku, pool_name, disposition, label_state,
                     old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
                 )
-                VALUES (?, 'home_closet', 'sellable_clean', 'factory_upc', ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, 'sellable_clean', 'factory_upc', ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (comp_sku, c_old, c_new, c_new - c_old, f"Consumed for kitting {qty}x {canonical_sku}", actor, notes, now),
+                (comp_sku, POOL_OWNED_LOCAL, c_old, c_new, c_new - c_old, f"Consumed for kitting {qty}x {canonical_sku}", actor, notes, now),
             )
 
         conn.execute(
             """
             INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
-            VALUES (?, 'home_closet', 'sellable_clean', 'factory_upc', ?, 0, ?, ?)
+            VALUES (?, ?, 'sellable_clean', 'factory_upc', ?, 0, ?, ?)
             ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
                 qty = excluded.qty,
                 updated_at = excluded.updated_at,
                 notes = excluded.notes
             """,
-            (canonical_sku, p_new, now, notes or f"Kitted +{qty} from BOM components"),
+            (canonical_sku, POOL_OWNED_LOCAL, p_new, now, notes or f"Kitted +{qty} from BOM components"),
         )
         conn.execute(
             """
@@ -1037,11 +1150,11 @@ def cmd_kit(
                 canonical_sku, pool_name, disposition, label_state,
                 old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
             )
-            VALUES (?, 'home_closet', 'sellable_clean', 'factory_upc', ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, 'sellable_clean', 'factory_upc', ?, ?, ?, ?, ?, ?, ?)
             """,
-            (canonical_sku, p_old, p_new, qty, "Kitted from BOM components", actor, notes, now),
+            (canonical_sku, POOL_OWNED_LOCAL, p_old, p_new, qty, "Kitted from BOM components", actor, notes, now),
         )
-    print(f"Kitted +{qty} {canonical_sku} in home_closet ({p_old}->{p_new}); consumed BOM components.")
+    print(f"Kitted +{qty} {canonical_sku} in owned_local ({p_old}->{p_new}); consumed BOM components.")
 
 
 def cmd_log_return(
@@ -1054,34 +1167,35 @@ def cmd_log_return(
     notes: str,
     actor: str,
 ) -> None:
-    """Log incoming uninspected returns (e.g., Walmart UPC-relabeled box) into quarantine."""
+    """Log incoming uninspected returns (e.g., Walmart UPC-relabeled box) into `returns_quarantine`."""
     if qty <= 0:
         raise ValueError("--qty must be positive")
     now = utc_now_iso()
     with connect_db(db_path) as conn:
+        ensure_schema(conn)
         exists = conn.execute("SELECT 1 FROM products WHERE canonical_sku = ?", (canonical_sku,)).fetchone()
         if not exists:
             raise ValueError(f"Unknown canonical_sku: {canonical_sku}")
         cur = conn.execute(
             """
             SELECT qty FROM stock_pools
-            WHERE canonical_sku = ? AND pool_name = 'home_returns_quarantine'
+            WHERE canonical_sku = ? AND pool_name = ?
               AND disposition = 'return_uninspected' AND label_state = ?
             """,
-            (canonical_sku, label_state),
+            (canonical_sku, POOL_RETURNS_QUARANTINE, label_state),
         ).fetchone()
         old_qty = cur["qty"] if cur else 0
         new_qty = old_qty + qty
         conn.execute(
             """
             INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
-            VALUES (?, 'home_returns_quarantine', 'return_uninspected', ?, ?, 0, ?, ?)
+            VALUES (?, ?, 'return_uninspected', ?, ?, 0, ?, ?)
             ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
                 qty = excluded.qty,
                 updated_at = excluded.updated_at,
                 notes = excluded.notes
             """,
-            (canonical_sku, label_state, new_qty, now, notes),
+            (canonical_sku, POOL_RETURNS_QUARANTINE, label_state, new_qty, now, notes),
         )
         conn.execute(
             """
@@ -1089,11 +1203,11 @@ def cmd_log_return(
                 canonical_sku, pool_name, disposition, label_state,
                 old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
             )
-            VALUES (?, 'home_returns_quarantine', 'return_uninspected', ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, 'return_uninspected', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (canonical_sku, label_state, old_qty, new_qty, qty, f"Return intake ({source})", actor, notes, now),
+            (canonical_sku, POOL_RETURNS_QUARANTINE, label_state, old_qty, new_qty, qty, f"Return intake ({source})", actor, notes, now),
         )
-    print(f"Logged +{qty} {canonical_sku} into home_returns_quarantine ({label_state}); total={new_qty}")
+    print(f"Logged +{qty} {canonical_sku} into returns_quarantine ({label_state}); total={new_qty}")
 
 
 def cmd_promote_return(
@@ -1105,53 +1219,54 @@ def cmd_promote_return(
     actor: str,
     notes: str,
 ) -> None:
-    """Promote inspected clean units from `home_returns_quarantine` into sellable `home_closet`."""
+    """Promote inspected clean units from `returns_quarantine` into sellable `owned_local`."""
     if qty <= 0:
         raise ValueError("--qty must be positive")
     now = utc_now_iso()
     with connect_db(db_path) as conn:
+        ensure_schema(conn)
         q_row = conn.execute(
             """
             SELECT qty FROM stock_pools
-            WHERE canonical_sku = ? AND pool_name = 'home_returns_quarantine'
+            WHERE canonical_sku = ? AND pool_name = ?
               AND disposition = 'return_uninspected' AND label_state = ?
             """,
-            (canonical_sku, label_state),
+            (canonical_sku, POOL_RETURNS_QUARANTINE, label_state),
         ).fetchone()
         q_old = q_row["qty"] if q_row else 0
         if q_old < qty:
             raise ValueError(f"Insufficient quarantine qty for {canonical_sku} ({label_state}): have {q_old}, need {qty}")
 
-        h_row = conn.execute(
+        o_row = conn.execute(
             """
             SELECT qty FROM stock_pools
-            WHERE canonical_sku = ? AND pool_name = 'home_closet'
+            WHERE canonical_sku = ? AND pool_name = ?
               AND disposition = 'sellable_clean' AND label_state = 'factory_upc'
             """,
-            (canonical_sku,),
+            (canonical_sku, POOL_OWNED_LOCAL),
         ).fetchone()
-        h_old = h_row["qty"] if h_row else 0
+        o_old = o_row["qty"] if o_row else 0
         q_new = q_old - qty
-        h_new = h_old + qty
+        o_new = o_old + qty
 
         conn.execute(
             """
             UPDATE stock_pools SET qty = ?, updated_at = ?
-            WHERE canonical_sku = ? AND pool_name = 'home_returns_quarantine'
+            WHERE canonical_sku = ? AND pool_name = ?
               AND disposition = 'return_uninspected' AND label_state = ?
             """,
-            (q_new, now, canonical_sku, label_state),
+            (q_new, now, canonical_sku, POOL_RETURNS_QUARANTINE, label_state),
         )
         conn.execute(
             """
             INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
-            VALUES (?, 'home_closet', 'sellable_clean', 'factory_upc', ?, 0, ?, ?)
+            VALUES (?, ?, 'sellable_clean', 'factory_upc', ?, 0, ?, ?)
             ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
                 qty = excluded.qty,
                 updated_at = excluded.updated_at,
                 notes = excluded.notes
             """,
-            (canonical_sku, h_new, now, notes or "Promoted from inspected return quarantine"),
+            (canonical_sku, POOL_OWNED_LOCAL, o_new, now, notes or "Promoted from inspected return quarantine"),
         )
         conn.execute(
             """
@@ -1159,9 +1274,9 @@ def cmd_promote_return(
                 canonical_sku, pool_name, disposition, label_state,
                 old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
             )
-            VALUES (?, 'home_returns_quarantine', 'return_uninspected', ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, 'return_uninspected', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (canonical_sku, label_state, q_old, q_new, -qty, "Promoted to clean home_closet", actor, notes, now),
+            (canonical_sku, POOL_RETURNS_QUARANTINE, label_state, q_old, q_new, -qty, "Promoted to clean owned_local", actor, notes, now),
         )
         conn.execute(
             """
@@ -1169,11 +1284,11 @@ def cmd_promote_return(
                 canonical_sku, pool_name, disposition, label_state,
                 old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
             )
-            VALUES (?, 'home_closet', 'sellable_clean', 'factory_upc', ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, 'sellable_clean', 'factory_upc', ?, ?, ?, ?, ?, ?, ?)
             """,
-            (canonical_sku, h_old, h_new, qty, "Promoted from inspected return quarantine", actor, notes, now),
+            (canonical_sku, POOL_OWNED_LOCAL, o_old, o_new, qty, "Promoted from inspected return quarantine", actor, notes, now),
         )
-    print(f"Promoted {qty} {canonical_sku} from quarantine ({q_old}->{q_new}) to clean home_closet ({h_old}->{h_new})")
+    print(f"Promoted {qty} {canonical_sku} from quarantine ({q_old}->{q_new}) to clean owned_local ({o_old}->{o_new})")
 
 
 def cmd_log_transfer(
@@ -1181,7 +1296,7 @@ def cmd_log_transfer(
     *,
     canonical_sku: str,
     qty: int,
-    from_pool: str = "home_closet",
+    from_pool: str = POOL_OWNED_LOCAL,
     from_disposition: str = "sellable_clean",
     from_label_state: str = "factory_upc",
     to_pool: str = "walmart_wfs_inbound",
@@ -1192,11 +1307,12 @@ def cmd_log_transfer(
     source_ref: str = "",
     notes: str = "",
 ) -> None:
-    """Atomically transfer `qty` units between stock pools (e.g., `home_closet` -> `walmart_wfs_inbound`)."""
+    """Atomically transfer `qty` units between stock pools (e.g., `owned_local` -> `walmart_wfs_inbound`)."""
     if qty <= 0:
         raise ValueError("--qty must be positive")
     now = utc_now_iso()
     with connect_db(db_path) as conn:
+        ensure_schema(conn)
         exists = conn.execute("SELECT 1 FROM products WHERE canonical_sku = ?", (canonical_sku,)).fetchone()
         if not exists:
             raise ValueError(f"Unknown canonical_sku: {canonical_sku}")
@@ -1301,27 +1417,27 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to silislick.db")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("init", help="Initialize/refresh silislick.db with verified counts and export crosswalk")
-    sub.add_parser("summary", help="Print physical stock & COGS summary across NJ, Home, and Quarantine")
-    sub.add_parser("drift", help="Audit Amazon FBM physical backing and flag Walmart 0/low-stock SKUs")
-    sub.add_parser("restock-plan", help="Generate Wave 1 Home-Closet FBA replenishment pick/label/pack plan")
+    sub.add_parser("init", help="Initialize/refresh silislick.db with verified baseline counts and export crosswalk")
+    sub.add_parser("summary", help="Print physical stock & COGS summary across owned_local and Quarantine")
+    sub.add_parser("drift", help="Audit self-fulfilled physical backing and flag Walmart 0/low-stock SKUs")
+    sub.add_parser("restock-plan", help="Generate Wave 1 owned_local FBA replenishment pick/label/pack plan")
 
-    p_ret = sub.add_parser("log-return", help="Log uninspected return units into home_returns_quarantine")
+    p_ret = sub.add_parser("log-return", help="Log uninspected return units into returns_quarantine")
     p_ret.add_argument("--sku", required=True, help="Canonical SKU (e.g. R5-BLK, STK-RED-4)")
     p_ret.add_argument("--qty", required=True, type=int, help="Unit count")
-    p_ret.add_argument("--source", default="walmart", choices=["walmart", "amazon", "shopify", "other"])
+    p_ret.add_argument("--source", default="walmart", choices=["walmart", "amazon", "shopify", "temu", "tiktok", "other"])
     p_ret.add_argument("--label-state", default="walmart_upc_relabeled", help="e.g. walmart_upc_relabeled, amazon_removal")
     p_ret.add_argument("--actor", default="Bill & Leonard")
     p_ret.add_argument("--notes", default="")
 
-    p_prom = sub.add_parser("promote-return", help="Promote inspected/clean units from quarantine to home_closet")
+    p_prom = sub.add_parser("promote-return", help="Promote inspected/clean units from returns_quarantine to owned_local")
     p_prom.add_argument("--sku", required=True, help="Canonical SKU")
     p_prom.add_argument("--qty", required=True, type=int, help="Clean unit count to promote")
     p_prom.add_argument("--label-state", default="walmart_upc_relabeled")
     p_prom.add_argument("--actor", default="Bill & Leonard")
     p_prom.add_argument("--notes", default="")
 
-    p_kit = sub.add_parser("kit", help="Assemble kitted Starter Sets in home_closet from BOM components")
+    p_kit = sub.add_parser("kit", help="Assemble kitted Starter Sets in owned_local from BOM components")
     p_kit.add_argument("--sku", required=True, help="Starter Set canonical SKU (e.g. SS-FBLU-BLK)")
     p_kit.add_argument("--qty", required=True, type=int, help="Number of Starter Sets to kit")
     p_kit.add_argument("--actor", default="Leonard")
@@ -1330,7 +1446,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr = sub.add_parser("log-transfer", help="Atomically transfer stock between pools (e.g., outbound WFS/FBA shipment)")
     p_tr.add_argument("--sku", required=True, help="Canonical SKU")
     p_tr.add_argument("--qty", required=True, type=int, help="Unit count to transfer")
-    p_tr.add_argument("--from-pool", default="home_closet")
+    p_tr.add_argument("--from-pool", default=POOL_OWNED_LOCAL)
     p_tr.add_argument("--from-disposition", default="sellable_clean")
     p_tr.add_argument("--from-label-state", default="factory_upc")
     p_tr.add_argument("--to-pool", default="walmart_wfs_inbound")

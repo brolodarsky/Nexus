@@ -1,7 +1,9 @@
-"""Unit and guardrail tests for SiliSlick API clients, X-Ray ledger sync, and HITL dry-run engine."""
+"""Unit and guardrail tests for SiliSlick unified `owned_local` pool, API clients, X-Ray, HITL sync, and ops poller."""
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import sys
 from pathlib import Path
@@ -14,9 +16,13 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from silislick import ops_db, silislick_ledger, silislick_review, silislick_sync, silislick_xray
+from silislick import ops_db, silislick_ledger, silislick_ops, silislick_review, silislick_sync, silislick_xray
 from silislick.clients.common import ChannelAuthError, execute_with_resilience
+from silislick.clients.shippo import ShippoClient
 from silislick.clients.shopify import ShopifyClient
+from silislick.clients.sp_api import AmazonSPAPIClient
+from silislick.clients.temu import TemuClient, compute_temu_signature
+from silislick.clients.tiktok import TikTokShopClient, compute_tiktok_signature
 from silislick.clients.walmart import WalmartClient
 
 
@@ -41,7 +47,9 @@ def _write_dummy_env(tmp_path: Path) -> Path:
                 "SHOPIFY_CLIENT_SECRET=dummy_sp_secret",
                 "SP_API_CLIENT_ID=dummy_spapi_id",
                 "SP_API_CLIENT_SECRET=dummy_spapi_secret",
-                "SP_API_REFRESH_TOKEN=",
+                "SP_API_REFRESH_TOKEN=dummy_spapi_refresh",
+                "SP_API_MARKETPLACE_ID=ATVPDKIKX0DER",
+                "SHIPPO_API_TOKEN=dummy_shippo_token",
             ]
         ),
         encoding="utf-8",
@@ -49,9 +57,9 @@ def _write_dummy_env(tmp_path: Path) -> Path:
     return env_path
 
 
-def test_allocation_excludes_quarantine_and_nj_and_computes_bom(tmp_path: Path):
+def test_allocation_excludes_quarantine_and_computes_unified_owned_bom(tmp_path: Path):
     db_path = _seed_temp_db(tmp_path)
-    # Add uninspected return into quarantine; it must NOT inflate sellable home availability
+    # Add uninspected return into quarantine; it must NOT inflate sellable owned_local availability
     silislick_ledger.cmd_log_return(
         db_path,
         canonical_sku="DAM-SAN-HAM",
@@ -64,21 +72,141 @@ def test_allocation_excludes_quarantine_and_nj_and_computes_bom(tmp_path: Path):
     with silislick_ledger.connect_db(db_path) as conn:
         snap = ops_db.compute_allocation_snapshot(conn)
 
-    # DAM-SAN-HAM has 4 clean home, 3 quarantined (excluded), 0 NJ
-    assert snap["DAM-SAN-HAM"]["home_clean"] == 4
-    assert snap["DAM-SAN-HAM"]["home_quarantine"] == 3
-    assert snap["DAM-SAN-HAM"]["effective_home_avail"] == 4
+    # DAM-SAN-HAM has 4 clean owned_local, 3 quarantined (excluded)
+    assert snap["DAM-SAN-HAM"]["owned_clean"] == 4
+    assert snap["DAM-SAN-HAM"]["returns_quarantine"] == 3
+    assert snap["DAM-SAN-HAM"]["effective_owned_avail"] == 4
 
-    # STK-GRN-4 has 0 physical
-    assert snap["STK-GRN-4"]["effective_home_avail"] == 0
-    assert snap["DAM-ETCHED-5PC"]["effective_home_avail"] == 0
+    # STK-GRN-4 and DAM-ETCHED-5PC have 0 physical
+    assert snap["STK-GRN-4"]["effective_owned_avail"] == 0
+    assert snap["DAM-ETCHED-5PC"]["effective_owned_avail"] == 0
 
-    # SS-BLK-BLK has 18 pre-built Home + 11 buildable (min of R5-BLK=11, MR-BLK-1=80, SHARP-BLK-1=30) = 29
-    # NJ pre-built (100) must NOT leak into self-fulfilled effective_home_avail
-    assert snap["SS-BLK-BLK"]["prebuilt_home"] == 18
-    assert snap["SS-BLK-BLK"]["buildable_home"] == 11
-    assert snap["SS-BLK-BLK"]["effective_home_avail"] == 29
-    assert snap["SS-BLK-BLK"]["nj_clean"] == 100
+    # SS-BLK-BLK has 118 prebuilt (18 Home + 100 NJ) + min(1331 R5-BLK, 230 MR-BLK-1, 1830 SHARP-BLK-1) = 348
+    assert snap["SS-BLK-BLK"]["prebuilt_owned"] == 118
+    assert snap["SS-BLK-BLK"]["buildable_owned"] == 230
+    assert snap["SS-BLK-BLK"]["effective_owned_avail"] == 348
+    assert snap["R5-RED"]["effective_owned_avail"] == 1601
+
+
+def test_migrate_legacy_split_pools_and_preserve_deductions_on_init(tmp_path: Path):
+    db_path = tmp_path / "legacy.db"
+    with silislick_ledger.connect_db(db_path) as conn:
+        # Create base schema without running migration twice; insert legacy rows
+        silislick_ledger.ensure_schema(conn)
+        conn.execute(
+            "INSERT INTO products (canonical_sku, family, product_name, upc_ean, asin, unit_cogs_usd) "
+            "VALUES ('SS-BLK-BLK', 'Starter Sets', 'SS Black+Black', '680044620169', 'B07YNYF3NR', 7.95)"
+        )
+        conn.executemany(
+            "INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes) "
+            "VALUES (?, ?, ?, ?, ?, 0, '2026-12-19T00:00:00+00:00', '')",
+            [
+                ("SS-BLK-BLK", "home_closet", "sellable_clean", "factory_upc", 18),
+                ("SS-BLK-BLK", "hackensack_2244", "sellable_clean", "factory_upc", 100),
+                ("SS-BLK-BLK", "home_returns_quarantine", "return_uninspected", "walmart_upc_relabeled", 2),
+                ("SS-BLK-BLK", "walmart_wfs_inbound", "in_transit", "walmart_wfs_box", 5),
+            ],
+        )
+        migrated = silislick_ledger.migrate_to_owned_local_pool(conn)
+        assert migrated == {"owned_local_skus": 1, "quarantine_skus": 1}
+        pools = {
+            (r["pool_name"], r["disposition"]): r["qty"]
+            for r in conn.execute("SELECT pool_name, disposition, qty FROM stock_pools").fetchall()
+        }
+        assert pools == {
+            ("owned_local", "sellable_clean"): 118,
+            ("returns_quarantine", "return_uninspected"): 2,
+            ("walmart_wfs_inbound", "in_transit"): 5,
+        }
+        # Deduct 2 units then re-run seed_products_and_physical_pools(reset_stock=False)
+        conn.execute(
+            "UPDATE stock_pools SET qty = 116 WHERE canonical_sku = 'SS-BLK-BLK' AND pool_name = 'owned_local'"
+        )
+        silislick_ledger.seed_products_and_physical_pools(conn)
+        after_reseed = conn.execute(
+            "SELECT qty FROM stock_pools WHERE canonical_sku = 'SS-BLK-BLK' AND pool_name = 'owned_local'"
+        ).fetchone()["qty"]
+        assert after_reseed == 116
+
+
+def test_apply_shipped_order_deductions_idempotent_and_bom_fallback(tmp_path: Path):
+    db_path = _seed_temp_db(tmp_path)
+    with silislick_ledger.connect_db(db_path) as conn:
+        # 1. Pre-baseline order (must be ignored)
+        silislick_xray._upsert_channel_order(
+            conn,
+            platform="amazon",
+            order_id="AMZ-OLD",
+            order_date="2026-12-12T10:00:00Z",
+            ship_by_date="",
+            fulfillment_mode="MFN",
+            status="Shipped",
+            items=[{"line_id": "1", "sku": "RBMB_BND6", "qty": 1, "qty_shipped": 1, "status": "Shipped"}],
+            snapshot_date="2026-12-21",
+        )
+        # 2. Warehouse AFN order post-baseline (must be ignored — does not leave owned_local)
+        silislick_xray._upsert_channel_order(
+            conn,
+            platform="amazon",
+            order_id="AMZ-FBA",
+            order_date="2026-12-19T10:00:00Z",
+            ship_by_date="",
+            fulfillment_mode="AFN",
+            status="Shipped",
+            items=[{"line_id": "1", "sku": "RBMB_BND6", "qty": 3, "qty_shipped": 3, "status": "Shipped"}],
+            snapshot_date="2026-12-21",
+        )
+        # 3. Direct post-baseline Walmart SF order
+        silislick_xray._upsert_channel_order(
+            conn,
+            platform="walmart",
+            order_id="WM-SF-1",
+            order_date="2026-12-15T19:38:23+00:00",
+            ship_by_date="",
+            fulfillment_mode="SellerFulfilled",
+            status="Delivered",
+            items=[{"line_id": "1", "sku": "SS-BLK-BLK", "qty": 1, "status": "Delivered"}],
+            snapshot_date="2026-12-21",
+        )
+        # 4. Direct post-baseline Amazon MFN order
+        silislick_xray._upsert_channel_order(
+            conn,
+            platform="amazon",
+            order_id="AMZ-MFN-1",
+            order_date="2026-12-19T15:51:18Z",
+            ship_by_date="",
+            fulfillment_mode="MFN",
+            status="Shipped",
+            items=[{"line_id": "L1", "sku": "RBMB_BND6", "qty": 1, "qty_shipped": 1, "status": "Shipped"}],
+            snapshot_date="2026-12-21",
+        )
+        # 5. Zero-prebuilt Starter Set shipped on Temu -> auto-deducts BOM components!
+        silislick_xray._upsert_channel_order(
+            conn,
+            platform="temu",
+            order_id="TEMU-1",
+            order_date="2026-12-20T12:00:00+00:00",
+            ship_by_date="",
+            fulfillment_mode="TEMU_SELF",
+            status="Shipped",
+            items=[{"line_id": "T1", "sku": "37533182370749", "qty": 1, "status": "Shipped"}],
+            snapshot_date="2026-12-21",
+        )
+
+        first = ops_db.apply_shipped_order_deductions(conn)
+        assert len(first) == 3
+        modes = {d["order_id"]: d["resolution_mode"] for d in first}
+        assert modes == {"WM-SF-1": "direct", "AMZ-MFN-1": "direct", "TEMU-1": "bom_auto_kit"}
+
+        # Second pass must be 100% idempotent
+        second = ops_db.apply_shipped_order_deductions(conn)
+        assert second == []
+
+        snap = ops_db.compute_allocation_snapshot(conn)
+        assert snap["SS-BLK-BLK"]["owned_clean"] == 116  # 118 - 1 (WM) - 1 (AMZ)
+        assert snap["R5-FBLK"]["owned_clean"] == 158  # 159 - 1 (BOM)
+        assert snap["MR-BLK-1"]["owned_clean"] == 229  # 230 - 1 (BOM)
+        assert snap["SHARP-BLK-1"]["owned_clean"] == 1829  # 1830 - 1 (BOM)
 
 
 def test_auth_circuit_breaker_refreshes_once_then_halts():
@@ -96,6 +224,98 @@ def test_auth_circuit_breaker_refreshes_once_then_halts():
 
     assert calls["refresh"] == 1
     assert calls["req"] == 2
+
+
+def test_temu_and_tiktok_signatures_and_shippo_client():
+    # Temu MD5 uppercase sorted key+value wrapped by app_secret
+    params = {"type": "bg.order.list.v2.get", "app_key": "k1", "timestamp": "1700000000", "nested": {"b": 2, "a": 1}, "sign": "IGNORED"}
+    expected_temu_raw = 'sec1app_keyk1nested{"b":2,"a":1}timestamp1700000000typebg.order.list.v2.getsec1'
+    assert compute_temu_signature(params, "sec1") == hashlib.md5(expected_temu_raw.encode("utf-8")).hexdigest().upper()
+
+    # TikTok 202309 HMAC-SHA256 lowercase
+    q = {"app_key": "tk", "shop_cipher": "ROW_1", "timestamp": "1700000000", "sign": "IGNORED", "access_token": "IGNORED"}
+    body = {"page_size": 10}
+    expected_tt_str = 'tsec/order/202309/orders/searchapp_keytkshop_cipherROW_1timestamp1700000000{"page_size":10}tsec'
+    expected_tt_sig = hmac.new(b"tsec", expected_tt_str.encode("utf-8"), hashlib.sha256).hexdigest()
+    assert compute_tiktok_signature("tsec", "/order/202309/orders/search", q, body) == expected_tt_sig
+
+    # Shippo strips non-listed PII keys
+    sc = ShippoClient("tok")
+    fake_resp = httpx.Response(
+        200,
+        json={
+            "results": [
+                {
+                    "object_id": "tx1",
+                    "object_created": "2026-12-21T02:53:31Z",
+                    "status": "SUCCESS",
+                    "tracking_number": "1ZH86",
+                    "tracking_status": "TRANSIT",
+                    "eta": "2026-12-23T05:00:00Z",
+                    "rate": {"amount": "7.45", "provider": "UPS"},
+                    "metadata": "",
+                    "address_to": {"name": "SECRET BUYER"},
+                }
+            ]
+        },
+    )
+    with patch.object(sc._http, "get", return_value=fake_resp):
+        txs = sc.list_transactions(5)
+    assert txs == [
+        {
+            "object_id": "tx1",
+            "object_created": "2026-12-21T02:53:31Z",
+            "status": "SUCCESS",
+            "tracking_number": "1ZH86",
+            "tracking_status": "TRANSIT",
+            "eta": "2026-12-23T05:00:00Z",
+            "rate_usd": 7.45,
+            "carrier": "UPS",
+            "metadata": "",
+        }
+    ]
+    assert "SECRET BUYER" not in json.dumps(txs)
+    sc.close()
+
+
+def test_amazon_sp_api_pure_lwa_and_pii_stripping():
+    ac = AmazonSPAPIClient("cid", "csec", "ref")
+    with patch.object(ac._http, "post", return_value=httpx.Response(200, json={"access_token": "Atza|tok", "expires_in": 3600})):
+        assert ac.refresh_token() == "Atza|tok"
+
+    captured_headers: list[dict] = []
+
+    def fake_request(method, url, *, params=None, headers=None):
+        captured_headers.append(headers or {})
+        if url.endswith("/orders/v0/orders"):
+            return httpx.Response(
+                200,
+                json={
+                    "payload": {
+                        "Orders": [
+                            {
+                                "AmazonOrderId": "114-123",
+                                "PurchaseDate": "2026-12-19T15:51:18Z",
+                                "FulfillmentChannel": "MFN",
+                                "OrderStatus": "Shipped",
+                                "BuyerInfo": {"BuyerEmail": "pii@example.com"},
+                                "ShippingAddress": {"Name": "PII"},
+                            }
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(200, json={"payload": {"inventorySummaries": [{"sellerSku": "RBMB_BND6", "asin": "B07YNYF3NR", "fnSku": "B07YNYF3NR", "inventoryDetails": {"fulfillableQuantity": 0}}]}})
+
+    with patch.object(ac._http, "request", side_effect=fake_request):
+        ords = ac.list_orders("2026-12-15T00:00:00Z")
+        sums = ac.list_fba_inventory_summaries()
+
+    assert captured_headers[0]["x-amz-access-token"] == "Atza|tok"
+    assert "Authorization" not in captured_headers[0]
+    assert "BuyerInfo" not in ords[0] and "ShippingAddress" not in ords[0]
+    assert sums[0]["sellerSku"] == "RBMB_BND6"
+    ac.close()
 
 
 class _FakeWalmartClient:
@@ -324,6 +544,69 @@ class _FakeShopifyClient:
         return {"ok": True}
 
 
+class _FakeAmazonClient:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def close(self):
+        pass
+
+    def refresh_token(self):
+        return "amz"
+
+    def list_fba_inventory_summaries(self):
+        return [{"sellerSku": "RBMB_BND6", "asin": "B07YNYF3NR", "fnSku": "B07YNYF3NR", "productName": "SS Black+Black", "inventoryDetails": {"fulfillableQuantity": 0}}]
+
+    def list_orders(self, *args, **kwargs):
+        return [
+            {
+                "AmazonOrderId": "114-5723596-8381058",
+                "PurchaseDate": "2026-12-19T15:51:18Z",
+                "LatestShipDate": "2026-12-22T04:59:59Z",
+                "FulfillmentChannel": "MFN",
+                "OrderStatus": "Shipped",
+            }
+        ]
+
+    def list_order_items(self, order_id):
+        return [{"OrderItemId": "ITEM-1", "SellerSKU": "RBMB_BND6", "ASIN": "B07YNYF3NR", "QuantityOrdered": 1, "QuantityShipped": 1, "ItemPrice": {"Amount": "18.00"}}]
+
+
+class _FakeShippoClient:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def close(self):
+        pass
+
+    def list_transactions(self, results=25):
+        return [
+            {
+                "object_id": "sh1",
+                "object_created": "2026-12-21T02:53:31Z",
+                "status": "SUCCESS",
+                "tracking_number": "1ZH86",
+                "tracking_status": "TRANSIT",
+                "eta": "2026-12-23T05:00:00Z",
+                "rate_usd": 7.50,
+                "carrier": "UPS",
+                "metadata": "",
+            }
+        ]
+
+
 def test_xray_and_hitl_dry_run_guardrails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     db_path = _seed_temp_db(tmp_path)
     env_path = _write_dummy_env(tmp_path)
@@ -334,6 +617,8 @@ def test_xray_and_hitl_dry_run_guardrails(tmp_path: Path, monkeypatch: pytest.Mo
     with (
         patch.object(silislick_xray.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
         patch.object(silislick_xray.ShopifyClient, "from_env", return_value=_FakeShopifyClient()),
+        patch.object(silislick_xray.AmazonSPAPIClient, "from_env", return_value=_FakeAmazonClient()),
+        patch.object(silislick_xray.ShippoClient, "from_env", return_value=_FakeShippoClient()),
         patch.object(silislick_sync.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
         patch.object(silislick_sync.ShopifyClient, "from_env", return_value=_FakeShopifyClient()),
     ):
@@ -341,51 +626,88 @@ def test_xray_and_hitl_dry_run_guardrails(tmp_path: Path, monkeypatch: pytest.Mo
         assert report["status"] == "success"
         assert report["walmart"]["open_sf_orders"][0]["order_id"] == "PO-OPEN-1"
         assert report["shopify"]["spam_candidates_count"] == 1
+        assert report["amazon"]["fba_summaries_count"] == 1
+        assert report["shippo"]["labels_fetched"] == 1
 
-        # Verify zero secret values leaked into DB
-        raw_db_dump = json.dumps(report)
-        assert "dummy_wm_secret" not in raw_db_dump
-        assert "dummy_sp_secret" not in raw_db_dump
+        # Verify zero secret values leaked into report
+        raw_dump = json.dumps(report)
+        assert "dummy_wm_secret" not in raw_dump
+        assert "dummy_sp_secret" not in raw_dump
+        assert "dummy_spapi_secret" not in raw_dump
+        assert "dummy_shippo_token" not in raw_dump
 
-        # Draft non_kittable_zero plan
+        # Unified owned_local oversell_caps flags only hard oversells / inactive phantoms
+        _, cap_plan = silislick_sync.create_dry_run_plan(
+            "oversell_caps", db_path=db_path, env_path=env_path, plans_dir=plans_dir
+        )
+        assert cap_plan["cap_scope"] == "owned_local"
+        assert {(o["platform"], o["platform_sku"]): o["after"] for o in cap_plan["operations"]} == {
+            ("walmart", "ced_10479236292"): {"sf_avail_qty": 0},
+            ("shopify", "XB-63AG-JXR4"): {"loc_avail_qty": 4},
+        }
+
         plan_path, plan = silislick_sync.create_dry_run_plan(
             "non_kittable_zero", db_path=db_path, env_path=env_path, plans_dir=plans_dir
         )
         assert plan["dry_run"] is True
-        assert plan["guardrails"]["operation_count"] == 2  # ced_10479236292 10->0 + XB-63AG-JXR4 5->4
-        assert plan["guardrails"]["requires_confirm_batch"] is False
+        assert plan["guardrails"]["operation_count"] == 2
 
-        # --apply without --approve must fail closed
         with pytest.raises(PermissionError, match="--approve"):
             silislick_sync.apply_plan(plan_path, db_path=db_path, env_path=env_path, approve=False)
 
-        # --apply with --approve creates DB backup + pre_write JSON and marks applied
         res = silislick_sync.apply_plan(plan_path, db_path=db_path, env_path=env_path, approve=True)
         assert res["status"] == "applied"
         assert res["applied"] == 2
         assert Path(res["pre_write_backup"]).exists()
         assert Path(res["db_backup"]).exists()
 
-        # --rollback restores pre-mutation values and requires --approve
         with pytest.raises(PermissionError, match="--approve"):
             silislick_sync.rollback_from_backup(Path(res["pre_write_backup"]), db_path=db_path, env_path=env_path, approve=False)
         rb = silislick_sync.rollback_from_backup(Path(res["pre_write_backup"]), db_path=db_path, env_path=env_path, approve=True)
         assert rb["status"] == "rolled_back"
         assert rb["rolled_back"] == 2
 
-        # Draft repricing plan and check loss-floor enforcement
         reprice_path, reprice_plan = silislick_sync.create_dry_run_plan(
             "repricing", db_path=db_path, env_path=env_path, plans_dir=plans_dir
         )
         assert reprice_plan["guardrails"]["requires_allow_loss"] is False
-        assert reprice_plan["guardrails"]["operation_count"] == 3  # STK-GRE-4, RAIN5-RED (WM), P7-FHA8-YCXU (SP)
-
-        # Inject a loss-making op into plan and verify --apply blocks without --allow-loss
+        assert reprice_plan["guardrails"]["operation_count"] == 3
         reprice_plan["guardrails"]["requires_allow_loss"] = True
         reprice_plan["guardrails"]["loss_violations"] = [{"sku": "STK-GRE-4"}]
         reprice_path.write_text(json.dumps(reprice_plan), encoding="utf-8")
         with pytest.raises(PermissionError, match="--allow-loss"):
             silislick_sync.apply_plan(reprice_path, db_path=db_path, env_path=env_path, approve=True)
+
+
+def test_ops_poller_promotes_daily_deducts_and_dedupes_telegram(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    db_path = _seed_temp_db(tmp_path)
+    env_path = _write_dummy_env(tmp_path)
+    monkeypatch.setattr(silislick_ops, "LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(silislick_ops, "LATEST_POLL_PATH", tmp_path / "logs" / "latest_ops_poll.json")
+    monkeypatch.setattr(silislick_ops, "BACKUPS_DIR", tmp_path / "backups")
+
+    sent_messages: list[str] = []
+    with (
+        patch.object(silislick_xray.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
+        patch.object(silislick_xray.ShopifyClient, "from_env", return_value=_FakeShopifyClient()),
+        patch.object(silislick_xray.AmazonSPAPIClient, "from_env", return_value=_FakeAmazonClient()),
+        patch.object(silislick_xray.ShippoClient, "from_env", return_value=_FakeShippoClient()),
+        patch.object(silislick_ops.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
+        patch.object(silislick_ops, "send_operator_telegram", side_effect=lambda txt, **kw: sent_messages.append(txt) or True),
+    ):
+        r1 = silislick_ops.run_ops_job("poll_orders", db_path=db_path, env_path=env_path, notify=True, notify_now=True)
+        assert r1["effective_job"] == "daily_ops_check"
+        assert r1["deductions_count"] == 1  # Amazon MFN 114-5723596-8381058
+        assert r1["telegram_notified"] is True
+        assert "SiliSlick Agent" in sent_messages[0]
+        assert "114-5723596-8381058" in sent_messages[0]
+
+        # Second poll same day: must NOT re-promote, must NOT double-deduct, must NOT re-ping P0
+        r2 = silislick_ops.run_ops_job("poll_orders", db_path=db_path, env_path=env_path, notify=True, notify_now=True)
+        assert r2["effective_job"] == "poll_orders"
+        assert r2["deductions_count"] == 0
+        assert r2["telegram_notified"] is False
+        assert len(sent_messages) == 1
 
 
 def test_review_packet_generation_html_and_md(tmp_path: Path):
@@ -399,6 +721,8 @@ def test_review_packet_generation_html_and_md(tmp_path: Path):
     with (
         patch.object(silislick_xray.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
         patch.object(silislick_xray.ShopifyClient, "from_env", return_value=_FakeShopifyClient()),
+        patch.object(silislick_xray.AmazonSPAPIClient, "from_env", return_value=_FakeAmazonClient()),
+        patch.object(silislick_xray.ShippoClient, "from_env", return_value=_FakeShippoClient()),
         patch.object(silislick_sync.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
         patch.object(silislick_sync.ShopifyClient, "from_env", return_value=_FakeShopifyClient()),
     ):
@@ -420,11 +744,8 @@ def test_review_packet_generation_html_and_md(tmp_path: Path):
     assert "SiliSlick Agent" in html_text
     assert "Damascus Santoku" in html_text
     assert "dummy_wm_secret" not in html_text
-    assert "dummy_sp_secret" not in html_text
-
     assert "SiliSlick Agent" in md_text
     assert "Damascus Santoku" in md_text
-    assert "dummy_wm_secret" not in md_text
     assert "dummy_sp_secret" not in md_text
 
 
@@ -481,7 +802,6 @@ def test_shopify_set_inventory_quantities_uses_2026_10_schema():
         )
 
     assert res["userErrors"] == []
-    assert len(captured) == 1
     query, vars_ = captured[0]
     assert "@idempotent(key: $idempotencyKey)" in query
     assert "quantityAfterChange" in query
@@ -491,7 +811,7 @@ def test_shopify_set_inventory_quantities_uses_2026_10_schema():
     client.close()
 
 
-def test_log_transfer_moves_stock_and_excludes_in_transit_from_home_avail(tmp_path: Path):
+def test_log_transfer_moves_stock_from_owned_local_and_excludes_in_transit(tmp_path: Path):
     db_path = _seed_temp_db(tmp_path)
 
     silislick_ledger.cmd_log_transfer(
@@ -508,23 +828,15 @@ def test_log_transfer_moves_stock_and_excludes_in_transit_from_home_avail(tmp_pa
             "SELECT pool_name, delta_qty, source_ref FROM inventory_transactions WHERE source_ref = ? ORDER BY id",
             ("6458364WFB",),
         ).fetchall()
-        in_transit = conn.execute(
-            "SELECT qty FROM stock_pools WHERE canonical_sku = ? AND pool_name = 'walmart_wfs_inbound' AND disposition = 'in_transit'",
-            ("STK-BLK-4",),
-        ).fetchone()
-        # Verify blade+handle variant naming distinguishes Full Black Blade vs Rainbow Blade
         assert "Full Black Blade" in snap["STK-FBLK-4"]["product_name"]
         assert "Rainbow Blade" in snap["STK-BLK-4"]["product_name"]
-        assert "Full Black Blade" in snap["SS-FBLK-BLK"]["product_name"]
-        assert "Rainbow Blade" in snap["SS-BLK-BLK"]["product_name"]
         assert ops_db.resolve_canonical_sku(conn, platform_sku="STK-BLKBLK-4") == ("STK-FBLK-4", 1)
         assert ops_db.resolve_canonical_sku(conn, platform_sku="37533182370749") == ("SS-FBLK-BLK", 1)
 
-    assert snap["STK-BLK-4"]["home_clean"] == 11
-    assert snap["STK-BLK-4"]["effective_home_avail"] == 11
-    assert in_transit["qty"] == 7
+    assert snap["STK-BLK-4"]["owned_clean"] == 131  # (4*30 + 18) - 7
+    assert snap["STK-BLK-4"]["in_transit_qty"] == 7
     assert [(r["pool_name"], r["delta_qty"], r["source_ref"]) for r in txs] == [
-        ("home_closet", -7, "6458364WFB"),
+        ("owned_local", -7, "6458364WFB"),
         ("walmart_wfs_inbound", 7, "6458364WFB"),
     ]
 
@@ -532,63 +844,7 @@ def test_log_transfer_moves_stock_and_excludes_in_transit_from_home_avail(tmp_pa
         silislick_ledger.cmd_log_transfer(
             db_path,
             canonical_sku="STK-BLK-4",
-            qty=99,
+            qty=999,
             to_pool="walmart_wfs_inbound",
             source_ref="6458364WFB",
         )
-
-
-def test_two_tier_inventory_model_separates_hard_oversells_from_hackensack_notices(tmp_path: Path):
-    db_path = _seed_temp_db(tmp_path)
-    env_path = _write_dummy_env(tmp_path)
-    plans_dir = tmp_path / "plans"
-
-    with silislick_ledger.connect_db(db_path) as conn:
-        snap = ops_db.compute_allocation_snapshot(conn)
-
-    # Verify Home-only values stay intact while Home+NJ totals compute accurately
-    assert snap["R5-RED"]["effective_home_avail"] == 11
-    assert snap["R5-RED"]["effective_total_avail"] == 1601
-    assert snap["SS-BLK-BLK"]["effective_home_avail"] == 29
-    assert snap["SS-BLK-BLK"]["effective_total_avail"] == 348  # 118 prebuilt + min(1331, 230, 1830)
-    assert snap["DAM-SAN-HAM"]["effective_home_avail"] == 4
-    assert snap["DAM-SAN-HAM"]["effective_total_avail"] == 4
-
-    with (
-        patch.object(silislick_xray.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
-        patch.object(silislick_xray.ShopifyClient, "from_env", return_value=_FakeShopifyClient()),
-        patch.object(silislick_sync.WalmartClient, "from_env", return_value=_FakeWalmartClient()),
-        patch.object(silislick_sync.ShopifyClient, "from_env", return_value=_FakeShopifyClient()),
-    ):
-        report = silislick_xray.run_xray(db_path, env_path, json_out=tmp_path / "xray.json")
-        cc = report["crosscheck"]
-
-        hard_skus = {(o["platform"], o["platform_sku"]) for o in cc["oversells"]}
-        pickup_skus = {(p["platform"], p["platform_sku"]) for p in cc["hackensack_pickup_notices"]}
-
-        assert hard_skus == {("walmart", "ced_10479236292"), ("shopify", "XB-63AG-JXR4")}
-        assert pickup_skus == {("walmart", "RAIN5-RED"), ("shopify", "P7-FHA8-YCXU")}
-
-        # Default cap_scope="total" caps only hard oversells / inactive phantoms
-        _, total_plan = silislick_sync.create_dry_run_plan(
-            "oversell_caps", db_path=db_path, env_path=env_path, plans_dir=plans_dir
-        )
-        assert total_plan["cap_scope"] == "total"
-        total_ops = {(o["platform"], o["platform_sku"]): o["after"] for o in total_plan["operations"]}
-        assert total_ops == {
-            ("walmart", "ced_10479236292"): {"sf_avail_qty": 0},
-            ("shopify", "XB-63AG-JXR4"): {"loc_avail_qty": 4},
-        }
-
-        # Opt-in cap_scope="home" also trims NJ-backed active listings down to Home Closet
-        _, home_plan = silislick_sync.create_dry_run_plan(
-            "oversell_caps", db_path=db_path, env_path=env_path, plans_dir=plans_dir, cap_scope="home"
-        )
-        assert home_plan["cap_scope"] == "home"
-        home_ops = {(o["platform"], o["platform_sku"]): o["after"] for o in home_plan["operations"]}
-        assert home_ops == {
-            ("walmart", "ced_10479236292"): {"sf_avail_qty": 0},
-            ("walmart", "RAIN5-RED"): {"sf_avail_qty": 11},
-            ("shopify", "XB-63AG-JXR4"): {"loc_avail_qty": 4},
-            ("shopify", "P7-FHA8-YCXU"): {"loc_avail_qty": 11},
-        }

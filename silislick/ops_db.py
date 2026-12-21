@@ -20,6 +20,19 @@ BACKUPS_DIR = SILISLICK_DIR / "backups"
 PLANS_DIR = SILISLICK_DIR / "plans"
 LOGS_DIR = SILISLICK_DIR / "logs"
 
+# Post-Dec-15 physical tally cutoff: only self-fulfilled shipped orders at/after this UTC timestamp
+# auto-deduct from `owned_local` (prevents double-counting orders already reflected in the baseline count).
+OWNED_LOCAL_BASELINE_UTC = "2026-12-15T19:00:00+00:00"
+
+# Self-fulfilled channel modes whose shipped orders leave our `owned_local` possession.
+# Warehouse modes (`AFN`, `FBA`, `WFSFulfilled`, `WFS`, `FBT`) are strictly excluded.
+SELF_FULFILLED_MODES: frozenset[str] = frozenset(
+    {"SellerFulfilled", "MFN", "FBM", "SHOPIFY_SELF", "TEMU_SELF", "TIKTOK_SELF", "SELF"}
+)
+SHIPPED_ORDER_STATUSES: frozenset[str] = frozenset(
+    {"shipped", "delivered", "fulfilled", "receipted", "completed", "in_transit", "partiallyshipped"}
+)
+
 # Multi-pack UPC/EAN -> (canonical_sku, units_per_offer) verified from Inventory+Report + Shopify/Walmart catalogs.
 # Note: 6-pack Magnetic Bar titles on Shopify swapped Black/Red vs UPC series; UPC series matches Amazon catalog packs.
 MULTIPACK_UPC_MAP: dict[str, tuple[str, int]] = {
@@ -220,7 +233,8 @@ def ensure_ops_schema(conn: sqlite3.Connection) -> None:
             payload_json TEXT NOT NULL DEFAULT '{}',
             resolved INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL,
-            last_seen_at TEXT NOT NULL
+            last_seen_at TEXT NOT NULL,
+            last_notified_at TEXT NOT NULL DEFAULT ''
         );
 
         CREATE TABLE IF NOT EXISTS api_credentials_meta (
@@ -267,8 +281,38 @@ def ensure_ops_schema(conn: sqlite3.Connection) -> None:
             snapshot_date TEXT NOT NULL,
             PRIMARY KEY (platform, return_id, platform_sku)
         );
+
+        -- Idempotency ledger guaranteeing each shipped self-fulfilled order line deducts `owned_local` at most once
+        CREATE TABLE IF NOT EXISTS order_inventory_deductions (
+            platform TEXT NOT NULL,
+            order_id TEXT NOT NULL,
+            line_key TEXT NOT NULL,
+            platform_sku TEXT NOT NULL,
+            canonical_sku TEXT NOT NULL,
+            units_deducted INTEGER NOT NULL,
+            resolution_mode TEXT NOT NULL,
+            order_date TEXT NOT NULL,
+            deducted_at TEXT NOT NULL,
+            PRIMARY KEY (platform, order_id, line_key)
+        );
+
+        -- Non-PII GoShippo shipping label tracker (cross-checks self-ship dispatches without storing buyer addresses)
+        CREATE TABLE IF NOT EXISTS shippo_labels (
+            object_id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT '',
+            tracking_number TEXT NOT NULL DEFAULT '',
+            tracking_status TEXT NOT NULL DEFAULT '',
+            eta TEXT NOT NULL DEFAULT '',
+            rate_usd REAL NOT NULL DEFAULT 0.0,
+            carrier TEXT NOT NULL DEFAULT '',
+            metadata TEXT NOT NULL DEFAULT '',
+            snapshot_date TEXT NOT NULL
+        );
         """
     )
+    # Safe in-place migration for existing silislick.db instances created before `last_notified_at`
+    _add_column_if_missing(conn, "alert_events", "last_notified_at", "TEXT NOT NULL DEFAULT ''")
 
 
 def build_upc_lookup(conn: sqlite3.Connection) -> dict[str, tuple[str, int]]:
@@ -312,14 +356,18 @@ def resolve_canonical_sku(
 
 
 def compute_allocation_snapshot(conn: sqlite3.Connection) -> dict[str, dict[str, Any]]:
-    """Compute Protocol §1.3 physical backing and BOM-kittable availability per canonical SKU."""
+    """Compute Protocol §1.3 unified `owned_local` backing and BOM-kittable availability per canonical SKU."""
     products = conn.execute("SELECT * FROM products ORDER BY canonical_sku").fetchall()
     pools: dict[tuple[str, str], int] = {}
+    in_transit_by_sku: dict[str, int] = {}
     for row in conn.execute(
         "SELECT canonical_sku, pool_name, disposition, SUM(qty) AS qty FROM stock_pools GROUP BY canonical_sku, pool_name, disposition"
     ).fetchall():
         key = (row["canonical_sku"], f"{row['pool_name']}:{row['disposition']}")
-        pools[key] = int(row["qty"] or 0)
+        qty = int(row["qty"] or 0)
+        pools[key] = qty
+        if row["disposition"] == "in_transit" and qty > 0:
+            in_transit_by_sku[row["canonical_sku"]] = in_transit_by_sku.get(row["canonical_sku"], 0) + qty
 
     bom_rows = conn.execute("SELECT parent_sku, component_sku, qty_per_kit FROM product_bom ORDER BY parent_sku, component_sku").fetchall()
     bom_by_parent: dict[str, list[tuple[str, int]]] = {}
@@ -329,9 +377,9 @@ def compute_allocation_snapshot(conn: sqlite3.Connection) -> dict[str, dict[str,
     snap: dict[str, dict[str, Any]] = {}
     for p in products:
         sku = p["canonical_sku"]
-        home_clean = pools.get((sku, "home_closet:sellable_clean"), 0)
-        home_quar = pools.get((sku, "home_returns_quarantine:return_uninspected"), 0)
-        nj_clean = pools.get((sku, "hackensack_2244:sellable_clean"), 0)
+        owned_clean = pools.get((sku, f"{ledger.POOL_OWNED_LOCAL}:sellable_clean"), 0)
+        returns_quar = pools.get((sku, f"{ledger.POOL_RETURNS_QUARANTINE}:return_uninspected"), 0)
+        in_transit_qty = in_transit_by_sku.get(sku, 0)
         snap[sku] = {
             "canonical_sku": sku,
             "family": p["family"],
@@ -341,38 +389,260 @@ def compute_allocation_snapshot(conn: sqlite3.Connection) -> dict[str, dict[str,
             "unit_cogs_usd": float(p["unit_cogs_usd"]),
             "sellerboard_cogs_usd": float(p["sellerboard_cogs_usd"]) if p["sellerboard_cogs_usd"] is not None else None,
             "is_kitted_bundle": bool(p["is_kitted_bundle"]),
-            "home_clean": home_clean,
-            "home_quarantine": home_quar,
-            "nj_clean": nj_clean,
-            "total_clean": home_clean + nj_clean,
-            "prebuilt_home": home_clean,
-            "buildable_home": 0,
-            "buildable_total": 0,
-            "effective_home_avail": home_clean,
-            "effective_total_avail": home_clean + nj_clean,
+            "owned_clean": owned_clean,
+            "returns_quarantine": returns_quar,
+            "in_transit_qty": in_transit_qty,
+            "prebuilt_owned": owned_clean,
+            "buildable_owned": 0,
+            "effective_owned_avail": owned_clean,
             "bom_components": [],
         }
 
     for parent_sku, comps in bom_by_parent.items():
         if parent_sku not in snap:
             continue
-        buildable_home = min(snap[c]["home_clean"] // max(1, q) for c, q in comps)
-        buildable_total = min((snap[c]["home_clean"] + snap[c]["nj_clean"]) // max(1, q) for c, q in comps)
-        snap[parent_sku]["buildable_home"] = buildable_home
-        snap[parent_sku]["buildable_total"] = buildable_total
-        snap[parent_sku]["effective_home_avail"] = snap[parent_sku]["home_clean"] + buildable_home
-        snap[parent_sku]["effective_total_avail"] = snap[parent_sku]["total_clean"] + buildable_total
+        # Integer floor division guarantees only complete Starter Sets count as kittable
+        buildable_owned = min(snap[c]["owned_clean"] // max(1, q) for c, q in comps)
+        snap[parent_sku]["buildable_owned"] = buildable_owned
+        snap[parent_sku]["effective_owned_avail"] = snap[parent_sku]["owned_clean"] + buildable_owned
         snap[parent_sku]["bom_components"] = [
             {
                 "component_sku": c,
                 "qty_per_kit": q,
-                "home_clean": snap[c]["home_clean"],
-                "nj_clean": snap[c]["nj_clean"],
+                "owned_clean": snap[c]["owned_clean"],
             }
             for c, q in comps
         ]
 
     return snap
+
+
+# Helper to decrement a single SKU from `owned_local` and append an immutable audit row.
+def _deduct_owned_local_unit(
+    conn: sqlite3.Connection,
+    *,
+    canonical_sku: str,
+    requested_qty: int,
+    reason: str,
+    source_ref: str,
+    now: str,
+) -> tuple[int, int, bool]:
+    """Subtract up to `requested_qty` from `owned_local` (clamped at 0); returns `(actual_deducted, new_qty, went_short)`."""
+    row = conn.execute(
+        """
+        SELECT qty FROM stock_pools
+        WHERE canonical_sku = ? AND pool_name = ?
+          AND disposition = 'sellable_clean' AND label_state = 'factory_upc'
+        """,
+        (canonical_sku, ledger.POOL_OWNED_LOCAL),
+    ).fetchone()
+    old_qty = int(row["qty"]) if row else 0
+    went_short = old_qty < requested_qty
+    new_qty = max(0, old_qty - requested_qty)
+    actual_deducted = old_qty - new_qty
+
+    conn.execute(
+        """
+        INSERT INTO stock_pools (canonical_sku, pool_name, disposition, label_state, qty, is_approx, updated_at, notes)
+        VALUES (?, ?, 'sellable_clean', 'factory_upc', ?, 0, ?, ?)
+        ON CONFLICT(canonical_sku, pool_name, disposition, label_state) DO UPDATE SET
+            qty = excluded.qty,
+            updated_at = excluded.updated_at
+        """,
+        (canonical_sku, ledger.POOL_OWNED_LOCAL, new_qty, now, reason),
+    )
+    conn.execute(
+        """
+        INSERT INTO inventory_transactions (
+            canonical_sku, pool_name, disposition, label_state,
+            old_qty, new_qty, delta_qty, reason, actor, source_ref, created_at
+        )
+        VALUES (?, ?, 'sellable_clean', 'factory_upc', ?, ?, ?, ?, 'silislick_ops', ?, ?)
+        """,
+        (canonical_sku, ledger.POOL_OWNED_LOCAL, old_qty, new_qty, -actual_deducted, reason, source_ref, now),
+    )
+    return actual_deducted, new_qty, went_short
+
+
+# Idempotent possession-boundary order deduction engine.
+# Only self-fulfilled orders placed at/after `baseline_utc` that have transitioned to a shipped status
+# deduct from `owned_local`; each `(platform, order_id, line_key)` is processed at most once.
+def apply_shipped_order_deductions(
+    conn: sqlite3.Connection,
+    *,
+    baseline_utc: str = OWNED_LOCAL_BASELINE_UTC,
+) -> list[dict[str, Any]]:
+    """Auto-deduct newly shipped self-fulfilled orders from `owned_local` (with BOM auto-kit fallback)."""
+    now = utc_now_iso()
+    upc_lookup = build_upc_lookup(conn)
+    applied: list[dict[str, Any]] = []
+
+    placeholders = ",".join("?" for _ in SELF_FULFILLED_MODES)
+    orders = conn.execute(
+        f"""
+        SELECT platform, order_id, order_date, fulfillment_mode, status, items_json
+        FROM channel_orders
+        WHERE fulfillment_mode IN ({placeholders})
+          AND order_date >= ?
+        ORDER BY order_date ASC, order_id ASC
+        """,
+        (*sorted(SELF_FULFILLED_MODES), baseline_utc),
+    ).fetchall()
+
+    for order in orders:
+        platform = order["platform"]
+        order_id = order["order_id"]
+        order_date = order["order_date"]
+        order_status = (order["status"] or "").strip().lower()
+        try:
+            items = json.loads(order["items_json"] or "[]")
+        except json.JSONDecodeError:
+            items = []
+
+        for idx, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            item_status = (item.get("status") or order_status).strip().lower()
+            is_partial = item_status == "partiallyshipped" or order_status == "partiallyshipped"
+            if item_status not in SHIPPED_ORDER_STATUSES and order_status not in SHIPPED_ORDER_STATUSES:
+                continue
+
+            # Prefer explicit shipped quantity when present (e.g., Amazon MFN `QuantityShipped`)
+            if item.get("qty_shipped") is not None:
+                shipped_qty = int(item.get("qty_shipped") or 0)
+            elif is_partial and item_status not in ("shipped", "delivered", "fulfilled", "receipted", "completed"):
+                shipped_qty = 0
+            else:
+                shipped_qty = int(item.get("qty") or 0)
+
+            if shipped_qty <= 0:
+                continue
+
+            psku = (item.get("sku") or "").strip()
+            line_key = str(item.get("line_id") or f"{idx}:{psku}")
+            already = conn.execute(
+                "SELECT 1 FROM order_inventory_deductions WHERE platform = ? AND order_id = ? AND line_key = ?",
+                (platform, order_id, line_key),
+            ).fetchone()
+            if already:
+                continue
+
+            canon_sku, mult = resolve_canonical_sku(conn, platform_sku=psku, upc_lookup=upc_lookup)
+            if not canon_sku:
+                record_alert(
+                    conn,
+                    severity="P1",
+                    platform=platform,
+                    target=f"{order_id}:{psku}",
+                    condition="unmapped_shipped_order_sku",
+                    message=f"Shipped {platform} order {order_id} references unmapped SKU '{psku}' (qty={shipped_qty}); cannot auto-deduct owned_local",
+                    payload={"order_id": order_id, "platform_sku": psku, "qty": shipped_qty},
+                )
+                continue
+
+            needed = shipped_qty * max(1, int(mult))
+            reason = f"Auto-deducted shipped {platform} order {order_id} ({psku})"
+            source_ref = f"{platform}:{order_id}"
+
+            cur_row = conn.execute(
+                """
+                SELECT qty FROM stock_pools
+                WHERE canonical_sku = ? AND pool_name = ?
+                  AND disposition = 'sellable_clean' AND label_state = 'factory_upc'
+                """,
+                (canon_sku, ledger.POOL_OWNED_LOCAL),
+            ).fetchone()
+            cur_qty = int(cur_row["qty"]) if cur_row else 0
+            bom_rows = conn.execute(
+                "SELECT component_sku, qty_per_kit FROM product_bom WHERE parent_sku = ? ORDER BY component_sku",
+                (canon_sku,),
+            ).fetchall()
+
+            affected_skus: list[tuple[str, int, bool]] = []
+            direct_take = min(cur_qty, needed)
+            remainder = needed - direct_take
+
+            if remainder > 0 and bom_rows:
+                # Consume any pre-built kits first, then deduct remaining kits straight from BOM components
+                resolution_mode = "bom_auto_kit" if direct_take == 0 else "hybrid_prebuilt_plus_bom"
+                if direct_take > 0:
+                    _, new_p_qty, p_short = _deduct_owned_local_unit(
+                        conn,
+                        canonical_sku=canon_sku,
+                        requested_qty=direct_take,
+                        reason=f"{reason} [prebuilt]",
+                        source_ref=source_ref,
+                        now=now,
+                    )
+                    affected_skus.append((canon_sku, new_p_qty, p_short))
+                for b in bom_rows:
+                    comp_need = remainder * int(b["qty_per_kit"] or 1)
+                    _, new_c_qty, c_short = _deduct_owned_local_unit(
+                        conn,
+                        canonical_sku=b["component_sku"],
+                        requested_qty=comp_need,
+                        reason=f"{reason} [BOM x{remainder} for {canon_sku}]",
+                        source_ref=source_ref,
+                        now=now,
+                    )
+                    affected_skus.append((b["component_sku"], new_c_qty, c_short))
+            else:
+                resolution_mode = "direct"
+                _, new_p_qty, p_short = _deduct_owned_local_unit(
+                    conn,
+                    canonical_sku=canon_sku,
+                    requested_qty=needed,
+                    reason=reason,
+                    source_ref=source_ref,
+                    now=now,
+                )
+                affected_skus.append((canon_sku, new_p_qty, p_short))
+
+            for sku_hit, new_qty, went_short in affected_skus:
+                if went_short:
+                    record_alert(
+                        conn,
+                        severity="P0",
+                        platform=platform,
+                        target=sku_hit,
+                        condition="negative_stock_drift",
+                        message=f"Shipped {platform} order {order_id} exhausted owned_local for {sku_hit} (clamped to 0); physical recount needed",
+                        payload={"order_id": order_id, "platform_sku": psku, "needed": needed},
+                    )
+                elif new_qty <= 2:
+                    record_alert(
+                        conn,
+                        severity="P0",
+                        platform=platform,
+                        target=sku_hit,
+                        condition="low_owned_stock",
+                        message=f"Low owned_local stock for {sku_hit}: {new_qty} units left after {platform} order {order_id}",
+                        payload={"order_id": order_id, "new_qty": new_qty},
+                    )
+
+            conn.execute(
+                """
+                INSERT INTO order_inventory_deductions (
+                    platform, order_id, line_key, platform_sku, canonical_sku,
+                    units_deducted, resolution_mode, order_date, deducted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (platform, order_id, line_key, psku, canon_sku, needed, resolution_mode, order_date, now),
+            )
+            applied.append(
+                {
+                    "platform": platform,
+                    "order_id": order_id,
+                    "platform_sku": psku,
+                    "canonical_sku": canon_sku,
+                    "units_deducted": needed,
+                    "resolution_mode": resolution_mode,
+                    "affected": [{"sku": s, "new_qty": q, "short": sh} for s, q, sh in affected_skus],
+                }
+            )
+
+    return applied
 
 
 def record_alert(

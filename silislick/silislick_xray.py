@@ -1,11 +1,11 @@
 """
-silislick_xray.py — Stage 1 strictly read-only Walmart + Shopify live X-Ray.
+silislick_xray.py — Strictly read-only multi-channel live X-Ray.
 
-Audits live Walmart Marketplace API v3 and Shopify Admin GraphQL (`2026-10`) listings,
-inventory, pricing, orders, returns, and storefront blog/webhook clutter, cross-checks
-everything against `silislick.db` (`home_closet` physical stock & `product_bom` Starter Sets),
-updates Layer B/C (`sku_crosswalk`, `channel_listings`) + ops audit tables, and records
-P0/P1/P2 alerts per `Protocol - SiliSlick API Ops, Schedules & Alerts.md`.
+Audits live Walmart Marketplace API v3, Shopify Admin GraphQL (`2026-10`), Amazon SP-API (FBA summaries + orders),
+GoShippo labels, and optional Temu / TikTok Shop orders (when configured in `silislick/.env`). Cross-checks
+everything against `silislick.db` (`owned_local` unified physical pool & `product_bom` Starter Sets),
+updates Layer B/C (`sku_crosswalk`, `channel_listings`) + ops audit tables, and records P0/P1/P2 alerts
+per `Protocol - SiliSlick API Ops, Schedules & Alerts.md`.
 
 Zero live marketplace writes are performed by this module.
 """
@@ -26,11 +26,16 @@ if str(SILISLICK_DIR) not in sys.path:
     sys.path.insert(0, str(SILISLICK_DIR))
 
 from clients.common import ChannelAPIError, ChannelAuthError, DEFAULT_ENV_PATH, load_silislick_env, safe_float, safe_int  # noqa: E402
+from clients.shippo import ShippoClient  # noqa: E402
 from clients.shopify import SHOPIFY_API_VERSION, ShopifyClient  # noqa: E402
+from clients.sp_api import AmazonSPAPIClient  # noqa: E402
+from clients.temu import TemuClient  # noqa: E402
+from clients.tiktok import TikTokShopClient  # noqa: E402
 from clients.walmart import WalmartClient  # noqa: E402
 from ops_db import (  # noqa: E402
     DEFAULT_DB_PATH,
     LOGS_DIR,
+    OWNED_LOCAL_BASELINE_UTC,
     build_upc_lookup,
     compute_allocation_snapshot,
     ensure_ops_schema,
@@ -58,6 +63,10 @@ def _refresh_credentials_meta(
     *,
     walmart_ok: bool | None = None,
     shopify_scopes: list[str] | None = None,
+    amazon_ok: bool | None = None,
+    shippo_ok: bool | None = None,
+    temu_ok: bool | None = None,
+    tiktok_ok: bool | None = None,
 ) -> dict[str, str]:
     """Record credential presence and rotation metadata without ever reading/storing secret values."""
     env = load_silislick_env(env_path)
@@ -71,13 +80,42 @@ def _refresh_credentials_meta(
     sp_status = "live" if shopify_scopes is not None else ("configured" if sp_ready else "pending")
 
     amz_keys = sum(bool(presence.get(k)) for k in ("SP_API_CLIENT_ID", "SP_API_CLIENT_SECRET", "SP_API_REFRESH_TOKEN"))
-    amz_status = "live" if amz_keys == 3 else ("partial" if amz_keys > 0 else "pending")
+    amz_status = "live" if amazon_ok else ("auth_failed" if amazon_ok is False else ("configured" if amz_keys == 3 else ("partial" if amz_keys > 0 else "pending")))
+
+    sh_status = "live" if shippo_ok else ("auth_failed" if shippo_ok is False else ("configured" if presence.get("SHIPPO_API_TOKEN") else "pending"))
+
+    tm_ready = all(presence.get(k) for k in ("TEMU_APP_KEY", "TEMU_APP_SECRET", "TEMU_ACCESS_TOKEN"))
+    tm_status = "live" if temu_ok else ("auth_failed" if temu_ok is False else ("configured" if tm_ready else "pending"))
+
+    tt_ready = all(presence.get(k) for k in ("TIKTOK_APP_KEY", "TIKTOK_APP_SECRET", "TIKTOK_SHOP_CIPHER")) and (
+        presence.get("TIKTOK_ACCESS_TOKEN") or presence.get("TIKTOK_REFRESH_TOKEN")
+    )
+    tt_status = "live" if tiktok_ok else ("auth_failed" if tiktok_ok is False else ("configured" if tt_ready else "pending"))
+
+    # Alert when Amazon's mandatory 180-day LWA Client Secret rotation window is <= 30 days away
+    amz_rotation_due = "2027-06-14"
+    try:
+        days_left = (dt.date.fromisoformat(amz_rotation_due) - dt.date.today()).days
+        if days_left <= 30:
+            record_alert(
+                conn,
+                severity="P1",
+                platform="amazon_sp_api",
+                target="lwa_secret_rotation",
+                condition="secret_rotation_due_soon",
+                message=f"Amazon SP-API LWA Client Secret rotation due {amz_rotation_due} ({days_left}d remaining)",
+                payload={"rotation_due_at": amz_rotation_due, "days_left": days_left},
+            )
+    except ValueError:
+        pass
 
     rows = [
         ("walmart", wm_status, "client_credentials_15m", "v3", "items,inventory,price,wfs,orders,returns", "", "", now if walmart_ok else "", "Walmart Marketplace API v3"),
         ("shopify", sp_status, "dev_dashboard_client_credentials_24h", SHOPIFY_API_VERSION, ",".join(shopify_scopes or []), "", "", now if shopify_scopes is not None else "", env.get("SHOPIFY_STORE_DOMAIN", "")),
-        ("amazon_sp_api", amz_status, "lwa_oauth_refresh_1h", "SP-API", "7 non-PII Seller roles (SiliSlick Ops)", "2026-12-16", "2027-06-14", "", f"{amz_keys}/3 LWA keys set; awaiting Primary Authorize click for refresh token"),
-        ("shippo", "configured" if presence.get("SHIPPO_API_TOKEN") else "pending", "static_live_token", "v1", "", "", "", "", "Optional GoShippo postage audit"),
+        ("amazon_sp_api", amz_status, "lwa_oauth_refresh_1h", "SP-API", "7 non-PII Seller roles (SiliSlick Ops)", "2026-12-16", amz_rotation_due, now if amazon_ok else "", f"{amz_keys}/3 LWA keys set ({env.get('SP_API_MARKETPLACE_ID', 'ATVPDKIKX0DER')})"),
+        ("shippo", sh_status, "static_live_token", "2018-02-08", "transactions", "", "", now if shippo_ok else "", "GoShippo label & tracking audit"),
+        ("temu", tm_status, "md5_signed_post_router", "v2", "bg.order.list.v2.get", "", "", now if temu_ok else "", "Temu Partner API (ready when keys added to .env)"),
+        ("tiktok_shop", tt_status, "hmac_sha256_oauth_202309", "202309", "orders/search", "", "", now if tiktok_ok else "", "TikTok Shop US Open API (ready when keys added to .env)"),
         ("sellerboard_mcp", "available", "remote_oauth_mcp", "mcp", "read_only", "", "", "", "https://mcp.sellerboard.com/mcp"),
     ]
     for row in rows:
@@ -342,7 +380,7 @@ def pull_walmart_xray(
         subtotal = 0.0
         shipping = 0.0
         total_units = 0
-        for ln in lines:
+        for idx, ln in enumerate(lines):
             sku = (ln.get("item") or {}).get("sku") or ""
             qty = safe_int((ln.get("orderLineQuantity") or {}).get("amount"))
             total_units += qty
@@ -358,7 +396,8 @@ def pull_walmart_xray(
                     shipping += amt
                 else:
                     subtotal += amt
-            items_summary.append({"sku": sku, "qty": qty, "status": st})
+            # Emit stable `line_id` matching `silislick_ops._pull_walmart_recent_orders` so idempotency keys never diverge
+            items_summary.append({"line_id": str(ln.get("lineNumber") or f"{idx}:{sku}"), "sku": sku, "qty": qty, "status": st})
 
         agg_status = statuses[0] if len(set(statuses)) == 1 and statuses else ",".join(sorted(set(statuses)))
         conn.execute(
@@ -633,15 +672,275 @@ def pull_shopify_xray(
     }
 
 
+def _upsert_channel_order(
+    conn: sqlite3.Connection,
+    *,
+    platform: str,
+    order_id: str,
+    order_date: str,
+    ship_by_date: str,
+    fulfillment_mode: str,
+    status: str,
+    items: list[dict[str, Any]],
+    snapshot_date: str,
+    subtotal_usd: float = 0.0,
+    shipping_usd: float = 0.0,
+) -> None:
+    """Upsert a strictly non-PII order record into `channel_orders`."""
+    total_units = sum(safe_int(i.get("qty")) for i in items)
+    conn.execute(
+        """
+        INSERT INTO channel_orders (
+            platform, order_id, order_date, ship_by_date, fulfillment_mode, status,
+            line_count, total_units, subtotal_usd, shipping_usd, refunded_usd, total_usd,
+            items_json, snapshot_date
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0.0, ?, ?, ?)
+        ON CONFLICT(platform, order_id) DO UPDATE SET
+            status = excluded.status,
+            ship_by_date = CASE WHEN excluded.ship_by_date != '' THEN excluded.ship_by_date ELSE channel_orders.ship_by_date END,
+            fulfillment_mode = excluded.fulfillment_mode,
+            line_count = CASE WHEN excluded.line_count > 0 THEN excluded.line_count ELSE channel_orders.line_count END,
+            total_units = CASE WHEN excluded.total_units > 0 THEN excluded.total_units ELSE channel_orders.total_units END,
+            subtotal_usd = CASE WHEN excluded.subtotal_usd > 0 THEN excluded.subtotal_usd ELSE channel_orders.subtotal_usd END,
+            shipping_usd = CASE WHEN excluded.shipping_usd > 0 THEN excluded.shipping_usd ELSE channel_orders.shipping_usd END,
+            total_usd = CASE WHEN excluded.total_usd > 0 THEN excluded.total_usd ELSE channel_orders.total_usd END,
+            items_json = CASE WHEN excluded.items_json != '[]' THEN excluded.items_json ELSE channel_orders.items_json END,
+            snapshot_date = excluded.snapshot_date
+        """,
+        (
+            platform,
+            order_id,
+            order_date,
+            ship_by_date,
+            fulfillment_mode,
+            status,
+            len(items),
+            total_units,
+            round(subtotal_usd, 2),
+            round(shipping_usd, 2),
+            round(subtotal_usd + shipping_usd, 2),
+            json.dumps(items),
+            snapshot_date,
+        ),
+    )
+
+
+def pull_amazon_xray(
+    conn: sqlite3.Connection,
+    env_path: Path,
+    upc_lookup: dict[str, tuple[str, int]],
+    snapshot_date: str,
+    *,
+    orders_created_after: str = "2026-12-01T00:00:00Z",
+    include_fba_summaries: bool = True,
+) -> dict[str, Any]:
+    """Execute read-only Amazon SP-API pull (FBA inventory summaries + non-PII orders & MFN items)."""
+    fba_count = 0
+    fba_total_units = 0
+    open_mfn_orders: list[dict[str, Any]] = []
+    item_calls = 0
+
+    with AmazonSPAPIClient.from_env(env_path) as ac:
+        ac.refresh_token()
+        if include_fba_summaries:
+            summaries = ac.list_fba_inventory_summaries()
+            for s in summaries:
+                msku = (s.get("sellerSku") or "").strip()
+                if not msku or msku.startswith("amzn.gr."):
+                    continue
+                asin = (s.get("asin") or "").strip()
+                fnsku = (s.get("fnSku") or "").strip()
+                details = s.get("inventoryDetails") or {}
+                fulfillable = safe_int(details.get("fulfillableQuantity"))
+                canon_sku, mult = resolve_canonical_sku(conn, platform_sku=msku, upc_lookup=upc_lookup)
+                _upsert_live_listing(
+                    conn,
+                    platform="amazon_fba",
+                    platform_sku=msku,
+                    canonical_sku=canon_sku,
+                    units_per_offer=mult,
+                    upc_ean="",
+                    title=(s.get("productName") or "").strip(),
+                    external_id=asin,
+                    external_variant_id=fnsku,
+                    inventory_item_id=fnsku,
+                    fulfillment_mode="FBA",
+                    listed_qty=fulfillable,
+                    wfs_or_fba_qty=fulfillable,
+                    price_usd=0.0,
+                    compare_at_price_usd=0.0,
+                    status="in_stock" if fulfillable > 0 else "out_of_stock",
+                    published_status="ACTIVE",
+                    inventory_policy="FBA",
+                    snapshot_date=snapshot_date,
+                    raw_meta={"asin": asin, "fnsku": fnsku, "inventoryDetails": details},
+                )
+                fba_count += 1
+                fba_total_units += fulfillable
+
+        orders = ac.list_orders(orders_created_after)
+        for o in orders:
+            oid = str(o.get("AmazonOrderId") or "").strip()
+            if not oid:
+                continue
+            pdate = str(o.get("PurchaseDate") or "")
+            ship_by = str(o.get("LatestShipDate") or o.get("EarliestShipDate") or "")
+            channel = str(o.get("FulfillmentChannel") or "MFN")
+            status = str(o.get("OrderStatus") or "Unknown")
+
+            # Fetch SKU line items only when needed to avoid redundant SP-API throttling
+            existing = conn.execute(
+                "SELECT items_json FROM channel_orders WHERE platform = 'amazon' AND order_id = ?",
+                (oid,),
+            ).fetchone()
+            existing_items_empty = (not existing) or (existing["items_json"] in ("", "[]"))
+            need_items = (
+                channel == "MFN"
+                and (pdate >= OWNED_LOCAL_BASELINE_UTC or status in ("Unshipped", "PartiallyShipped"))
+                and (existing_items_empty or status in ("Unshipped", "PartiallyShipped", "Shipped"))
+            )
+            items: list[dict[str, Any]] = []
+            subtotal = 0.0
+            shipping = 0.0
+            if need_items:
+                raw_items = ac.list_order_items(oid)
+                item_calls += 1
+                for idx, li in enumerate(raw_items):
+                    qty_ord = safe_int(li.get("QuantityOrdered"))
+                    qty_ship = safe_int(li.get("QuantityShipped"))
+                    subtotal += safe_float((li.get("ItemPrice") or {}).get("Amount"))
+                    shipping += safe_float((li.get("ShippingPrice") or {}).get("Amount"))
+                    items.append(
+                        {
+                            "line_id": str(li.get("OrderItemId") or f"{idx}:{li.get('SellerSKU', '')}"),
+                            "sku": (li.get("SellerSKU") or "").strip(),
+                            "asin": (li.get("ASIN") or "").strip(),
+                            "qty": qty_ord,
+                            "qty_shipped": qty_ship,
+                            "status": status,
+                        }
+                    )
+
+            _upsert_channel_order(
+                conn,
+                platform="amazon",
+                order_id=oid,
+                order_date=pdate,
+                ship_by_date=ship_by,
+                fulfillment_mode=channel,
+                status=status,
+                items=items,
+                snapshot_date=snapshot_date,
+                subtotal_usd=subtotal,
+                shipping_usd=shipping,
+            )
+            if channel == "MFN" and status in ("Unshipped", "PartiallyShipped"):
+                open_mfn_orders.append(
+                    {"order_id": oid, "order_date": pdate, "ship_by_date": ship_by, "status": status, "items": items}
+                )
+
+    return {
+        "fba_summaries_count": fba_count,
+        "fba_total_fulfillable": fba_total_units,
+        "orders_count": len(orders),
+        "order_item_calls": item_calls,
+        "open_mfn_orders": open_mfn_orders,
+    }
+
+
+def pull_shippo_xray(conn: sqlite3.Connection, env_path: Path, snapshot_date: str, *, results: int = 20) -> dict[str, Any]:
+    """Pull recent non-PII GoShippo label transactions into `shippo_labels`."""
+    with ShippoClient.from_env(env_path) as sh:
+        txs = sh.list_transactions(results=results)
+    for tx in txs:
+        conn.execute(
+            """
+            INSERT INTO shippo_labels (
+                object_id, created_at, status, tracking_number, tracking_status,
+                eta, rate_usd, carrier, metadata, snapshot_date
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(object_id) DO UPDATE SET
+                status = excluded.status,
+                tracking_status = excluded.tracking_status,
+                eta = excluded.eta,
+                rate_usd = excluded.rate_usd,
+                carrier = excluded.carrier,
+                metadata = excluded.metadata,
+                snapshot_date = excluded.snapshot_date
+            """,
+            (
+                tx["object_id"],
+                tx["object_created"],
+                tx["status"],
+                tx["tracking_number"],
+                tx["tracking_status"],
+                tx["eta"],
+                tx["rate_usd"],
+                tx["carrier"],
+                tx["metadata"],
+                snapshot_date,
+            ),
+        )
+    recent_success = [t for t in txs if t["status"] == "SUCCESS" and t["object_created"] >= OWNED_LOCAL_BASELINE_UTC]
+    return {"labels_fetched": len(txs), "recent_success_labels": recent_success}
+
+
+def pull_temu_xray(conn: sqlite3.Connection, env_path: Path, snapshot_date: str) -> dict[str, Any]:
+    """Poll non-PII Temu orders via Partner API (`bg.order.list.v2.get`) when keys exist in `.env`."""
+    create_after = int(dt.datetime.fromisoformat(OWNED_LOCAL_BASELINE_UTC).timestamp()) - 86400
+    with TemuClient.from_env(env_path) as tc:
+        orders = tc.list_orders(create_after_epoch=create_after, page_size=50)
+    open_orders: list[dict[str, Any]] = []
+    for o in orders:
+        _upsert_channel_order(
+            conn,
+            platform="temu",
+            order_id=o["order_id"],
+            order_date=o["order_date"],
+            ship_by_date=o["ship_by_date"],
+            fulfillment_mode=o["fulfillment_mode"],
+            status=o["status"],
+            items=o["items"],
+            snapshot_date=snapshot_date,
+        )
+        if o["status"] in ("Pending", "Unshipped"):
+            open_orders.append(o)
+    return {"orders_count": len(orders), "open_orders": open_orders}
+
+
+def pull_tiktok_xray(conn: sqlite3.Connection, env_path: Path, snapshot_date: str) -> dict[str, Any]:
+    """Poll non-PII TikTok Shop US orders (`202309`) when keys exist in `.env`."""
+    create_after = int(dt.datetime.fromisoformat(OWNED_LOCAL_BASELINE_UTC).timestamp()) - 86400
+    with TikTokShopClient.from_env(env_path) as tt:
+        orders = tt.search_orders(create_time_ge=create_after, page_size=50)
+    open_orders: list[dict[str, Any]] = []
+    for o in orders:
+        _upsert_channel_order(
+            conn,
+            platform="tiktok",
+            order_id=o["order_id"],
+            order_date=o["order_date"],
+            ship_by_date=o["ship_by_date"],
+            fulfillment_mode=o["fulfillment_mode"],
+            status=o["status"],
+            items=o["items"],
+            snapshot_date=snapshot_date,
+        )
+        if o["fulfillment_mode"] == "TIKTOK_SELF" and o["status"] in ("Pending", "Unshipped", "PartiallyShipped"):
+            open_orders.append(o)
+    return {"orders_count": len(orders), "open_orders": open_orders}
+
+
 def build_crosscheck_report(
     conn: sqlite3.Connection,
     walmart_data: dict[str, Any] | None,
     shopify_data: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Cross-check live Walmart + Shopify snapshots against `silislick.db` 2-tier stock (`Home` vs. `Home + Hackensack`)."""
+    """Cross-check live Walmart + Shopify snapshots against `silislick.db` unified `owned_local` pool + BOM."""
     alloc = compute_allocation_snapshot(conn)
     oversells: list[dict[str, Any]] = []
-    hackensack_pickup_notices: list[dict[str, Any]] = []
     target_flags: list[dict[str, Any]] = []
     starter_bom_rows: list[dict[str, Any]] = []
     continue_policy_risks: list[dict[str, Any]] = []
@@ -667,12 +966,10 @@ def build_crosscheck_report(
             mult = rec["units_per_offer"]
             sf_qty = rec["sf_avail_qty"]
             wfs_qty = rec["wfs_avail_qty"]
-            eff_home = info["effective_home_avail"] if info else 0
-            eff_total = info["effective_total_avail"] if info else 0
-            nj_clean = info["nj_clean"] if info else 0
+            eff_owned = info["effective_owned_avail"] if info else 0
             is_active = rec["lifecycle"] == "ACTIVE"
-            max_total_offers = eff_total // max(1, mult)
-            safe_cap = 0 if (not info or not is_active or eff_total <= 0) else (1 if eff_total <= 3 else max_total_offers)
+            max_owned_offers = eff_owned // max(1, mult)
+            safe_cap = 0 if (not info or not is_active or eff_owned <= 0) else (1 if eff_owned <= 3 else max_owned_offers)
 
             if csku in TARGET_NON_KITTABLE_SKUS or wsku in ("DAMAS-5-WAL", "ced_10479236292", "DAM-CHEF-WAVE", "STK-GRE-4", "DAM-SAN-HAM"):
                 target_flags.append(
@@ -680,8 +977,7 @@ def build_crosscheck_report(
                         "platform": "walmart",
                         "platform_sku": wsku,
                         "canonical_sku": csku,
-                        "home_clean": info["home_clean"] if info else 0,
-                        "nj_clean": nj_clean,
+                        "owned_clean": info["owned_clean"] if info else 0,
                         "sf_avail": sf_qty,
                         "wfs_avail": wfs_qty,
                         "price_usd": rec["price_usd"],
@@ -691,7 +987,7 @@ def build_crosscheck_report(
                 )
 
             exposed = sf_qty * mult
-            if sf_qty > 0 and (not info or not is_active or exposed > eff_total):
+            if sf_qty > 0 and (not info or not is_active or exposed > eff_owned):
                 oversells.append(
                     {
                         "platform": "walmart",
@@ -702,27 +998,9 @@ def build_crosscheck_report(
                         "listed_qty": sf_qty,
                         "units_per_offer": mult,
                         "exposed_units": exposed,
-                        "effective_home_avail": eff_home,
-                        "effective_total_avail": eff_total,
-                        "nj_clean": nj_clean,
+                        "effective_owned_avail": eff_owned,
                         "recommended_cap": safe_cap,
                         "is_kitted": bool(info["is_kitted_bundle"]) if info else False,
-                    }
-                )
-            elif sf_qty > 0 and info and is_active and exposed > eff_home:
-                hackensack_pickup_notices.append(
-                    {
-                        "platform": "walmart",
-                        "platform_sku": wsku,
-                        "canonical_sku": csku,
-                        "listed_qty": sf_qty,
-                        "units_per_offer": mult,
-                        "exposed_units": exposed,
-                        "effective_home_avail": eff_home,
-                        "effective_total_avail": eff_total,
-                        "nj_clean": nj_clean,
-                        "home_shortfall": exposed - eff_home,
-                        "is_kitted": bool(info["is_kitted_bundle"]),
                     }
                 )
 
@@ -759,9 +1037,9 @@ def build_crosscheck_report(
                         "platform": "walmart",
                         "platform_sku": wsku,
                         "canonical_sku": csku,
-                        "prebuilt_home": info["prebuilt_home"],
-                        "buildable_home": info["buildable_home"],
-                        "effective_home_avail": eff_home,
+                        "prebuilt_owned": info["prebuilt_owned"],
+                        "buildable_owned": info["buildable_owned"],
+                        "effective_owned_avail": eff_owned,
                         "sf_avail": sf_qty,
                         "wfs_avail": wfs_qty,
                         "price_usd": price,
@@ -776,12 +1054,10 @@ def build_crosscheck_report(
             info = alloc.get(csku) if csku else None
             mult = rec["units_per_offer"]
             loc_qty = rec["primary_loc_qty"]
-            eff_home = info["effective_home_avail"] if info else 0
-            eff_total = info["effective_total_avail"] if info else 0
-            nj_clean = info["nj_clean"] if info else 0
+            eff_owned = info["effective_owned_avail"] if info else 0
             is_active = rec["status"] == "ACTIVE"
-            max_total_offers = eff_total // max(1, mult)
-            safe_cap = 0 if (not info or not is_active or eff_total <= 0) else (1 if eff_total <= 3 else max_total_offers)
+            max_owned_offers = eff_owned // max(1, mult)
+            safe_cap = 0 if (not info or not is_active or eff_owned <= 0) else (1 if eff_owned <= 3 else max_owned_offers)
 
             if csku in TARGET_NON_KITTABLE_SKUS:
                 target_flags.append(
@@ -789,8 +1065,7 @@ def build_crosscheck_report(
                         "platform": "shopify",
                         "platform_sku": ssku,
                         "canonical_sku": csku,
-                        "home_clean": info["home_clean"] if info else 0,
-                        "nj_clean": nj_clean,
+                        "owned_clean": info["owned_clean"] if info else 0,
                         "primary_loc_qty": loc_qty,
                         "secondary_loc_qty": rec["secondary_loc_qty"],
                         "price_usd": rec["price_usd"],
@@ -800,7 +1075,7 @@ def build_crosscheck_report(
                 )
 
             exposed = loc_qty * mult
-            if loc_qty > 0 and (not info or not is_active or exposed > eff_total):
+            if loc_qty > 0 and (not info or not is_active or exposed > eff_owned):
                 oversells.append(
                     {
                         "platform": "shopify",
@@ -811,27 +1086,9 @@ def build_crosscheck_report(
                         "listed_qty": loc_qty,
                         "units_per_offer": mult,
                         "exposed_units": exposed,
-                        "effective_home_avail": eff_home,
-                        "effective_total_avail": eff_total,
-                        "nj_clean": nj_clean,
+                        "effective_owned_avail": eff_owned,
                         "recommended_cap": safe_cap,
                         "is_kitted": bool(info["is_kitted_bundle"]) if info else False,
-                    }
-                )
-            elif loc_qty > 0 and info and is_active and exposed > eff_home:
-                hackensack_pickup_notices.append(
-                    {
-                        "platform": "shopify",
-                        "platform_sku": ssku,
-                        "canonical_sku": csku,
-                        "listed_qty": loc_qty,
-                        "units_per_offer": mult,
-                        "exposed_units": exposed,
-                        "effective_home_avail": eff_home,
-                        "effective_total_avail": eff_total,
-                        "nj_clean": nj_clean,
-                        "home_shortfall": exposed - eff_home,
-                        "is_kitted": bool(info["is_kitted_bundle"]),
                     }
                 )
 
@@ -842,7 +1099,7 @@ def build_crosscheck_report(
                         "canonical_sku": csku,
                         "title": rec["title"],
                         "primary_loc_qty": loc_qty,
-                        "effective_home_avail": eff_home,
+                        "effective_owned_avail": eff_owned,
                     }
                 )
 
@@ -865,9 +1122,9 @@ def build_crosscheck_report(
                         "platform": "shopify",
                         "platform_sku": ssku,
                         "canonical_sku": csku,
-                        "prebuilt_home": info["prebuilt_home"],
-                        "buildable_home": info["buildable_home"],
-                        "effective_home_avail": eff_home,
+                        "prebuilt_owned": info["prebuilt_owned"],
+                        "buildable_owned": info["buildable_owned"],
+                        "effective_owned_avail": eff_owned,
                         "primary_loc_qty": loc_qty,
                         "secondary_loc_qty": rec["secondary_loc_qty"],
                         "price_usd": price,
@@ -878,7 +1135,6 @@ def build_crosscheck_report(
     return {
         "target_flags": target_flags,
         "oversells": oversells,
-        "hackensack_pickup_notices": hackensack_pickup_notices,
         "starter_bom_rows": starter_bom_rows,
         "continue_policy_risks": continue_policy_risks,
         "pricing_flags": pricing_flags,
@@ -890,6 +1146,10 @@ def _record_xray_alerts(
     walmart_data: dict[str, Any] | None,
     shopify_data: dict[str, Any] | None,
     crosscheck: dict[str, Any],
+    *,
+    amazon_data: dict[str, Any] | None = None,
+    temu_data: dict[str, Any] | None = None,
+    tiktok_data: dict[str, Any] | None = None,
 ) -> dict[str, int]:
     """Write P0/P1/P2 findings into `alert_events` with deterministic deduplication."""
     counts = {"P0": 0, "P1": 0, "P2": 0}
@@ -907,6 +1167,47 @@ def _record_xray_alerts(
             )
             counts["P0"] += 1
 
+    if amazon_data:
+        for oo in amazon_data.get("open_mfn_orders", []):
+            record_alert(
+                conn,
+                severity="P0",
+                platform="amazon",
+                target=oo["order_id"],
+                condition="open_mfn_dispatch_sla",
+                message=f"Open Amazon FBM order {oo['order_id']} ({oo['items']}) status={oo['status']} ship_by={oo['ship_by_date']}",
+                payload=oo,
+            )
+            counts["P0"] += 1
+
+    if temu_data:
+        for oo in temu_data.get("open_orders", []):
+            if oo["status"] == "Unshipped":
+                record_alert(
+                    conn,
+                    severity="P0",
+                    platform="temu",
+                    target=oo["order_id"],
+                    condition="open_temu_dispatch_sla",
+                    message=f"Open Temu Unshipped order {oo['order_id']} ({oo['items']}) ship_by={oo['ship_by_date']}",
+                    payload=oo,
+                )
+                counts["P0"] += 1
+
+    if tiktok_data:
+        for oo in tiktok_data.get("open_orders", []):
+            if oo["status"] in ("Unshipped", "PartiallyShipped"):
+                record_alert(
+                    conn,
+                    severity="P0",
+                    platform="tiktok",
+                    target=oo["order_id"],
+                    condition="open_tiktok_dispatch_sla",
+                    message=f"Open TikTok Shop order {oo['order_id']} ({oo['items']}) ship_by={oo['ship_by_date']}",
+                    payload=oo,
+                )
+                counts["P0"] += 1
+
     for ov in crosscheck["oversells"]:
         sev = "P0" if ov["lifecycle"] == "ACTIVE" else "P1"
         record_alert(
@@ -914,30 +1215,14 @@ def _record_xray_alerts(
             severity=sev,
             platform=ov["platform"],
             target=ov["platform_sku"],
-            condition="oversell_vs_total_physical",
+            condition="oversell_vs_owned_local",
             message=(
                 f"{ov['platform']} {ov['platform_sku']} ({ov['canonical_sku']}) exposes {ov['exposed_units']} units "
-                f"vs {ov['effective_total_avail']} Total Phys (Home+NJ) [status={ov['lifecycle']}] (cap -> {ov['recommended_cap']})"
+                f"vs {ov['effective_owned_avail']} owned_local [status={ov['lifecycle']}] (cap -> {ov['recommended_cap']})"
             ),
             payload=ov,
         )
         counts[sev] += 1
-
-    for pn in crosscheck.get("hackensack_pickup_notices", []):
-        record_alert(
-            conn,
-            severity="P2",
-            platform=pn["platform"],
-            target=pn["platform_sku"],
-            condition="exceeds_home_closet_nj_backed",
-            message=(
-                f"{pn['platform']} {pn['platform_sku']} ({pn['canonical_sku']}) listed {pn['exposed_units']} "
-                f"> Home Closet {pn['effective_home_avail']} (NJ-backed; Total={pn['effective_total_avail']}; "
-                f"15-min Hackensack pickup covers shortfall of {pn['home_shortfall']})"
-            ),
-            payload=pn,
-        )
-        counts["P2"] += 1
 
     for pf in crosscheck["pricing_flags"]:
         record_alert(
@@ -984,7 +1269,7 @@ def run_xray(
     channel: str = "all",
     json_out: Path | None = None,
 ) -> dict[str, Any]:
-    """Run the read-only Walmart + Shopify API X-Ray and persist snapshots into `silislick.db`."""
+    """Run the read-only multi-channel API X-Ray and persist snapshots into `silislick.db`."""
     started_at = utc_now_iso()
     snapshot_date = started_at[:10]
 
@@ -992,14 +1277,22 @@ def run_xray(
         ensure_ops_schema(conn)
         run_id = conn.execute(
             "INSERT INTO sync_runs (job_name, platform, mode, status, started_at) VALUES (?, ?, 'read_only', 'running', ?)",
-            ("xray_walmart_shopify", channel, started_at),
+            ("xray_multichannel", channel, started_at),
         ).lastrowid
         upc_lookup = build_upc_lookup(conn)
 
         walmart_data = None
         shopify_data = None
+        amazon_data = None
+        shippo_data = None
+        temu_data = None
+        tiktok_data = None
         walmart_ok: bool | None = None
         shopify_scopes: list[str] | None = None
+        amazon_ok: bool | None = None
+        shippo_ok: bool | None = None
+        temu_ok: bool | None = None
+        tiktok_ok: bool | None = None
         errors: list[str] = []
 
         if channel in ("all", "walmart"):
@@ -1023,14 +1316,74 @@ def run_xray(
             except ChannelAPIError as exc:
                 errors.append(f"Shopify API error: {exc}")
 
+        if channel in ("all", "amazon") and AmazonSPAPIClient.is_configured(env_path):
+            try:
+                amazon_data = pull_amazon_xray(conn, env_path, upc_lookup, snapshot_date)
+                amazon_ok = True
+            except ChannelAuthError as exc:
+                amazon_ok = False
+                errors.append(f"Amazon SP-API P0 AuthError: {exc}")
+                record_alert(conn, severity="P0", platform="amazon_sp_api", target="oauth", condition="auth_failure", message=str(exc))
+            except ChannelAPIError as exc:
+                errors.append(f"Amazon SP-API error: {exc}")
+
+        if channel in ("all", "shippo") and ShippoClient.is_configured(env_path):
+            try:
+                shippo_data = pull_shippo_xray(conn, env_path, snapshot_date)
+                shippo_ok = True
+            except ChannelAuthError as exc:
+                shippo_ok = False
+                errors.append(f"Shippo P0 AuthError: {exc}")
+                record_alert(conn, severity="P0", platform="shippo", target="oauth", condition="auth_failure", message=str(exc))
+            except ChannelAPIError as exc:
+                errors.append(f"Shippo API error: {exc}")
+
+        if channel in ("all", "temu") and TemuClient.is_configured(env_path):
+            try:
+                temu_data = pull_temu_xray(conn, env_path, snapshot_date)
+                temu_ok = True
+            except ChannelAuthError as exc:
+                temu_ok = False
+                errors.append(f"Temu P0 AuthError: {exc}")
+                record_alert(conn, severity="P0", platform="temu", target="oauth", condition="auth_failure", message=str(exc))
+            except ChannelAPIError as exc:
+                errors.append(f"Temu API error: {exc}")
+
+        if channel in ("all", "tiktok") and TikTokShopClient.is_configured(env_path):
+            try:
+                tiktok_data = pull_tiktok_xray(conn, env_path, snapshot_date)
+                tiktok_ok = True
+            except ChannelAuthError as exc:
+                tiktok_ok = False
+                errors.append(f"TikTok P0 AuthError: {exc}")
+                record_alert(conn, severity="P0", platform="tiktok_shop", target="oauth", condition="auth_failure", message=str(exc))
+            except ChannelAPIError as exc:
+                errors.append(f"TikTok API error: {exc}")
+
         creds_meta = _refresh_credentials_meta(
-            conn, env_path, walmart_ok=walmart_ok, shopify_scopes=shopify_scopes
+            conn,
+            env_path,
+            walmart_ok=walmart_ok,
+            shopify_scopes=shopify_scopes,
+            amazon_ok=amazon_ok,
+            shippo_ok=shippo_ok,
+            temu_ok=temu_ok,
+            tiktok_ok=tiktok_ok,
         )
         crosscheck = build_crosscheck_report(conn, walmart_data, shopify_data)
-        alert_counts = _record_xray_alerts(conn, walmart_data, shopify_data, crosscheck)
+        alert_counts = _record_xray_alerts(
+            conn,
+            walmart_data,
+            shopify_data,
+            crosscheck,
+            amazon_data=amazon_data,
+            temu_data=temu_data,
+            tiktok_data=tiktok_data,
+        )
 
         finished_at = utc_now_iso()
-        status = "success" if not errors else ("partial" if (walmart_data or shopify_data) else "failed")
+        any_ok = any(x is not None for x in (walmart_data, shopify_data, amazon_data, shippo_data, temu_data, tiktok_data))
+        status = "success" if not errors else ("partial" if any_ok else "failed")
         summary = {
             "credentials_status": creds_meta,
             "walmart_items": len(walmart_data["listings"]) if walmart_data else 0,
@@ -1038,8 +1391,12 @@ def run_xray(
             "walmart_returns": len(walmart_data["returns"]) if walmart_data else 0,
             "shopify_variants": len(shopify_data["listings"]) if shopify_data else 0,
             "shopify_spam_blog_candidates": shopify_data["spam_candidates_count"] if shopify_data else 0,
+            "amazon_fba_summaries": amazon_data["fba_summaries_count"] if amazon_data else 0,
+            "amazon_orders": amazon_data["orders_count"] if amazon_data else 0,
+            "shippo_labels": shippo_data["labels_fetched"] if shippo_data else 0,
+            "temu_orders": temu_data["orders_count"] if temu_data else 0,
+            "tiktok_orders": tiktok_data["orders_count"] if tiktok_data else 0,
             "oversells_flagged": len(crosscheck["oversells"]),
-            "hackensack_pickup_notices": len(crosscheck["hackensack_pickup_notices"]),
             "pricing_flags": len(crosscheck["pricing_flags"]),
             "alerts_recorded": alert_counts,
             "errors": errors,
@@ -1057,6 +1414,10 @@ def run_xray(
         "credentials_status": creds_meta,
         "walmart": walmart_data,
         "shopify": shopify_data,
+        "amazon": amazon_data,
+        "shippo": shippo_data,
+        "temu": temu_data,
+        "tiktok": tiktok_data,
         "crosscheck": crosscheck,
         "alerts_recorded": alert_counts,
         "errors": errors,
@@ -1089,6 +1450,13 @@ def print_xray_report(report: dict[str, Any]) -> None:
             for oo in wm["open_sf_orders"]:
                 print(f"    - Order {oo['order_id']} | Status={oo['status']} | EstShip={oo['ship_by_date']} | Items={oo['items']}")
 
+    amz = report.get("amazon")
+    if amz:
+        print(
+            f"\n[AMAZON]  FBA Summaries={amz['fba_summaries_count']} (Fulfillable={amz['fba_total_fulfillable']}) | "
+            f"Dec Orders={amz['orders_count']} (Item API calls={amz['order_item_calls']}) | Open MFN={len(amz['open_mfn_orders'])}"
+        )
+
     sp = report.get("shopify")
     if sp:
         active_sp = sum(1 for r in sp["listings"] if r["status"] == "ACTIVE")
@@ -1108,6 +1476,10 @@ def print_xray_report(report: dict[str, Any]) -> None:
         if sp["orders_note"]:
             print(f"          Orders note: PCD approval gate active ({len(sp['orders_note'])} chars err; non-blocking)")
 
+    sh = report.get("shippo")
+    if sh:
+        print(f"\n[SHIPPO]  Labels Fetched={sh['labels_fetched']} | Post-Dec-15 SUCCESS Labels={len(sh['recent_success_labels'])}")
+
     cc = report["crosscheck"]
     print("\n=== 1. TARGETED NON-KITTABLE 0 / LOW-STOCK CHECK (Prompt Targets) ===")
     for tf in cc["target_flags"]:
@@ -1115,41 +1487,31 @@ def print_xray_report(report: dict[str, Any]) -> None:
         st = f"{tf.get('lifecycle')}/{tf.get('published_status')}" if tf["platform"] == "walmart" else f"{tf.get('status')}/{tf.get('inventory_policy')}"
         print(
             f"  [{tf['platform']:7}] {tf['platform_sku']:18} -> {str(tf['canonical_sku']):14} | "
-            f"Home={tf['home_clean']:2d} NJ={tf['nj_clean']:2d} | {qty_str:24} | ${tf['price_usd']:6.2f} | {st}"
+            f"Owned={tf['owned_clean']:4d} | {qty_str:24} | ${tf['price_usd']:6.2f} | {st}"
         )
 
-    print(f"\n=== 2A. HARD OVERSELLS (Exceeds Home + Hackensack Total Stock) ({len(cc['oversells'])} flagged) ===")
+    print(f"\n=== 2. OVERSELLS (Exceeds Unified owned_local Stock) ({len(cc['oversells'])} flagged) ===")
     for ov in sorted(cc["oversells"], key=lambda x: (x["platform"], -x["exposed_units"])):
         ktag = " [BOM-KIT]" if ov["is_kitted"] else ""
         print(
             f"  [{ov['platform']:7}] {ov['platform_sku']:20} ({str(ov['canonical_sku']):14}{ktag}) | "
-            f"Listed={ov['listed_qty']:4d} (x{ov['units_per_offer']}={ov['exposed_units']:4d}) > TotalAvail={ov['effective_total_avail']:4d} "
-            f"(Home={ov['effective_home_avail']:2d}, NJ={ov['nj_clean']:4d}) -> Cap={ov['recommended_cap']:2d} | {ov['lifecycle']}/{ov['published_status']}"
-        )
-
-    notices = cc.get("hackensack_pickup_notices", [])
-    print(f"\n=== 2B. HACKENSACK PICKUP HEADS-UP (Backed by Home + NJ, > Home Closet) ({len(notices)} notices) ===")
-    for pn in sorted(notices, key=lambda x: (x["platform"], -x["home_shortfall"])):
-        ktag = " [BOM-KIT]" if pn["is_kitted"] else ""
-        print(
-            f"  [{pn['platform']:7}] {pn['platform_sku']:20} ({str(pn['canonical_sku']):14}{ktag}) | "
-            f"Listed={pn['listed_qty']:4d} (x{pn['units_per_offer']}={pn['exposed_units']:4d}) > Home={pn['effective_home_avail']:2d} "
-            f"(Shortfall={pn['home_shortfall']:2d}; TotalAvail={pn['effective_total_avail']:4d}, NJ-backed)"
+            f"Listed={ov['listed_qty']:4d} (x{ov['units_per_offer']}={ov['exposed_units']:4d}) > OwnedAvail={ov['effective_owned_avail']:4d} "
+            f"-> Cap={ov['recommended_cap']:2d} | {ov['lifecycle']}/{ov['published_status']}"
         )
 
     print(f"\n=== 3. SHOPIFY `inventoryPolicy=CONTINUE` ACTIVE RISKS ({len(cc['continue_policy_risks'])}) ===")
     for cr in cc["continue_policy_risks"]:
         print(
             f"  {cr['platform_sku']:26} ({str(cr['canonical_sku']):14}) | Loc3314692={cr['primary_loc_qty']:3d} | "
-            f"HomeAvail={cr['effective_home_avail']:2d} | {cr['title'][:48]}"
+            f"OwnedAvail={cr['effective_owned_avail']:4d} | {cr['title'][:48]}"
         )
 
-    print(f"\n=== 4. BOM-KITTABLE STARTER SETS (NOT True OOS — Home + WFS Backing) ===")
+    print("\n=== 4. BOM-KITTABLE STARTER SETS (NOT True OOS — owned_local + WFS Backing) ===")
     for sb in sorted(cc["starter_bom_rows"], key=lambda x: (x["platform"], x["canonical_sku"])):
         ch_qty = f"SF={sb['sf_avail']:3d} WFS={sb['wfs_avail']:2d}" if sb["platform"] == "walmart" else f"Loc1={sb['primary_loc_qty']:3d} Loc2={sb['secondary_loc_qty']:2d}"
         print(
-            f"  [{sb['platform']:7}] {sb['platform_sku']:14} | PreBuilt={sb['prebuilt_home']:2d} + Buildable={sb['buildable_home']:2d} "
-            f"(EffHome={sb['effective_home_avail']:2d}) | {ch_qty} | ${sb['price_usd']:5.2f}"
+            f"  [{sb['platform']:7}] {sb['platform_sku']:14} | PreBuilt={sb['prebuilt_owned']:3d} + Buildable={sb['buildable_owned']:4d} "
+            f"(EffOwned={sb['effective_owned_avail']:4d}) | {ch_qty} | ${sb['price_usd']:5.2f}"
         )
 
     print(f"\n=== 5. VARIANT REPRICING CANDIDATES ({len(cc['pricing_flags'])}) ===")
@@ -1161,10 +1523,10 @@ def print_xray_report(report: dict[str, Any]) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="SiliSlick Read-Only Walmart + Shopify API X-Ray")
+    parser = argparse.ArgumentParser(description="SiliSlick Read-Only Multi-Channel API X-Ray")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
     parser.add_argument("--env", type=Path, default=DEFAULT_ENV_PATH)
-    parser.add_argument("--channel", choices=["all", "walmart", "shopify"], default="all")
+    parser.add_argument("--channel", choices=["all", "walmart", "shopify", "amazon", "shippo", "temu", "tiktok"], default="all")
     parser.add_argument("--json-out", type=Path, default=LOGS_DIR / "latest_xray.json")
     parser.add_argument("--quiet", action="store_true")
     return parser

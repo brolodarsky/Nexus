@@ -4,6 +4,22 @@ All notable changes to the `silislick/` inventory, marketplace API, and review-p
 
 ---
 
+## [0.4.0] - 2026-12-21
+### Added
+- `silislick/clients/sp_api.py`, `silislick/clients/shippo.py`, `silislick/clients/temu.py`, `silislick/clients/tiktok.py`: Added official pure-LWA Amazon SP-API client (zero AWS SigV4; FBA inventory summaries + non-PII orders & MFN items), GoShippo REST client (`2018-02-08`), Temu Partner Platform Open API client (US router, uppercase MD5 signing, `bg.order.list.v2.get`), and TikTok Shop US Open API (`202309`) client (HMAC-SHA256 signing, `orders/search`).
+- `silislick/ops_db.py`: Added `order_inventory_deductions`, `shippo_labels`, `alert_events.last_notified_at`, `OWNED_LOCAL_BASELINE_UTC = "2026-12-15T19:00:00+00:00"`, and idempotent `apply_shipped_order_deductions()` (auto-deducting newly shipped self-fulfilled orders from `owned_local` with BOM auto-kit fallback for zero-prebuilt Starter Sets while skipping `AFN`/`WFSFulfilled`/`FBT`).
+- `silislick/silislick_ops.py`: Added headless read-only order poller, automatic daily `daily_ops_check` promotion & Monday weekly SQLite backups, `SiliSlick Agent` Telegram operator alert routing (`12h` P0 dedupe + `21:00–08:30 ET` quiet hours), and `--register-schedule` / `--unregister-schedule` for Windows Task Scheduler (`SiliSlick-OpsPoller`, every 2h `08:30–20:30` local, `StartWhenAvailable`).
+- `silislick/.env.example`: Added commented placeholders for Temu, TikTok Shop, and optional dedicated SiliSlick Telegram override credentials.
+- `tests/test_silislick_ops.py`: Expanded offline mocked unit tests to `12` tests (`21 passed` combined with `test_silislick_wfs.py`) covering pool migration, idempotent order deductions + BOM fallback, SP-API pure-LWA & PII stripping, Temu/TikTok signing, Shippo non-PII parsing, and ops poller promotion/dedupe.
+
+### Changed
+- `silislick/silislick_ledger.py`, `silislick/ops_db.py`, `silislick/silislick_xray.py`, `silislick/silislick_sync.py`, `silislick/silislick_review.py`: Collapsed legacy split `home_closet` + `hackensack_2244` pools into one unified possession-boundary **`owned_local`** pool (`home_returns_quarantine` -> `returns_quarantine`) via idempotent `migrate_to_owned_local_pool()`. `seed_products_and_physical_pools(reset_stock=False)` no longer overwrites existing `owned_local` quantities on `init`. Wired Amazon SP-API, GoShippo, and optional Temu/TikTok into `silislick_xray.py` plus 180-day SP-API LWA secret rotation warning (`2027-06-14`).
+
+### Removed
+- Excised superseded 2-tier split-pool logic: `get_buildable_at_home_map`, `hackensack_pickup_notices`, `effective_home_avail` / `effective_total_avail` aliases, and `silislick_sync.py`'s `--home-only` / `cap_scope="home"` branch.
+
+---
+
 ## [0.3.3] - 2026-12-19
 ### Changed
 - `silislick/ops_db.py`, `silislick/silislick_xray.py`, `silislick/silislick_sync.py`: Implemented the **2-Tier Inventory Model** separating **Hard Oversells** (`listed > Home + Hackensack` total clean physical stock, or inactive/uncataloged phantom qty) from soft **`P2` Hackensack Pickup Notices** (`listed > Home Closet`, fully backed by `Home + Hackensack` via a 15-min pickup). `oversell_caps` now defaults to `Home + Hackensack` total (`cap_scope="total"`); pass `--home-only` to cap strictly to `Home Closet`.

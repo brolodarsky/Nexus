@@ -3,7 +3,7 @@ silislick_sync.py — Stage 2 HITL `--dry-run`-first Mutation & Rollback Engine.
 
 Enforces Protocol §2 (Zero Unattended Writes):
 1. `--dry-run --action <name>` queries live Walmart + Shopify state, computes exact before/after diffs
-   against `silislick.db` (`home_closet` + `product_bom` + COGS), enforces loss-floor and batch-zero
+   against `silislick.db` (unified `owned_local` pool + `product_bom` + COGS), enforces loss-floor and batch-zero
    safety guardrails, and writes a deterministic plan JSON to `silislick/plans/`.
 2. `--apply <plan.json>` requires explicit human confirmation (`--approve`), re-snapshots live pre-mutation
    field values to `silislick/backups/pre_write_<ts>.json`, runs an online `silislick.db` backup,
@@ -337,11 +337,11 @@ def _build_non_kittable_zero_plan(
             }
         )
 
-    # 4. DAM-SAN-HAM (Damascus Santoku — Hammered: 4 physical Home, 4 Amazon FBM, 2 WFS)
-    home_dam_san_ham = alloc["DAM-SAN-HAM"]["home_clean"]
+    # 4. DAM-SAN-HAM (Damascus Santoku — Hammered: backed by unified owned_local stock, 2 WFS)
+    owned_dam_san_ham = alloc["DAM-SAN-HAM"]["owned_clean"]
     wm_dsh = wm.get("DAM-SAN-HAM")
     if wm_dsh:
-        if (wm_dsh["sf_avail_qty"] or 0) > home_dam_san_ham:
+        if (wm_dsh["sf_avail_qty"] or 0) > owned_dam_san_ham:
             ops.append(
                 {
                     "platform": "walmart",
@@ -350,9 +350,9 @@ def _build_non_kittable_zero_plan(
                     "canonical_sku": "DAM-SAN-HAM",
                     "identifiers": {"ship_node": wm_dsh["sf_node"], "upc": wm_dsh["upc"]},
                     "before": {"sf_avail_qty": wm_dsh["sf_avail_qty"]},
-                    "after": {"sf_avail_qty": home_dam_san_ham},
+                    "after": {"sf_avail_qty": owned_dam_san_ham},
                     "is_zero_or_deactivate": False,
-                    "reason": f"Cap DAM-SAN-HAM <= {home_dam_san_ham} physical Home stock",
+                    "reason": f"Cap DAM-SAN-HAM <= {owned_dam_san_ham} owned_local stock",
                 }
             )
         else:
@@ -364,12 +364,12 @@ def _build_non_kittable_zero_plan(
                     "sf_avail_qty": wm_dsh["sf_avail_qty"],
                     "wfs_avail_qty": wm_dsh["wfs_avail_qty"],
                     "status": f"{wm_dsh['lifecycle']}/{wm_dsh['published_status']}",
-                    "note": f"Walmart SF already {wm_dsh['sf_avail_qty']} (2 WFS live); keep SF=0 while Amazon FBM backs all 4 Home units",
+                    "note": f"Walmart SF already {wm_dsh['sf_avail_qty']} (2 WFS live); keep SF=0 while Amazon FBM backs owned_local ({owned_dam_san_ham})",
                 }
             )
 
     sp_dsh = sp.get("XB-63AG-JXR4")
-    if sp_dsh and sp_dsh["loc_avail_qty"] > home_dam_san_ham:
+    if sp_dsh and sp_dsh["loc_avail_qty"] > owned_dam_san_ham:
         ops.append(
             {
                 "platform": "shopify",
@@ -383,9 +383,9 @@ def _build_non_kittable_zero_plan(
                     "location_id": sp_dsh["location_id"],
                 },
                 "before": {"loc_avail_qty": sp_dsh["loc_avail_qty"], "status": sp_dsh["status"]},
-                "after": {"loc_avail_qty": home_dam_san_ham},
+                "after": {"loc_avail_qty": owned_dam_san_ham},
                 "is_zero_or_deactivate": False,
-                "reason": f"Shopify XB-63AG-JXR4 ({sp_dsh['loc_avail_qty']}) exceeds verified Home Closet ({home_dam_san_ham}); cap <= {home_dam_san_ham} (note Amazon FBM also exposes 4)",
+                "reason": f"Shopify XB-63AG-JXR4 ({sp_dsh['loc_avail_qty']}) exceeds owned_local ({owned_dam_san_ham}); cap <= {owned_dam_san_ham}",
             }
         )
 
@@ -471,13 +471,9 @@ def _build_repricing_plan(
 def _build_oversell_cap_plan(
     alloc: dict[str, dict[str, Any]],
     live: dict[str, Any],
-    *,
-    cap_scope: str = "total",
 ) -> list[dict[str, Any]]:
-    """Draft cross-channel self-fulfilled caps (`total` = Home+Hackensack default; `home` = Home Closet only) + `CONTINUE->DENY`."""
+    """Draft cross-channel self-fulfilled caps against unified `owned_local` + BOM backing and `CONTINUE->DENY`."""
     ops: list[dict[str, Any]] = []
-    use_home_only = cap_scope == "home"
-    scope_label = "Home Closet" if use_home_only else "Home+Hackensack total"
 
     for wsku, row in sorted(live["walmart"].items()):
         sf_qty = row["sf_avail_qty"]
@@ -493,12 +489,12 @@ def _build_oversell_cap_plan(
             target = 0
             reason = "Zero SF qty on uncataloged legacy Walmart SKU"
         else:
-            eff_avail = info["effective_home_avail"] if use_home_only else info["effective_total_avail"]
+            eff_avail = info["effective_owned_avail"]
             max_offers = eff_avail // max(1, mult)
             target = 0 if eff_avail <= 0 else (1 if eff_avail <= 3 else max_offers)
             reason = (
-                f"Cap Walmart SF to {scope_label} backing ({eff_avail} avail / {mult}-pk = {max_offers}; "
-                f"{'low-stock <=3 safety cap' if 0 < eff_avail <= 3 else 'BOM+' + scope_label + ' cap'})"
+                f"Cap Walmart SF to owned_local backing ({eff_avail} avail / {mult}-pk = {max_offers}; "
+                f"{'low-stock <=3 safety cap' if 0 < eff_avail <= 3 else 'BOM+owned_local cap'})"
             )
         if sf_qty > target:
             ops.append(
@@ -542,10 +538,10 @@ def _build_oversell_cap_plan(
             target = 0
             reason = f"Zero loc 3314692 phantom qty on {row['status']} / uncataloged Shopify listing"
         else:
-            eff_avail = info["effective_home_avail"] if use_home_only else info["effective_total_avail"]
+            eff_avail = info["effective_owned_avail"]
             max_offers = eff_avail // max(1, mult)
             target = 0 if eff_avail <= 0 else (1 if eff_avail <= 3 else max_offers)
-            reason = f"Cap Shopify loc 3314692 to {scope_label} backing ({eff_avail} avail / {mult}-pk)"
+            reason = f"Cap Shopify loc 3314692 to owned_local backing ({eff_avail} avail / {mult}-pk)"
         if loc_qty > target:
             ops.append(
                 {
@@ -606,7 +602,6 @@ def create_dry_run_plan(
     db_path: Path = DEFAULT_DB_PATH,
     env_path: Path = DEFAULT_ENV_PATH,
     plans_dir: Path = PLANS_DIR,
-    cap_scope: str = "total",
 ) -> tuple[Path, dict[str, Any]]:
     """Generate and persist a `--dry-run` plan JSON and record `dry_run_staged` in `mutation_audit`."""
     need_wm = action in ("non_kittable_zero", "repricing", "oversell_caps")
@@ -627,7 +622,7 @@ def create_dry_run_plan(
         elif action == "repricing":
             ops, loss_violations = _build_repricing_plan(alloc, live)
         elif action == "oversell_caps":
-            ops = _build_oversell_cap_plan(alloc, live, cap_scope=cap_scope)
+            ops = _build_oversell_cap_plan(alloc, live)
         elif action == "shopify_blog_quarantine":
             ops = _build_shopify_blog_quarantine_plan(live)
         else:
@@ -645,7 +640,7 @@ def create_dry_run_plan(
         plan = {
             "plan_id": plan_path.stem,
             "action": action,
-            "cap_scope": cap_scope,
+            "cap_scope": "owned_local",
             "dry_run": True,
             "created_at": now,
             "db_path": str(db_path),
@@ -981,11 +976,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--approve", action="store_true", help="Explicit human approval gate required by --apply")
     parser.add_argument("--confirm-batch", action="store_true", help="Required if >5 items are zeroed/unpublished")
     parser.add_argument("--allow-loss", action="store_true", help="Override COGS+fees loss-floor guardrail")
-    parser.add_argument(
-        "--home-only",
-        action="store_true",
-        help="Cap oversell_caps strictly to Home Closet instead of default Home+Hackensack total",
-    )
     parser.add_argument("--approved-by", default="Bill")
     return parser
 
@@ -995,8 +985,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         if not args.action:
             raise SystemExit("--action is required with --dry-run")
-        cap_scope = "home" if args.home_only else "total"
-        plan_path, plan = create_dry_run_plan(args.action, db_path=args.db, env_path=args.env, cap_scope=cap_scope)
+        plan_path, plan = create_dry_run_plan(args.action, db_path=args.db, env_path=args.env)
         print_plan_preview(plan_path, plan)
         return 0
 
