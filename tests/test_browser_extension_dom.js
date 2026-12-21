@@ -1216,7 +1216,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.7.2" || BRIDGE_VERSION !== "1.7.2" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.7.3" || BRIDGE_VERSION !== "1.7.3" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -2677,6 +2677,193 @@ runCloseTabsTests()
       }
     } finally {
       restoreGlobals29();
+    }
+
+    // ── Test 30: v1.7.3 display: contents Rescue, ARIA Grid/Row GFM Tables, Sidebar Cap & VM Isolation ──
+    {
+      // 30a. display: contents wrapper stays traversable even when checkVisibility() returns false;
+      // display: none, aria-hidden="true", and display: block + checkVisibility() === false remain pruned.
+      const dcRoot = new MockNode("html");
+      const dcBody = dcRoot.appendChild(new MockNode("body"));
+      const dcMain = dcBody.appendChild(new MockNode("main"));
+      dcMain.appendChild(new MockNode("h1", {}, "Contacts Directory"));
+      const cWizContents = dcMain.appendChild(
+        new MockNode("c-wiz", {
+          style: { display: "contents" },
+          checkVisibility: () => false,
+        })
+      );
+      cWizContents.appendChild(new MockNode("p", {}, "Visible child inside display contents wrapper."));
+      const cWizNone = dcMain.appendChild(
+        new MockNode("div", {
+          style: { display: "none" },
+          checkVisibility: () => false,
+        })
+      );
+      cWizNone.appendChild(new MockNode("p", {}, "SHOULD_NOT_APPEAR_DISPLAY_NONE"));
+      const cWizAriaHidden = dcMain.appendChild(
+        new MockNode("div", {
+          "aria-hidden": "true",
+          style: { display: "contents" },
+        })
+      );
+      cWizAriaHidden.appendChild(new MockNode("p", {}, "SHOULD_NOT_APPEAR_ARIA_HIDDEN"));
+      const blockHidden = dcMain.appendChild(
+        new MockNode("div", {
+          style: { display: "block" },
+          checkVisibility: () => false,
+        })
+      );
+      blockHidden.appendChild(new MockNode("p", {}, "SHOULD_NOT_APPEAR_BLOCK_HIDDEN"));
+
+      // 30b. ARIA role="grid" with display: contents rowgroup -> GFM table + textFilter header preservation
+      const ariaGrid = dcMain.appendChild(new MockNode("div", { role: "grid" }));
+      const gridWrapper = ariaGrid.appendChild(
+        new MockNode("c-wiz", {
+          style: { display: "contents" },
+          checkVisibility: () => false,
+        })
+      );
+      const hdrRow = gridWrapper.appendChild(new MockNode("div", { role: "row" }));
+      hdrRow.appendChild(new MockNode("div", { role: "columnheader" }, "Name"));
+      hdrRow.appendChild(new MockNode("div", { role: "columnheader" }, "Email"));
+      hdrRow.appendChild(new MockNode("div", { role: "columnheader" }, "Phone"));
+
+      const dataRow1 = gridWrapper.appendChild(new MockNode("div", { role: "row" }));
+      dataRow1.appendChild(new MockNode("div", { role: "gridcell" }, "Alice Gavin"));
+      dataRow1.appendChild(new MockNode("div", { role: "gridcell" }, "alice@example.com"));
+      dataRow1.appendChild(new MockNode("div", { role: "gridcell" }, "646-645-7832"));
+
+      const dataRow2 = gridWrapper.appendChild(new MockNode("div", { role: "row" }));
+      dataRow2.appendChild(new MockNode("div", { role: "gridcell" }, "Tamiko Fung"));
+      dataRow2.appendChild(new MockNode("div", { role: "gridcell" }, "tamiko@example.com"));
+      dataRow2.appendChild(new MockNode("div", { role: "gridcell" }, "917-941-3634"));
+
+      // 30c. Standalone role="row" rendered outside an enclosing role="grid"/role="table"
+      const listHost = dcMain.appendChild(new MockNode("div", { role: "list" }));
+      const looseRow = listHost.appendChild(new MockNode("div", { role: "row" }));
+      looseRow.appendChild(new MockNode("div", { role: "gridcell" }, "Susan Jantzen"));
+      looseRow.appendChild(new MockNode("div", { role: "gridcell" }, "susan@example.com"));
+      looseRow.appendChild(new MockNode("div", { role: "gridcell" }, "917-544-8306"));
+
+      // Ensure body text comfortably exceeds PRIORITY_SELECTORS threshold
+      dcMain.appendChild(
+        new MockNode(
+          "p",
+          {},
+          "Additional directory footer metadata describing synchronized Google Contacts labels, frequent contacts, and export controls for testing."
+        )
+      );
+
+      global.document = attachDocumentHelpers(dcRoot, "Google Contacts", dcBody);
+      global.window.location.href = "https://contacts.google.com/";
+      const dcOut = evalFunc(35000, false, null, null);
+      if (
+        !dcOut.markdown.includes("Visible child inside display contents wrapper.") ||
+        dcOut.markdown.includes("SHOULD_NOT_APPEAR_DISPLAY_NONE") ||
+        dcOut.markdown.includes("SHOULD_NOT_APPEAR_ARIA_HIDDEN") ||
+        dcOut.markdown.includes("SHOULD_NOT_APPEAR_BLOCK_HIDDEN")
+      ) {
+        throw new Error(`Test 30a display: contents visibility failed: ${dcOut.markdown}`);
+      }
+      if (
+        !dcOut.markdown.includes("| Name | Email | Phone |") ||
+        !dcOut.markdown.includes("| --- | --- | --- |") ||
+        !dcOut.markdown.includes("| Alice Gavin | alice@example.com | 646-645-7832 |") ||
+        !dcOut.markdown.includes("| Tamiko Fung | tamiko@example.com | 917-941-3634 |")
+      ) {
+        throw new Error(`Test 30b ARIA grid GFM table failed: ${dcOut.markdown}`);
+      }
+      if (!dcOut.markdown.includes("| Susan Jantzen | susan@example.com | 917-544-8306 |")) {
+        throw new Error(`Test 30c standalone ARIA role=row failed: ${dcOut.markdown}`);
+      }
+      const dcFiltered = evalFunc(35000, false, null, "Tamiko");
+      if (
+        !dcFiltered.markdown.includes("| Name | Email | Phone |") ||
+        !dcFiltered.markdown.includes("| Tamiko Fung | tamiko@example.com | 917-941-3634 |") ||
+        dcFiltered.markdown.includes("Alice Gavin")
+      ) {
+        throw new Error(`Test 30b textFilter GFM header preservation failed: ${dcFiltered.markdown}`);
+      }
+
+      // 30d. Google Messages sidebar cap lifted from 50 -> 200 with overflow count label
+      const makeMessagesSidebar = (count) => {
+        const mRoot = new MockNode("html");
+        const mBody = mRoot.appendChild(new MockNode("body"));
+        const mNav = mBody.appendChild(new MockNode("mws-conversations-list"));
+        for (let i = 1; i <= count; i += 1) {
+          const item = mNav.appendChild(new MockNode("mws-conversation-list-item"));
+          const link = item.appendChild(
+            new MockNode("a", { href: `https://messages.google.com/web/conversations/conv_${i}` })
+          );
+          link.appendChild(new MockNode("span", { "data-e2e-conversation-name": "" }, `Contact ${i}`));
+          link.appendChild(new MockNode("span", { "data-e2e-conversation-snippet": "" }, `Msg ${i}`));
+        }
+        return { mRoot, mBody };
+      };
+      global.window.location.href = "https://messages.google.com/web/conversations";
+      const sb65 = makeMessagesSidebar(65);
+      global.document = attachDocumentHelpers(sb65.mRoot, "Google Messages", sb65.mBody);
+      const out65 = evalFunc(35000, false, null, null);
+      if (
+        !out65.markdown.includes("## Inbox Conversations (65 visible)") ||
+        !out65.markdown.includes("Contact 65")
+      ) {
+        throw new Error(`Test 30d 65-item sidebar failed: ${out65.markdown.slice(0, 400)}`);
+      }
+      const sb205 = makeMessagesSidebar(205);
+      global.document = attachDocumentHelpers(sb205.mRoot, "Google Messages", sb205.mBody);
+      const out205 = evalFunc(35000, false, null, null);
+      const sidebar205 = out205.markdown.split("\n\n---\n\n")[0] || "";
+      if (
+        !sidebar205.includes("## Inbox Conversations (200 of 205 visible; capped at 200)") ||
+        !sidebar205.includes("Contact 200") ||
+        sidebar205.includes("Contact 201")
+      ) {
+        throw new Error(`Test 30d 205-item sidebar cap failed: ${sidebar205.slice(0, 400)} ... ${sidebar205.slice(-200)}`);
+      }
+
+      // 30e. Isolated VM serialization check for extractTabMarkdownReadOnly with new v1.7.3 helpers
+      const vmDocBody30 = new MockNode("body");
+      const vmGrid30 = vmDocBody30.appendChild(new MockNode("div", { role: "grid" }));
+      const vmRowH30 = vmGrid30.appendChild(new MockNode("div", { role: "row" }));
+      vmRowH30.appendChild(new MockNode("div", { role: "columnheader" }, "Col A"));
+      vmRowH30.appendChild(new MockNode("div", { role: "columnheader" }, "Col B"));
+      const vmRowD30 = vmGrid30.appendChild(new MockNode("div", { role: "row" }));
+      vmRowD30.appendChild(new MockNode("div", { role: "gridcell" }, "Val 1"));
+      vmRowD30.appendChild(new MockNode("div", { role: "gridcell" }, "Val 2"));
+      vmDocBody30.appendChild(
+        new MockNode(
+          "p",
+          {},
+          "Surrounding directory context ensuring the extracted markdown exceeds the sparse-DOM innerText fallback threshold during isolated VM serialization verification."
+        )
+      );
+      const vmCtx30 = vm.createContext({
+        document: {
+          title: "VM Grid Test",
+          body: vmDocBody30,
+          documentElement: vmDocBody30,
+          contentType: "text/html",
+          querySelector: (sel) => vmDocBody30.querySelector(sel),
+          querySelectorAll: (sel) => vmDocBody30.querySelectorAll(sel),
+        },
+        window: {
+          self: {},
+          top: {},
+          location: { href: "https://contacts.google.com/" },
+          getComputedStyle: (el) => (el && el.style ? el.style : {}),
+        },
+        Node: global.Node,
+        URL,
+        console,
+      });
+      vmCtx30.window.self = vmCtx30.window;
+      vmCtx30.window.top = vmCtx30.window;
+      const vmOut30 = vm.runInContext(`(${evalFunc.toString()})(35000, false, null, null)`, vmCtx30);
+      if (!vmOut30.markdown.includes("| Col A | Col B |") || !vmOut30.markdown.includes("| Val 1 | Val 2 |")) {
+        throw new Error(`Test 30e isolated VM ARIA grid failed: ${JSON.stringify(vmOut30.markdown)}`);
+      }
     }
 
     global.window.location.href = origHref;

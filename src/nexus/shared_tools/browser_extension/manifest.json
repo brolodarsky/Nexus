@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Nexus Browser Bridge",
-  "version": "1.7.2",
-  "description": "Local multi-profile bridge allowing the Nexus Agentic Engine to list/read Chrome Tab Groups and scoped/sliced DOM Markdown, discover custom SPA nav/sidebar/tab/pagination/expand refs (including table group rows), navigate/scroll/hover/click non-destructive controls (hard-blocking Save/Submit/Publish/Delete/Relist/Appeal/Payment), capture modal/primary media and read-only PDF/blob documents, open/group/close tabs, and draft-fill forms with opt-in safe client-side search triggering.",
+  "version": "1.7.3",
+  "description": "Local multi-profile bridge allowing the Nexus Agentic Engine to list/read Chrome Tab Groups and scoped/sliced DOM Markdown (including display: contents subtrees and ARIA table/grid/row GFM tables), discover custom SPA nav/sidebar/tab/pagination/expand refs (including table group rows), navigate/scroll/hover/click non-destructive controls (hard-blocking Save/Submit/Publish/Delete/Relist/Appeal/Payment), capture modal/primary media and read-only PDF/blob documents, open/group/close tabs, and draft-fill forms with opt-in safe client-side search triggering.",
   "permissions": [
     "tabs",
     "tabGroups",

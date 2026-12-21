@@ -1173,15 +1173,20 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     }
     if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") return true;
     const hoverLink = isHoverHiddenLink(el);
+    // `display: contents` suppresses an element's own layout box while keeping children rendered
+    // (common in Google Contacts `<c-wiz>` wrappers, CSS Grid/Subgrid, and SPA fragments).
+    // Chrome's `checkVisibility()` returns `false` for box-less elements, so skip it when `display: contents`.
+    let isDisplayContents = false;
     try {
       const style = window.getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden") return true;
+      isDisplayContents = style.display === "contents";
       // Catch CSS fade-out / closed transition modals while preserving hover-only external links & MockNode
       if (!hoverLink && style.opacity !== undefined && style.opacity !== "" && parseFloat(style.opacity) === 0) {
         return true;
       }
     } catch (_e) {}
-    if (!hoverLink && typeof el.checkVisibility === "function") {
+    if (!hoverLink && !isDisplayContents && typeof el.checkVisibility === "function") {
       try {
         if (el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) === false) {
           return true;
@@ -1835,6 +1840,124 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     const elRole = (el.getAttribute("role") || "").toLowerCase();
     const elHasPopup = (el.getAttribute("aria-haspopup") || "").toLowerCase();
 
+    // Walks upward in the composed tree (crossing ShadowRoot hosts) without `.closest()` so MockNodes stay supported.
+    const findAncestorByRoles = (startEl, roleSet, stopAt = null) => {
+      let curr = getParentOrHost(startEl);
+      while (curr) {
+        if (curr.nodeType === Node.ELEMENT_NODE) {
+          const r = ((curr.getAttribute && curr.getAttribute("role")) || "").toLowerCase();
+          if (roleSet.has(r)) return curr;
+        }
+        if (stopAt && curr === stopAt) return null;
+        curr = getParentOrHost(curr);
+      }
+      return null;
+    };
+
+    const ARIA_TABLE_ROLES = new Set(["table", "grid", "treegrid"]);
+    const ARIA_ROW_ROLE = new Set(["row"]);
+
+    // Collects visible `[role="row"]` elements owned directly by `gridEl` (excludes rows inside nested grids).
+    const collectOwnedAriaRows = (gridEl) => {
+      const rows = [];
+      const candidates = querySelectorAllDeep('[role="row"]', gridEl);
+      for (const row of candidates) {
+        if (!row || row === gridEl || isElementHidden(row, false)) continue;
+        // Skip rows inside intermediate hidden ancestors (e.g. collapsed rowgroup or hidden virtual slot)
+        let hiddenAncestor = false;
+        let p = getParentOrHost(row);
+        while (p && p !== gridEl) {
+          if (isElementHidden(p, false)) {
+            hiddenAncestor = true;
+            break;
+          }
+          p = getParentOrHost(p);
+        }
+        if (hiddenAncestor) continue;
+        const ownerGrid = findAncestorByRoles(row, ARIA_TABLE_ROLES, gridEl);
+        if (ownerGrid === gridEl) rows.push(row);
+      }
+      return rows;
+    };
+
+    // Collects visible ARIA header/data cells owned directly by `rowEl` (excludes cells inside nested rows).
+    const collectOwnedAriaCells = (rowEl) => {
+      const cells = [];
+      const candidates = querySelectorAllDeep(
+        '[role="columnheader"], [role="rowheader"], [role="gridcell"], [role="cell"]',
+        rowEl
+      );
+      for (const cell of candidates) {
+        if (!cell || cell === rowEl || isElementHidden(cell, false)) continue;
+        let hiddenAncestor = false;
+        let p = getParentOrHost(cell);
+        while (p && p !== rowEl) {
+          if (isElementHidden(p, false)) {
+            hiddenAncestor = true;
+            break;
+          }
+          p = getParentOrHost(p);
+        }
+        if (hiddenAncestor) continue;
+        const ownerRow = findAncestorByRoles(cell, ARIA_ROW_ROLE, rowEl);
+        if (ownerRow === rowEl) cells.push(cell);
+      }
+      return cells;
+    };
+
+    // Serializes a single ARIA cell cleanly for GFM tables (escaping pipes and collapsing line breaks).
+    const renderAriaCellText = (cellEl) => {
+      let cellMd = nodeToMarkdown(cellEl, 0, false).replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
+      if (!cellMd) {
+        cellMd = extractControlLabel(cellEl, true).replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
+      }
+      return cellMd;
+    };
+
+    // Serialize non-native ARIA tables/grids (`role="table"|"grid"|"treegrid"`, e.g. Google Contacts, AG-Grid)
+    // as GFM Markdown tables so columns stay aligned and `text_filter` table slicing preserves headers.
+    if (tag !== "TABLE" && ARIA_TABLE_ROLES.has(elRole)) {
+      const ariaRows = collectOwnedAriaRows(el);
+      const parsedRows = ariaRows.map((row) => ({ row, cells: collectOwnedAriaCells(row) }));
+      const hasAnyCells = parsedRows.some((entry) => entry.cells.length > 0);
+      if (hasAnyCells) {
+        const mdRows = [];
+        let headerEmitted = false;
+        for (const entry of parsedRows) {
+          if (entry.cells.length > 0) {
+            const cellTexts = entry.cells.map(renderAriaCellText);
+            if (cellTexts.some(Boolean)) {
+              mdRows.push(`| ${cellTexts.join(" | ")} |`);
+              if (!headerEmitted) {
+                mdRows.push(`| ${cellTexts.map(() => "---").join(" | ")} |`);
+                headerEmitted = true;
+              }
+            }
+          } else {
+            // Preserve non-empty divider/group-header rows inside the grid that omit explicit cell roles
+            const dividerTxt = nodeToMarkdown(entry.row, 0, false).replace(/\s+/g, " ").trim();
+            if (dividerTxt) {
+              mdRows.push(dividerTxt);
+            }
+          }
+        }
+        if (mdRows.length > 0) {
+          return `\n\n${mdRows.join("\n")}\n\n`;
+        }
+      }
+    }
+
+    // Standalone virtualized ARIA rows rendered outside an enclosing `role="grid"`/`role="table"` (e.g. inside `role="list"`)
+    if (tag !== "TR" && elRole === "row") {
+      const rowCells = collectOwnedAriaCells(el);
+      if (rowCells.length >= 2) {
+        const cellTexts = rowCells.map(renderAriaCellText);
+        if (cellTexts.some(Boolean)) {
+          return `\n| ${cellTexts.join(" | ")} |\n`;
+        }
+      }
+    }
+
     if (elRole === "checkbox" || elRole === "radio" || elRole === "switch") {
       // Avoid double-stamping when a custom host with `role="checkbox"` wraps a visible inner native input
       if (el.shadowRoot) {
@@ -2011,9 +2134,12 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
 
       if (rawItems.length === 0) return "";
 
+      // Cap sidebar items at 200 (raised from 50) so active messaging inboxes don't prematurely stop;
+      // still count remaining deduplicated items so agents see when output was capped vs. end-of-inbox.
+      const MAX_SIDEBAR_CONVERSATIONS = 200;
       const lines = [];
+      let totalUnique = 0;
       for (const item of rawItems) {
-        if (lines.length >= 50) break;
         const anchorEl =
           item.tagName && item.tagName.toUpperCase() === "A"
             ? item
@@ -2025,6 +2151,8 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         const dedupeKey = resolvedHref || item;
         if (seenAnchors.has(dedupeKey)) continue;
         seenAnchors.add(dedupeKey);
+        totalUnique += 1;
+        if (lines.length >= MAX_SIDEBAR_CONVERSATIONS) continue;
 
         const nameEl =
           item.querySelector &&
@@ -2094,7 +2222,11 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           }
         }
       }
-      return `## Inbox Conversations (${lines.length} visible)\n\n${lines.join("\n")}${paginationLine}`;
+      const countLabel =
+        totalUnique > MAX_SIDEBAR_CONVERSATIONS
+          ? `${lines.length} of ${totalUnique} visible; capped at ${MAX_SIDEBAR_CONVERSATIONS}`
+          : `${lines.length} visible`;
+      return `## Inbox Conversations (${countLabel})\n\n${lines.join("\n")}${paginationLine}`;
     } catch (_err) {
       return "";
     }
