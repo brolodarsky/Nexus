@@ -14,7 +14,7 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.7.3";
+const BRIDGE_VERSION = "1.7.4";
 
 // Storage keys persisting stable per-profile identity in `chrome.storage.local`
 const STORAGE_PROFILE_ID_KEY = "nexus_profile_id";
@@ -159,6 +159,30 @@ const MAX_SCROLL_PASSES = 10;
 const VALID_SCROLL_DIRECTIONS = new Set(["up", "down", "top", "bottom"]);
 // Chrome Tab Group color enum accepted by `chrome.tabGroups.update`
 const VALID_GROUP_COLORS = new Set(["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]);
+
+// Bounded SPA hydration budgets keeping batch `read_tabs` safely inside the 25s Python RPC timeout
+const SPA_INITIAL_WAIT_MS = 3500;
+const SPA_RETRY_WAIT_MS = 2500;
+const SPA_FOCUS_HYDRATION_WAIT_MS = 5000;
+const SPA_FOCUS_BATCH_BUDGET_MS = 18000;
+const MIN_FOCUS_HYDRATION_WAIT_MS = 1000;
+const SPA_POLL_INTERVAL_MS = 250;
+
+// Client-rendered SPAs that often report `tab.status === "complete"` while still showing a loading shell
+const HIRINGCAFE_URL_RE = /^https?:\/\/(?:[^/?#]+\.)?(?:hiringcafe\.com|hiring\.cafe)(?:[/?#]|$)/i;
+const KNOWN_HYDRATION_SPA_RE =
+  /(?:messages\.google\.com\/web|^https?:\/\/(?:[^/?#]+\.)?(?:hiringcafe\.com|hiring\.cafe)(?:[/?#]|$)|^https?:\/\/jobs\.ashbyhq\.com\/[^?#]+\/application(?:[/?#]|$))/i;
+const BG_SPA_LOADING_PLACEHOLDER_RE =
+  /\b(?:loading\s+(?:your\s+|the\s+)?(?:saved\s+)?(?:feed|jobs?|application(?:\s+form)?|page|results?|content|data|dashboard|thread|messages?|form)|fetching\s+(?:your\s+|the\s+)?(?:application(?:\s+form)?|job(?:\s+details?)?|feed|jobs?|results?|data|form)|please\s+wait\s+while|initializing\s+(?:your\s+|the\s+)?(?:app|application|feed|page|dashboard))\b/i;
+const BG_SHORT_SHELL_LOADING_RE = /\b(?:loading|fetching|initializing)\s*(?:\.\.\.|…)|\bplease\s+wait\b/i;
+const BG_EXACT_SHORT_LOADING_RE = /^(?:loading|fetching|please\s+wait|just\s+a\s+moment|initializing)[.!…\s]*$/i;
+const BG_HIRINGCAFE_EMPTY_RE =
+  /\b(?:no\s+(?:saved\s+)?jobs?|0\s+jobs?|nothing\s+saved|no\s+results?|sign\s+in|log\s+in)\b/i;
+const BG_HIRINGCAFE_JOB_LINK_RE = /\/(?:viewjob|job)\/|ashbyhq|greenhouse|lever\.co/i;
+
+// Per-window Promise chain serializing brief tab focus-and-restore so concurrent `Promise.all`
+// reads in the same window never steal focus from each other or record a sibling tab as prior active.
+const windowHydrationLocks = new Map();
 
 // Loopback WebSocket endpoints:
 // - 8000: Primary Nexus FastAPI backend (`start.ps1`)
@@ -621,11 +645,51 @@ async function handleReadTabs(params = {}) {
     );
   }
 
+  // Batch wall-clock ceiling for brief focus-and-restore hydration across concurrent `Promise.all` reads
+  const batchFocusDeadline = Date.now() + SPA_FOCUS_BATCH_BUDGET_MS;
+
+  // Helper extracting all frames (with top-frame fallback) so initial reads and post-hydration retries stay identical
+  const extractTabFrames = async (tabId) => {
+    try {
+      // Inject across all frames to capture embedded application forms (Greenhouse/Lever/Typeform/Luma)
+      return await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: extractTabMarkdownReadOnly,
+        args: [maxChars, includeRefs, selector, textFilter],
+      });
+    } catch (_allFramesErr) {
+      // Fall back to top frame if an iframe policy rejects allFrames injection
+      return await chrome.scripting.executeScript({
+        target: { tabId },
+        func: extractTabMarkdownReadOnly,
+        args: [maxChars, includeRefs, selector, textFilter],
+      });
+    }
+  };
+
+  // Helper resolving primary frame metadata from an `executeScript` result array
+  const pickPrimaryFrame = (injectionResults) => {
+    const validFrames = Array.isArray(injectionResults)
+      ? injectionResults.filter((r) => r && r.result)
+      : [];
+    if (validFrames.length === 0) {
+      return { validFrames, primaryFrame: null, first: null };
+    }
+    const primaryFrame =
+      validFrames.find((r) => r.frameId === 0) ||
+      validFrames.find((r) => !r.result.is_subframe) ||
+      validFrames[0];
+    return { validFrames, primaryFrame, first: primaryFrame.result };
+  };
+
   // Extract content from each target tab in parallel
   const results = await Promise.all(
     targetTabs.map(async (tab) => {
       let currentTab = tab;
       let url = currentTab.url || "";
+      let initialSpaWaitRan = false;
+      let initialSpaWaitResult = null;
+      let hydrationOutcome = null;
       // Chrome blocks script injection on internal chrome://, edge://, and Chrome Web Store pages
       if (
         !url ||
@@ -665,7 +729,8 @@ async function handleReadTabs(params = {}) {
             }
           }
           await chrome.tabs.update(currentTab.tab_id, { url: parsedNav.toString() });
-          await waitForTabAndSpaReady(currentTab.tab_id, 5000);
+          initialSpaWaitRan = true;
+          initialSpaWaitResult = await waitForTabAndSpaReadyDetailed(currentTab.tab_id, 5000);
           try {
             const refreshed = await chrome.tabs.get(currentTab.tab_id);
             if (refreshed) {
@@ -678,9 +743,10 @@ async function handleReadTabs(params = {}) {
               url = currentTab.url;
             }
           } catch (_e) {}
-        } else if (currentTab.status === "loading" || /messages\.google\.com\/web/i.test(url)) {
-          // Wait briefly for loading tabs or live messaging SPAs to hydrate threads
-          await waitForTabAndSpaReady(currentTab.tab_id, 3500);
+        } else if (currentTab.status === "loading" || KNOWN_HYDRATION_SPA_RE.test(url)) {
+          // Wait briefly for loading tabs or client-rendered SPAs (Google Messages, HiringCafe, Ashby `/application`)
+          initialSpaWaitRan = true;
+          initialSpaWaitResult = await waitForTabAndSpaReadyDetailed(currentTab.tab_id, SPA_INITIAL_WAIT_MS);
         }
 
         // Optional Phase B1: Guarded hover action to reveal JS-driven flyout submenus or collapsed-rail tooltips
@@ -772,26 +838,8 @@ async function handleReadTabs(params = {}) {
           } catch (_scrollErr) {}
         }
 
-        let injectionResults;
-        try {
-          // Inject across all frames to capture embedded application forms (Greenhouse/Lever/Typeform/Luma)
-          injectionResults = await chrome.scripting.executeScript({
-            target: { tabId: currentTab.tab_id, allFrames: true },
-            func: extractTabMarkdownReadOnly,
-            args: [maxChars, includeRefs, selector, textFilter],
-          });
-        } catch (_allFramesErr) {
-          // Fall back to top frame if an iframe policy rejects allFrames injection
-          injectionResults = await chrome.scripting.executeScript({
-            target: { tabId: currentTab.tab_id },
-            func: extractTabMarkdownReadOnly,
-            args: [maxChars, includeRefs, selector, textFilter],
-          });
-        }
-
-        const validFrames = Array.isArray(injectionResults)
-          ? injectionResults.filter((r) => r && r.result)
-          : [];
+        let injectionResults = await extractTabFrames(currentTab.tab_id);
+        let { validFrames, primaryFrame, first } = pickPrimaryFrame(injectionResults);
         if (validFrames.length === 0) {
           return {
             ...currentTab,
@@ -803,12 +851,6 @@ async function handleReadTabs(params = {}) {
           };
         }
 
-        const primaryFrame =
-          validFrames.find((r) => r.frameId === 0) ||
-          validFrames.find((r) => !r.result.is_subframe) ||
-          validFrames[0];
-        const first = primaryFrame.result;
-
         if (first.selector_error) {
           return {
             ...currentTab,
@@ -817,6 +859,67 @@ async function handleReadTabs(params = {}) {
             markdown: "",
             char_count: 0,
             truncated: false,
+          };
+        }
+
+        // Bounded SPA hydration recovery: if extraction returned a short loading shell (e.g.
+        // HiringCafe "Loading your feed..." or Ashby "Fetching application form"), run a settle
+        // wait (when not already stalled) and, for unfocused unpinned tabs, brief focus-and-restore.
+        const initialReadyFlag = initialSpaWaitResult ? Boolean(initialSpaWaitResult.ready) : null;
+        if (isLikelyLoadingShellResult(first, first.url || url, { initialSpaReady: initialReadyFlag })) {
+          let retried = false;
+          let settleResult = initialSpaWaitResult;
+          if (!initialSpaWaitRan || initialReadyFlag === true) {
+            retried = true;
+            settleResult = await waitForTabAndSpaReadyDetailed(currentTab.tab_id, SPA_RETRY_WAIT_MS);
+          }
+
+          let focusResult = null;
+          if (!settleResult || !settleResult.ready) {
+            retried = true;
+            focusResult = await hydrateTabWithBriefFocus(
+              currentTab.tab_id,
+              currentTab.window_id,
+              batchFocusDeadline,
+              SPA_FOCUS_HYDRATION_WAIT_MS
+            );
+          }
+
+          if (retried) {
+            const retryInjection = await extractTabFrames(currentTab.tab_id);
+            const retryPicked = pickPrimaryFrame(retryInjection);
+            if (retryPicked.validFrames.length > 0 && retryPicked.first && !retryPicked.first.selector_error) {
+              validFrames = retryPicked.validFrames;
+              primaryFrame = retryPicked.primaryFrame;
+              first = retryPicked.first;
+            }
+          }
+
+          const finalHydrated = focusResult
+            ? Boolean(focusResult.hydrated)
+            : Boolean(settleResult && settleResult.ready);
+          hydrationOutcome = {
+            waited: Boolean(initialSpaWaitRan || retried),
+            initial_ready: initialReadyFlag,
+            initial_reason: initialSpaWaitResult ? initialSpaWaitResult.reason : "loading_shell_detected",
+            retried,
+            focus_attempted: Boolean(focusResult && focusResult.attempted),
+            focus_restored: Boolean(focusResult && focusResult.restored),
+            focus_skipped_reason: focusResult ? focusResult.skipped_reason : null,
+            hydrated: finalHydrated,
+            final_reason: focusResult ? focusResult.reason : (settleResult ? settleResult.reason : null),
+          };
+        } else if (initialSpaWaitRan && initialSpaWaitResult) {
+          hydrationOutcome = {
+            waited: true,
+            initial_ready: Boolean(initialSpaWaitResult.ready),
+            initial_reason: initialSpaWaitResult.reason,
+            retried: false,
+            focus_attempted: false,
+            focus_restored: false,
+            focus_skipped_reason: null,
+            hydrated: Boolean(initialSpaWaitResult.ready),
+            final_reason: initialSpaWaitResult.reason,
           };
         }
 
@@ -1000,6 +1103,7 @@ async function handleReadTabs(params = {}) {
           hover_outcome: hoverOutcome,
           click_outcome: clickOutcome,
           scroll_outcome: scrollOutcome,
+          hydration_outcome: hydrationOutcome,
           embedded_documents: mergedEmbeddedDocs,
           media_items: mediaItems,
           media_errors: mediaErrors,
@@ -1149,33 +1253,295 @@ async function handleOpenTabs(params = {}) {
 }
 
 /**
+ * Detects whether an initial `extractTabMarkdownReadOnly` result still reflects a short
+ * client-side SPA loading shell (e.g., HiringCafe "Loading your feed..." or Ashby
+ * "Fetching application form") rather than hydrated content or a filtered selector miss.
+ */
+function isLikelyLoadingShellResult(frameResult, url, options = {}) {
+  if (!frameResult || frameResult.selector_error || frameResult.selector_matched === 0) {
+    return false;
+  }
+  const unfilteredLen = Number(frameResult.unfiltered_char_count || 0);
+  if (unfilteredLen >= 1500) {
+    return false;
+  }
+
+  const rawMd = typeof frameResult.markdown === "string" ? frameResult.markdown : "";
+  const flatText = rawMd.replace(/\s+/g, " ").trim();
+  const effectiveLen =
+    unfilteredLen > 0 ? unfilteredLen : Math.max(Number(frameResult.char_count || 0), flatText.length);
+  const safeUrl = typeof url === "string" ? url : "";
+  const isHiringCafe = HIRINGCAFE_URL_RE.test(safeUrl);
+  const isKnownSpa = KNOWN_HYDRATION_SPA_RE.test(safeUrl);
+
+  if (effectiveLen < (isKnownSpa ? 1500 : 600) && BG_SPA_LOADING_PLACEHOLDER_RE.test(flatText)) {
+    return true;
+  }
+  if (effectiveLen < 200 && (BG_SHORT_SHELL_LOADING_RE.test(flatText) || BG_EXACT_SHORT_LOADING_RE.test(flatText))) {
+    return true;
+  }
+  // HiringCafe may stall on a sparse nav-only shell without emitting literal "Loading your feed"
+  if (
+    isHiringCafe &&
+    options.initialSpaReady === false &&
+    effectiveLen < 450 &&
+    !BG_HIRINGCAFE_EMPTY_RE.test(flatText) &&
+    !BG_HIRINGCAFE_JOB_LINK_RE.test(rawMd)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Serializes an async callback (`fn`) per Chrome `windowId` using a Promise chain mutex so
+ * parallel `read_tabs` calls never steal focus from each other or capture a sibling tab as prior active.
+ */
+async function withWindowFocusLock(windowId, fn) {
+  const key = typeof windowId === "number" ? windowId : "__default__";
+  const prev = windowHydrationLocks.get(key) || Promise.resolve();
+  let release;
+  // Hold the next waiter on `gate` until the current tab finishes hydrating and restores focus
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  windowHydrationLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (windowHydrationLocks.get(key) === tail) {
+      windowHydrationLocks.delete(key);
+    }
+  }
+}
+
+/**
+ * Performs a single `chrome.tabs.get` + `checkSpaDomReadyInFrame` probe without sleeping.
+ * Treats script-injection failures as non-blocking (`ready: true`) so restricted tabs do not spin.
+ */
+async function probeSpaDomReady(tabId) {
+  try {
+    const tabInfo = await chrome.tabs.get(tabId);
+    if (!tabInfo) {
+      return { ready: false, reason: "tab_missing", tabMissing: true, tabInfo: null };
+    }
+    if (tabInfo.status !== "complete") {
+      return { ready: false, reason: "document_loading", tabMissing: false, tabInfo };
+    }
+    try {
+      const probe = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: checkSpaDomReadyInFrame,
+      });
+      const res = Array.isArray(probe) && probe[0] ? probe[0].result : null;
+      if (res && typeof res === "object") {
+        return {
+          ready: Boolean(res.ready),
+          reason: res.reason || (res.ready ? "dom_ready" : "spa_hydrating"),
+          tabMissing: false,
+          tabInfo,
+        };
+      }
+      return { ready: false, reason: "probe_empty", tabMissing: false, tabInfo };
+    } catch (_probeErr) {
+      return { ready: true, reason: "probe_unavailable", tabMissing: false, tabInfo };
+    }
+  } catch (_tabErr) {
+    return { ready: false, reason: "tab_missing", tabMissing: true, tabInfo: null };
+  }
+}
+
+/**
+ * Polls `probeSpaDomReady` until an opened/navigated SPA settles or `maxWaitMs` elapses.
+ * Returns `{ ready, reason, tabMissing }` so callers know whether hydration finished or stalled.
+ */
+async function waitForTabAndSpaReadyDetailed(tabId, maxWaitMs = 4000, pollIntervalMs = SPA_POLL_INTERVAL_MS) {
+  const deadline = Date.now() + Math.max(500, Number(maxWaitMs) || 4000);
+  const pollMs = Math.max(20, Number(pollIntervalMs) || SPA_POLL_INTERVAL_MS);
+  let lastState = { ready: false, reason: "timeout", tabMissing: false };
+  while (Date.now() < deadline) {
+    const state = await probeSpaDomReady(tabId);
+    if (state.tabMissing) {
+      return { ready: false, reason: "tab_missing", tabMissing: true };
+    }
+    if (state.ready) {
+      return { ready: true, reason: state.reason, tabMissing: false };
+    }
+    lastState = { ready: false, reason: state.reason, tabMissing: false };
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+  return lastState;
+}
+
+/**
  * Polls `chrome.tabs.get` and `checkSpaDomReadyInFrame` (imported from `tab_actions.js`)
  * until an opened/navigated SPA settles or `maxWaitMs` elapses.
  */
 async function waitForTabAndSpaReady(tabId, maxWaitMs = 4000) {
-  const deadline = Date.now() + Math.max(500, Number(maxWaitMs) || 4000);
-  while (Date.now() < deadline) {
+  const detailed = await waitForTabAndSpaReadyDetailed(tabId, maxWaitMs);
+  return detailed.ready;
+}
+
+/**
+ * Briefly activates a throttled, unfocused, unpinned background SPA tab inside its existing window
+ * so Chrome unthrottles client-side hydration (e.g., HiringCafe React/Next.js feeds), then ALWAYS
+ * restores the window's prior active tab in `finally` — never navigating, mutating, or submitting.
+ */
+async function hydrateTabWithBriefFocus(
+  tabId,
+  windowId,
+  batchFocusDeadline,
+  maxWaitMs = SPA_FOCUS_HYDRATION_WAIT_MS
+) {
+  if (!chrome.tabs || typeof chrome.tabs.update !== "function") {
+    return {
+      attempted: false,
+      restored: false,
+      hydrated: false,
+      skipped_reason: "tabs_update_unavailable",
+      reason: "tabs_update_unavailable",
+    };
+  }
+  if (Date.now() + MIN_FOCUS_HYDRATION_WAIT_MS > batchFocusDeadline) {
+    return {
+      attempted: false,
+      restored: false,
+      hydrated: false,
+      skipped_reason: "batch_budget_exhausted",
+      reason: "batch_budget_exhausted",
+    };
+  }
+
+  return withWindowFocusLock(windowId, async () => {
+    const remainingBudget = batchFocusDeadline - Date.now();
+    if (remainingBudget < MIN_FOCUS_HYDRATION_WAIT_MS) {
+      return {
+        attempted: false,
+        restored: false,
+        hydrated: false,
+        skipped_reason: "batch_budget_exhausted",
+        reason: "batch_budget_exhausted",
+      };
+    }
+
+    // Re-read fresh tab state inside the lock so pinned or already-active tabs are never disrupted
+    let liveTab;
     try {
-      const tabInfo = await chrome.tabs.get(tabId);
-      if (tabInfo && tabInfo.status === "complete") {
+      liveTab = await chrome.tabs.get(tabId);
+    } catch (_e) {
+      return {
+        attempted: false,
+        restored: false,
+        hydrated: false,
+        skipped_reason: "tab_unavailable",
+        reason: "tab_unavailable",
+      };
+    }
+    if (!liveTab) {
+      return {
+        attempted: false,
+        restored: false,
+        hydrated: false,
+        skipped_reason: "tab_unavailable",
+        reason: "tab_unavailable",
+      };
+    }
+    if (liveTab.pinned) {
+      return {
+        attempted: false,
+        restored: false,
+        hydrated: false,
+        skipped_reason: "pinned_tab",
+        reason: "pinned_tab",
+      };
+    }
+    if (liveTab.active) {
+      return {
+        attempted: false,
+        restored: false,
+        hydrated: false,
+        skipped_reason: "already_active",
+        reason: "already_active",
+      };
+    }
+
+    // Re-probe before changing focus in case the tab finished hydrating while waiting for the lock
+    const preProbe = await probeSpaDomReady(tabId);
+    if (preProbe.tabMissing) {
+      return {
+        attempted: false,
+        restored: false,
+        hydrated: false,
+        skipped_reason: "tab_unavailable",
+        reason: "tab_unavailable",
+      };
+    }
+    if (preProbe.ready) {
+      return {
+        attempted: false,
+        restored: false,
+        hydrated: true,
+        skipped_reason: "already_hydrated_on_lock",
+        reason: preProbe.reason,
+      };
+    }
+
+    // Capture the active tab within the same window only (never calls `chrome.windows.update`)
+    let priorActiveTabId = null;
+    const targetWinId = typeof liveTab.windowId === "number" ? liveTab.windowId : windowId;
+    try {
+      const queryOpts =
+        typeof targetWinId === "number" ? { windowId: targetWinId, active: true } : { active: true };
+      const activeTabs = await chrome.tabs.query(queryOpts);
+      if (
+        Array.isArray(activeTabs) &&
+        activeTabs[0] &&
+        typeof activeTabs[0].id === "number" &&
+        activeTabs[0].id !== tabId
+      ) {
+        priorActiveTabId = activeTabs[0].id;
+      }
+    } catch (_queryErr) {}
+
+    let focusApplied = false;
+    let restored = false;
+    let waitRes = { ready: false, reason: "focus_not_applied", tabMissing: false };
+    const effectiveWaitMs = Math.min(maxWaitMs, remainingBudget);
+
+    try {
+      await chrome.tabs.update(tabId, { active: true });
+      focusApplied = true;
+      waitRes = await waitForTabAndSpaReadyDetailed(tabId, effectiveWaitMs);
+    } catch (_focusErr) {
+      waitRes = { ready: false, reason: "focus_update_failed", tabMissing: false };
+    } finally {
+      // Restore focus unconditionally in `finally` even if hydration timed out or threw
+      if (focusApplied && priorActiveTabId !== null) {
         try {
-          const probe = await chrome.scripting.executeScript({
-            target: { tabId },
-            func: checkSpaDomReadyInFrame,
-          });
-          if (Array.isArray(probe) && probe[0] && probe[0].result && probe[0].result.ready) {
-            return true;
+          const priorStillOpen = await chrome.tabs.get(priorActiveTabId);
+          if (priorStillOpen) {
+            await chrome.tabs.update(priorActiveTabId, { active: true });
+            restored = true;
           }
-        } catch (_probeErr) {
-          return true;
+        } catch (_restoreErr) {
+          // Prior tab closed during hydration; fail softly without breaking the extraction
+          restored = false;
         }
       }
-    } catch (_tabErr) {
-      return false;
     }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  return false;
+
+    return {
+      attempted: focusApplied,
+      restored,
+      hydrated: Boolean(waitRes.ready),
+      skipped_reason: null,
+      reason: waitRes.reason,
+      prior_active_tab_id: priorActiveTabId,
+    };
+  });
 }
 
 /**

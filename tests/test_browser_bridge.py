@@ -696,7 +696,7 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
     """Verify v1.4.3 `navigate_url`/`scroll_direction` validation, `save_media` disk staging, and cache state deltas."""
     import base64
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.3"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.4"
 
     # Local parameter validation rejects unsafe navigate_url, invalid scroll_direction, and out-of-range scroll_passes
     bad_nav = browser_bridge.read_tabs(tab_ids=[1], navigate_url="javascript:alert(1)")
@@ -745,8 +745,8 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
             ]
         return {
             "ok": True,
-            "bridge_version": "1.7.3",
-            "data": {"bridge_version": "1.7.3", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_entry]},
+            "bridge_version": "1.7.4",
+            "data": {"bridge_version": "1.7.4", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_entry]},
         }
 
     # 1. Initial read with save_media=True -> stages PNG on disk, strips base64_data, sets cache_delta='initial'
@@ -1904,7 +1904,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import shared
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.3"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.4"
 
     # 1. PDF staging writes `.pdf` under BROWSER_MEDIA_DIR and rejects oversized blobs
     media_root = tmp_path / "browser_media"
@@ -1947,7 +1947,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     assert tab_pdf["saved_media"][0]["kind"] == "document"
 
     md_pdf = browser_bridge.format_tab_reads_as_markdown(
-        {"ok": True, "bridge_version": "1.7.3", "data": {"bridge_version": "1.7.3", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_pdf]}}
+        {"ok": True, "bridge_version": "1.7.4", "data": {"bridge_version": "1.7.4", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_pdf]}}
     )
     assert "Embedded Documents:** 1 viewer/document URL(s) surfaced" in md_pdf
     assert "Media Capture Notes:** `media_2`: CORS blocked" in md_pdf
@@ -1956,9 +1956,9 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     # 2. `fill_form` / `fill_browser_form` omit `submit_search` by default and forward when True
     fake_fill_resp = {
         "ok": True,
-        "bridge_version": "1.7.3",
+        "bridge_version": "1.7.4",
         "data": {
-            "bridge_version": "1.7.3",
+            "bridge_version": "1.7.4",
             "tab_id": 88,
             "title": "Documents",
             "url": "https://www.buildinglink.com/documents-dashboard/resident",
@@ -2002,3 +2002,52 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     assert resp.status_code == 200
     assert captured["action"] == "fill_form"
     assert captured["params"]["submit_search"] is True
+
+
+def test_v174_version_sync_and_hydration_outcome_compat() -> None:
+    """Verify v1.7.4 version alignment across Python, manifest.json, and background.js plus hydration_outcome tolerance."""
+    import re
+    from pathlib import Path
+
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.4"
+    ext_dir = Path(browser_bridge.EXTENSION_DIR)
+    manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["version"] == "1.7.4"
+    bg_src = (ext_dir / "background.js").read_text(encoding="utf-8")
+    m_ver = re.search(r'const\s+BRIDGE_VERSION\s*=\s*"([^"]+)"', bg_src)
+    assert m_ver is not None and m_ver.group(1) == "1.7.4"
+
+    # Formatter must tolerate optional `hydration_outcome` metadata cleanly without drift banners
+    sample = {
+        "ok": True,
+        "bridge_version": "1.7.4",
+        "data": {
+            "bridge_version": "1.7.4",
+            "requested_count": 1,
+            "succeeded_count": 1,
+            "tabs": [
+                {
+                    "tab_id": 201,
+                    "title": "HiringCafe",
+                    "url": "https://hiringcafe.com/saved?feed=abc",
+                    "ok": True,
+                    "char_count": 900,
+                    "truncated": False,
+                    "hydration_outcome": {
+                        "waited": True,
+                        "initial_ready": False,
+                        "retried": True,
+                        "focus_attempted": True,
+                        "focus_restored": True,
+                        "hydrated": True,
+                        "initial_reason": "hiringcafe_hydrating",
+                        "final_reason": "hiringcafe_hydrated",
+                    },
+                    "markdown": "# Saved Jobs\n- [AI Engineer — Acme](https://hiringcafe.com/viewjob/123)",
+                }
+            ],
+        },
+    }
+    md = browser_bridge.format_tab_reads_as_markdown(sample)
+    assert "Stale Chrome Extension Detected" not in md
+    assert "AI Engineer — Acme" in md

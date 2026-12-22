@@ -7,7 +7,13 @@
  */
 
 /**
- * Probes whether a tab's DOM (and Angular/SPA content on Google Messages) has hydrated.
+ * Probes whether a tab's DOM and client-side SPA views (Google Messages, HiringCafe,
+ * Ashby `/application`, or generic loading shells / `[aria-busy="true"]`) have hydrated.
+ *
+ * Self-contained for MV3 `chrome.scripting.executeScript({ func })` serialization:
+ * every helper and regex must stay inline inside this function body.
+ *
+ * @returns {{ ready: boolean, reason: string }} Readiness probe result consumed by `waitForTabAndSpaReady`.
  */
 function checkSpaDomReadyInFrame() {
   const readyState = document.readyState || "";
@@ -15,6 +21,8 @@ function checkSpaDomReadyInFrame() {
     return { ready: false, reason: "document_loading" };
   }
   const href = (window.location && window.location.href) || "";
+
+  // Google Messages Web (Angular): require either rendered conversation/thread UI or QR pairing screen
   if (/messages\.google\.com\/web/i.test(href)) {
     const hasMessagesUi = Boolean(
       document.querySelector(
@@ -23,7 +31,127 @@ function checkSpaDomReadyInFrame() {
     );
     return { ready: hasMessagesUi, reason: hasMessagesUi ? "messages_hydrated" : "messages_hydrating" };
   }
-  const bodyLen = document.body ? (document.body.innerText || document.body.textContent || "").trim().length : 0;
+
+  // Prefer `innerText` (omits CSS-hidden nodes in Chrome) with `textContent` fallback for minimal mocks
+  const bodyText = document.body
+    ? (document.body.innerText || document.body.textContent || "").replace(/\s+/g, " ").trim()
+    : "";
+  const bodyLen = bodyText.length;
+
+  // Linear-time loading-shell patterns (unanchored phrases cover both ASCII `...` and Unicode `…`)
+  const SPA_LOADING_PLACEHOLDER_RE =
+    /\b(?:loading\s+(?:your\s+|the\s+)?(?:saved\s+)?(?:feed|jobs?|application(?:\s+form)?|page|results?|content|data|dashboard|thread|messages?|form)|fetching\s+(?:your\s+|the\s+)?(?:application(?:\s+form)?|job(?:\s+details?)?|feed|jobs?|results?|data|form)|please\s+wait\s+while|initializing\s+(?:your\s+|the\s+)?(?:app|application|feed|page|dashboard))\b/i;
+  const SHORT_SHELL_LOADING_RE = /\b(?:loading|fetching|initializing)\s*(?:\.\.\.|…)|\bplease\s+wait\b/i;
+  const EXACT_SHORT_LOADING_RE = /^(?:loading|fetching|please\s+wait|just\s+a\s+moment|initializing)[.!…\s]*$/i;
+
+  // Skip explicitly hidden or CSS-suppressed nodes so closed spinners never stall hydrated tabs
+  const isNodeHidden = (el) => {
+    if (!el) return true;
+    if (el.hasAttribute && (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true")) {
+      return true;
+    }
+    try {
+      if (window && typeof window.getComputedStyle === "function") {
+        const st = window.getComputedStyle(el);
+        if (st && (st.display === "none" || st.visibility === "hidden")) return true;
+      }
+    } catch (_e) {}
+    return false;
+  };
+
+  // Detect active `[aria-busy="true"]` containers without stalling on a tiny widget inside a long hydrated page
+  let hasAriaBusy = false;
+  const isBodyAttrBusy = Boolean(
+    document.body && typeof document.body.getAttribute === "function" && document.body.getAttribute("aria-busy") === "true"
+  );
+  if (isBodyAttrBusy && !isNodeHidden(document.body)) {
+    hasAriaBusy = true;
+  } else if (typeof document.querySelectorAll === "function") {
+    try {
+      const busyNodes = document.querySelectorAll('[aria-busy="true"]');
+      for (const busyEl of busyNodes) {
+        if (isNodeHidden(busyEl)) continue;
+        const bTag = (busyEl.tagName || "").toUpperCase();
+        const bRole = (busyEl.getAttribute && (busyEl.getAttribute("role") || "").toLowerCase()) || "";
+        const bId = busyEl.id || "";
+        const isRootBusy =
+          bTag === "BODY" || bTag === "MAIN" || bRole === "main" || bId === "__next" || bId === "root";
+        if (isRootBusy || bodyLen < 1500) {
+          hasAriaBusy = true;
+          break;
+        }
+      }
+    } catch (_e) {}
+  } else if (typeof document.querySelector === "function") {
+    const busyEl = document.querySelector('[aria-busy="true"]');
+    if (busyEl && !isNodeHidden(busyEl) && bodyLen < 1500) {
+      hasAriaBusy = true;
+    }
+  }
+
+  // HiringCafe (`/saved?feed=...`, `/feed`, root): wait while loading shell, aria-busy, or sparse nav-only shell renders
+  const isHiringCafe = /^https?:\/\/(?:[^/?#]+\.)?(?:hiringcafe\.com|hiring\.cafe)(?:[/?#]|$)/i.test(href);
+  if (isHiringCafe) {
+    if (hasAriaBusy) {
+      return { ready: false, reason: "hiringcafe_aria_busy" };
+    }
+    if (bodyLen < 1500 && SPA_LOADING_PLACEHOLDER_RE.test(bodyText)) {
+      return { ready: false, reason: "hiringcafe_hydrating" };
+    }
+    if (bodyLen < 160 && (SHORT_SHELL_LOADING_RE.test(bodyText) || EXACT_SHORT_LOADING_RE.test(bodyText))) {
+      return { ready: false, reason: "hiringcafe_hydrating" };
+    }
+    const hasEmptyOrAuthState =
+      /\b(?:no\s+(?:saved\s+)?jobs?|0\s+jobs?|nothing\s+saved|no\s+results?|sign\s+in|log\s+in)\b/i.test(bodyText);
+    const hasFeedContent =
+      typeof document.querySelector === "function" &&
+      Boolean(
+        document.querySelector(
+          'a[href*="/viewjob/"], a[href*="/job/"], a[href*="ashbyhq"], a[href*="greenhouse"], a[href*="lever.co"], article'
+        )
+      );
+    if (!hasEmptyOrAuthState && !hasFeedContent && bodyLen < 450) {
+      return { ready: false, reason: "hiringcafe_hydrating" };
+    }
+    return { ready: true, reason: "hiringcafe_hydrated" };
+  }
+
+  // Ashby `/application` forms: wait until "Fetching application form" clears and form controls (or closed notice) mount
+  const isAshbyApp = /^https?:\/\/jobs\.ashbyhq\.com\/[^?#]+\/application(?:[/?#]|$)/i.test(href);
+  if (isAshbyApp) {
+    if (hasAriaBusy) {
+      return { ready: false, reason: "ashby_aria_busy" };
+    }
+    if (bodyLen < 1500 && SPA_LOADING_PLACEHOLDER_RE.test(bodyText)) {
+      return { ready: false, reason: "ashby_hydrating" };
+    }
+    if (bodyLen < 160 && (SHORT_SHELL_LOADING_RE.test(bodyText) || EXACT_SHORT_LOADING_RE.test(bodyText))) {
+      return { ready: false, reason: "ashby_hydrating" };
+    }
+    const hasAshbyForm =
+      typeof document.querySelector === "function" &&
+      Boolean(document.querySelector('form, input:not([type="hidden"]), textarea, select, [role="form"]'));
+    const hasAshbyNotice =
+      /\b(?:no\s+longer\s+accepting|job\s+(?:not\s+found|closed|expired)|already\s+applied|application\s+submitted)\b/i.test(
+        bodyText
+      );
+    if (!hasAshbyForm && !hasAshbyNotice && bodyLen < 450) {
+      return { ready: false, reason: "ashby_hydrating" };
+    }
+    return { ready: true, reason: "ashby_hydrated" };
+  }
+
+  // Generic SPA loading-shell checks (length-bounded to avoid false stalls on long articles discussing loading UIs)
+  if (hasAriaBusy) {
+    return { ready: false, reason: "spa_aria_busy" };
+  }
+  if (bodyLen < 600 && SPA_LOADING_PLACEHOLDER_RE.test(bodyText)) {
+    return { ready: false, reason: "spa_loading_placeholder" };
+  }
+  if (bodyLen < 160 && (SHORT_SHELL_LOADING_RE.test(bodyText) || EXACT_SHORT_LOADING_RE.test(bodyText))) {
+    return { ready: false, reason: "spa_loading_placeholder" };
+  }
+
   return { ready: bodyLen > 20 || readyState === "complete", reason: "dom_ready" };
 }
 

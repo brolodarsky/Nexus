@@ -27,7 +27,7 @@ for (const reqFile of [bgPath, domExtractorPath, tabActionsPath, formFillerPath]
 }
 
 const { extractTabMarkdownReadOnly } = require(domExtractorPath);
-const { clickElementByRefInFrame, hoverElementByRefInFrame, scrollTabViewportInFrame } = require(tabActionsPath);
+const { checkSpaDomReadyInFrame, clickElementByRefInFrame, hoverElementByRefInFrame, scrollTabViewportInFrame } = require(tabActionsPath);
 const { fillFormFieldsInFrame } = require(formFillerPath);
 const {
   BRIDGE_VERSION,
@@ -1216,7 +1216,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.7.3" || BRIDGE_VERSION !== "1.7.3" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.7.4" || BRIDGE_VERSION !== "1.7.4" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -2863,6 +2863,455 @@ runCloseTabsTests()
       const vmOut30 = vm.runInContext(`(${evalFunc.toString()})(35000, false, null, null)`, vmCtx30);
       if (!vmOut30.markdown.includes("| Col A | Col B |") || !vmOut30.markdown.includes("| Val 1 | Val 2 |")) {
         throw new Error(`Test 30e isolated VM ARIA grid failed: ${JSON.stringify(vmOut30.markdown)}`);
+      }
+    }
+
+    // ── Test 31: v1.7.4 SPA Hydration Detection, Settle Retry & Per-Window Focus-and-Restore ──
+    {
+      // Helper creating a minimal fake-document sandbox for direct `checkSpaDomReadyInFrame` checks
+      const runReadyProbeInVm = ({ href, readyState = "complete", bodyNode, innerTextOverride = null }) => {
+        if (innerTextOverride !== null) {
+          bodyNode.innerText = innerTextOverride;
+        }
+        const docShim = {
+          readyState,
+          body: bodyNode,
+          querySelector: (sel) => bodyNode.querySelector(sel) || (bodyNode.matches(sel) ? bodyNode : null),
+          querySelectorAll: (sel) => {
+            const matches = [];
+            if (bodyNode.matches(sel)) matches.push(bodyNode);
+            for (const el of bodyNode.querySelectorAll(sel)) {
+              if (!matches.includes(el)) matches.push(el);
+            }
+            return matches;
+          },
+        };
+        const ctx = vm.createContext({
+          document: docShim,
+          window: {
+            location: { href },
+            getComputedStyle: (el) => ({ display: "block", visibility: "visible", ...(el && el.style ? el.style : {}) }),
+          },
+          console,
+        });
+        return vm.runInContext(`(${checkSpaDomReadyInFrame.toString()})()`, ctx);
+      };
+
+      // 31a. HiringCafe, Ashby /application, [aria-busy="true"], generic loading shells & false-positive guards
+      const hcLoadingText = ("HiringCafe Saved Search Filters " + "Remote AI Engineer ".repeat(13) + "Loading your feed...").slice(0, 303);
+      const hcLoadingBody = new MockNode("body");
+      hcLoadingBody.appendChild(new MockNode("p", {}, hcLoadingText));
+      const hcResLoading = runReadyProbeInVm({ href: "https://hiringcafe.com/saved?feed=abc", bodyNode: hcLoadingBody });
+      if (hcResLoading.ready !== false || hcResLoading.reason !== "hiringcafe_hydrating") {
+        throw new Error(`Test 31a HiringCafe ASCII loading shell failed: ${JSON.stringify(hcResLoading)}`);
+      }
+
+      const hcEllipsisBody = new MockNode("body");
+      hcEllipsisBody.appendChild(new MockNode("p", {}, "HiringCafe — Loading your feed…"));
+      const hcResEllipsis = runReadyProbeInVm({ href: "https://hiring.cafe/saved?feed=abc", bodyNode: hcEllipsisBody });
+      if (hcResEllipsis.ready !== false || hcResEllipsis.reason !== "hiringcafe_hydrating") {
+        throw new Error(`Test 31a HiringCafe Unicode ellipsis failed: ${JSON.stringify(hcResEllipsis)}`);
+      }
+
+      const hcSparseNavBody = new MockNode("body");
+      hcSparseNavBody.appendChild(new MockNode("header", {}, "HiringCafe Saved Searches Profile Settings"));
+      const hcResSparse = runReadyProbeInVm({ href: "https://hiringcafe.com/saved?feed=abc", bodyNode: hcSparseNavBody });
+      if (hcResSparse.ready !== false || hcResSparse.reason !== "hiringcafe_hydrating") {
+        throw new Error(`Test 31a HiringCafe sparse nav shell failed: ${JSON.stringify(hcResSparse)}`);
+      }
+
+      const hcBusyBody = new MockNode("body");
+      hcBusyBody.appendChild(new MockNode("div", { "aria-busy": "true" }, "Skeleton cards"));
+      const hcResBusy = runReadyProbeInVm({ href: "https://hiringcafe.com/saved?feed=abc", bodyNode: hcBusyBody });
+      if (hcResBusy.ready !== false || hcResBusy.reason !== "hiringcafe_aria_busy") {
+        throw new Error(`Test 31a HiringCafe aria-busy failed: ${JSON.stringify(hcResBusy)}`);
+      }
+
+      const hcHydratedBody = new MockNode("body");
+      hcHydratedBody.appendChild(new MockNode("a", { href: "https://hiringcafe.com/viewjob/123" }, "AI Engineer — Acme"));
+      const hcResReady = runReadyProbeInVm({ href: "https://hiringcafe.com/saved?feed=abc", bodyNode: hcHydratedBody });
+      if (hcResReady.ready !== true || hcResReady.reason !== "hiringcafe_hydrated") {
+        throw new Error(`Test 31a HiringCafe hydrated feed failed: ${JSON.stringify(hcResReady)}`);
+      }
+
+      const hcEmptyBody = new MockNode("body");
+      hcEmptyBody.appendChild(new MockNode("p", {}, "No saved jobs yet. Browse roles to save them."));
+      const hcResEmpty = runReadyProbeInVm({ href: "https://hiringcafe.com/saved?feed=abc", bodyNode: hcEmptyBody });
+      if (hcResEmpty.ready !== true || hcResEmpty.reason !== "hiringcafe_hydrated") {
+        throw new Error(`Test 31a HiringCafe empty-state failed: ${JSON.stringify(hcResEmpty)}`);
+      }
+
+      const ashbyLoadingBody = new MockNode("body");
+      ashbyLoadingBody.appendChild(new MockNode("p", {}, "Acme Corp — Senior AI Engineer Fetching application form"));
+      const ashbyResLoading = runReadyProbeInVm({ href: "https://jobs.ashbyhq.com/acme/1234/application", bodyNode: ashbyLoadingBody });
+      if (ashbyResLoading.ready !== false || ashbyResLoading.reason !== "ashby_hydrating") {
+        throw new Error(`Test 31a Ashby loading shell failed: ${JSON.stringify(ashbyResLoading)}`);
+      }
+
+      const ashbyReadyBody = new MockNode("body");
+      const ashbyForm = ashbyReadyBody.appendChild(new MockNode("form"));
+      ashbyForm.appendChild(new MockNode("input", { type: "text", name: "name" }));
+      const ashbyResReady = runReadyProbeInVm({ href: "https://jobs.ashbyhq.com/acme/1234/application", bodyNode: ashbyReadyBody });
+      if (ashbyResReady.ready !== true || ashbyResReady.reason !== "ashby_hydrated") {
+        throw new Error(`Test 31a Ashby hydrated form failed: ${JSON.stringify(ashbyResReady)}`);
+      }
+
+      const ashbyClosedBody = new MockNode("body");
+      ashbyClosedBody.appendChild(new MockNode("p", {}, "This job is no longer accepting applications."));
+      const ashbyResClosed = runReadyProbeInVm({ href: "https://jobs.ashbyhq.com/acme/1234/application", bodyNode: ashbyClosedBody });
+      if (ashbyResClosed.ready !== true || ashbyResClosed.reason !== "ashby_hydrated") {
+        throw new Error(`Test 31a Ashby closed notice failed: ${JSON.stringify(ashbyResClosed)}`);
+      }
+
+      const genBusyBody = new MockNode("body");
+      genBusyBody.appendChild(new MockNode("div", { "aria-busy": "true" }, "Loading items"));
+      const genResBusy = runReadyProbeInVm({ href: "https://app.example.com/list", bodyNode: genBusyBody });
+      if (genResBusy.ready !== false || genResBusy.reason !== "spa_aria_busy") {
+        throw new Error(`Test 31a generic aria-busy failed: ${JSON.stringify(genResBusy)}`);
+      }
+
+      const genHiddenBusyBody = new MockNode("body");
+      genHiddenBusyBody.appendChild(new MockNode("div", { "aria-busy": "true", style: { display: "none" } }, "Spinner"));
+      genHiddenBusyBody.appendChild(new MockNode("p", {}, "Rendered dashboard content ready for reading."));
+      const genResHiddenBusy = runReadyProbeInVm({ href: "https://app.example.com/list", bodyNode: genHiddenBusyBody });
+      if (genResHiddenBusy.ready !== true) {
+        throw new Error(`Test 31a hidden aria-busy should not stall: ${JSON.stringify(genResHiddenBusy)}`);
+      }
+
+      const genLongArticleBody = new MockNode("body");
+      genLongArticleBody.appendChild(new MockNode("p", {}, "A tutorial explaining loading your feed states in React. ".repeat(40)));
+      genLongArticleBody.appendChild(new MockNode("span", { "aria-busy": "true" }, "●"));
+      const genResLong = runReadyProbeInVm({ href: "https://blog.example.com/react-loading", bodyNode: genLongArticleBody });
+      if (genResLong.ready !== true) {
+        throw new Error(`Test 31a long hydrated article falsely stalled: ${JSON.stringify(genResLong)}`);
+      }
+
+      const genLongMainBusyBody = new MockNode("body");
+      genLongMainBusyBody.appendChild(new MockNode("main", { "aria-busy": "true" }, "Skeleton row content ".repeat(100)));
+      const genResMainBusy = runReadyProbeInVm({ href: "https://app.example.com/skeleton", bodyNode: genLongMainBusyBody });
+      if (genResMainBusy.ready !== false || genResMainBusy.reason !== "spa_aria_busy") {
+        throw new Error(`Test 31a root <main aria-busy="true"> failed: ${JSON.stringify(genResMainBusy)}`);
+      }
+
+      const genShortLoadingBody = new MockNode("body");
+      genShortLoadingBody.appendChild(new MockNode("p", {}, "Loading..."));
+      const genResShort = runReadyProbeInVm({ href: "https://app.example.com/boot", bodyNode: genShortLoadingBody });
+      if (genResShort.ready !== false || genResShort.reason !== "spa_loading_placeholder") {
+        throw new Error(`Test 31a short generic loading shell failed: ${JSON.stringify(genResShort)}`);
+      }
+
+      const genTinyOkBody = new MockNode("body");
+      genTinyOkBody.appendChild(new MockNode("p", {}, "OK"));
+      const genResOk = runReadyProbeInVm({ href: "https://health.example.com/ping", bodyNode: genTinyOkBody });
+      if (genResOk.ready !== true || genResOk.reason !== "dom_ready") {
+        throw new Error(`Test 31a tiny complete page falsely stalled: ${JSON.stringify(genResOk)}`);
+      }
+
+      const msgWaitBody = new MockNode("body");
+      msgWaitBody.appendChild(new MockNode("p", {}, "Messages loading"));
+      const msgResWait = runReadyProbeInVm({ href: "https://messages.google.com/web/conversations", bodyNode: msgWaitBody });
+      if (msgResWait.ready !== false || msgResWait.reason !== "messages_hydrating") {
+        throw new Error(`Test 31a Google Messages hydrating regression: ${JSON.stringify(msgResWait)}`);
+      }
+
+      // Helper building an isolated MV3 service-worker VM with fake monotonic clock for fast hydration tests
+      const createHydrationSwEnv = ({ tabsState, onProbe, onExtract, throwOnGetPrior = false }) => {
+        let fakeNow = 100000;
+        const updateLog = [];
+        const probeCounts = new Map();
+        const extractCounts = new Map();
+        const priorCloseThrown = new Set();
+
+        const fakeDate = class extends Date {
+          static now() { return fakeNow; }
+        };
+        const fakeSetTimeout = (fn, ms) => {
+          fakeNow += Math.max(1, Number(ms) || 1);
+          return setImmediate(fn);
+        };
+
+        const ctx = {
+          console,
+          URL,
+          Set,
+          Map,
+          Date: fakeDate,
+          Math,
+          JSON,
+          Promise,
+          Number,
+          Array,
+          Object,
+          String,
+          Boolean,
+          RegExp,
+          Error,
+          setTimeout: fakeSetTimeout,
+          clearTimeout: () => {},
+          navigator: { userAgent: "TestAgent" },
+          WebSocket: { OPEN: 1, CONNECTING: 0 },
+          importScripts: () => {},
+          chrome: {
+            tabs: {
+              query: async (q = {}) => {
+                return tabsState.filter((t) => {
+                  if (q.windowId !== undefined && t.windowId !== q.windowId) return false;
+                  if (q.active !== undefined && Boolean(t.active) !== Boolean(q.active)) return false;
+                  return true;
+                }).map((t) => ({ ...t }));
+              },
+              get: async (id) => {
+                if (throwOnGetPrior && priorCloseThrown.has(id)) {
+                  throw new Error("Tab closed mid-hydration");
+                }
+                const found = tabsState.find((t) => t.id === id);
+                if (!found) throw new Error(`Tab ${id} not found`);
+                return { ...found };
+              },
+              update: async (id, patch = {}) => {
+                updateLog.push({ id, patch: { ...patch } });
+                const target = tabsState.find((t) => t.id === id);
+                if (!target) throw new Error(`Tab ${id} not found`);
+                if (patch.active === true) {
+                  for (const t of tabsState) {
+                    if (t.windowId === target.windowId) {
+                      t.active = t.id === id;
+                    }
+                  }
+                  if (throwOnGetPrior && id !== 999) {
+                    // Mark prior tab 50 closed after target tab is activated
+                    priorCloseThrown.add(50);
+                  }
+                }
+                return { ...target };
+              },
+            },
+            tabGroups: { query: async () => [] },
+            scripting: {
+              executeScript: async ({ target, func }) => {
+                const tid = target.tabId;
+                const tab = tabsState.find((t) => t.id === tid);
+                if (func.name === "checkSpaDomReadyInFrame") {
+                  const n = (probeCounts.get(tid) || 0) + 1;
+                  probeCounts.set(tid, n);
+                  return [{ frameId: 0, result: onProbe(tab, n) }];
+                }
+                if (func.name === "extractTabMarkdownReadOnly") {
+                  const n = (extractCounts.get(tid) || 0) + 1;
+                  extractCounts.set(tid, n);
+                  return [{ frameId: 0, result: onExtract(tab, n) }];
+                }
+                return [];
+              },
+            },
+            storage: { local: { get: async () => ({ nexus_profile_id: "test-prof", nexus_profile_label: "Bill" }), set: async () => {} } },
+          },
+        };
+        vm.createContext(ctx);
+        vm.runInContext(fs.readFileSync(domExtractorPath, "utf8"), ctx);
+        vm.runInContext(fs.readFileSync(tabActionsPath, "utf8"), ctx);
+        vm.runInContext(fs.readFileSync(formFillerPath, "utf8"), ctx);
+        vm.runInContext(fs.readFileSync(bgPath, "utf8"), ctx);
+        return { ctx, updateLog, probeCounts, extractCounts };
+      };
+
+      // 31b. Unfocused HiringCafe tab ("complete", stalled at 303 chars) triggers focus-and-restore -> hydrates cleanly
+      {
+        const tabs = [
+          { id: 50, windowId: 1, index: 0, title: "Inbox", url: "https://mail.example.com", active: true, pinned: true, status: "complete", groupId: -1 },
+          { id: 201, windowId: 1, index: 1, title: "HiringCafe", url: "https://hiringcafe.com/saved?feed=abc", active: false, pinned: false, status: "complete", groupId: -1 },
+        ];
+        const env = createHydrationSwEnv({
+          tabsState: tabs,
+          onProbe: (tab) => (tab.active ? { ready: true, reason: "hiringcafe_hydrated" } : { ready: false, reason: "hiringcafe_hydrating" }),
+          onExtract: (tab) => (tab.active || env.extractCounts.get(tab.id) > 1
+            ? { title: "HiringCafe", url: tab.url, markdown: "# Saved Jobs\n- [AI Engineer — Acme](https://hiringcafe.com/viewjob/123)", char_count: 800, truncated: false, is_subframe: false }
+            : { title: "HiringCafe", url: tab.url, markdown: hcLoadingText, char_count: 303, truncated: false, is_subframe: false }),
+        });
+        const out = await env.ctx.handleReadTabs({ tab_ids: [201] });
+        const t = out.tabs[0];
+        if (
+          !t.ok ||
+          !t.markdown.includes("AI Engineer — Acme") ||
+          !t.hydration_outcome ||
+          t.hydration_outcome.focus_attempted !== true ||
+          t.hydration_outcome.focus_restored !== true ||
+          t.hydration_outcome.hydrated !== true ||
+          env.updateLog.length !== 2 ||
+          env.updateLog[0].id !== 201 ||
+          env.updateLog[1].id !== 50 ||
+          tabs.find((x) => x.id === 50).active !== true
+        ) {
+          throw new Error(`Test 31b HiringCafe focus-and-restore failed: ${JSON.stringify({ t, updateLog: env.updateLog })}`);
+        }
+      }
+
+      // 31c. Ashby /application ("complete") hydrates during pre-extraction SPA wait with zero focus flip
+      {
+        const tabs = [
+          { id: 51, windowId: 1, index: 0, title: "Notes", url: "https://example.com", active: true, pinned: false, status: "complete", groupId: -1 },
+          { id: 202, windowId: 1, index: 1, title: "Apply", url: "https://jobs.ashbyhq.com/acme/123/application", active: false, pinned: false, status: "complete", groupId: -1 },
+        ];
+        const env = createHydrationSwEnv({
+          tabsState: tabs,
+          onProbe: (_tab, n) => (n >= 3 ? { ready: true, reason: "ashby_hydrated" } : { ready: false, reason: "ashby_hydrating" }),
+          onExtract: (tab) => ({ title: "Apply", url: tab.url, markdown: "# Apply\n- Name input", char_count: 250, truncated: false, is_subframe: false }),
+        });
+        const out = await env.ctx.handleReadTabs({ tab_ids: [202] });
+        const t = out.tabs[0];
+        if (
+          !t.ok ||
+          env.updateLog.length !== 0 ||
+          env.probeCounts.get(202) !== 3 ||
+          !t.hydration_outcome ||
+          t.hydration_outcome.waited !== true ||
+          t.hydration_outcome.initial_ready !== true ||
+          t.hydration_outcome.focus_attempted !== false ||
+          t.hydration_outcome.hydrated !== true
+        ) {
+          throw new Error(`Test 31c Ashby pre-wait failed: ${JSON.stringify({ t, updateLog: env.updateLog, probes: env.probeCounts.get(202) })}`);
+        }
+      }
+
+      // 31d. Generic "complete" SPA returning a loading shell runs bounded settle retry (no focus if it settles)
+      {
+        const tabs = [
+          { id: 203, windowId: 1, index: 0, title: "Portal", url: "https://app.example.com/dashboard", active: false, pinned: false, status: "complete", groupId: -1 },
+        ];
+        const env = createHydrationSwEnv({
+          tabsState: tabs,
+          onProbe: (_tab, n) => (n >= 2 ? { ready: true, reason: "dom_ready" } : { ready: false, reason: "spa_loading_placeholder" }),
+          onExtract: (tab, n) => ({
+            title: "Portal",
+            url: tab.url,
+            markdown: n === 1 ? "Loading your dashboard..." : "# Dashboard\nLoaded metrics and account summary.",
+            char_count: n === 1 ? 25 : 48,
+            truncated: false,
+            is_subframe: false,
+          }),
+        });
+        const out = await env.ctx.handleReadTabs({ tab_ids: [203] });
+        const t = out.tabs[0];
+        if (
+          !t.ok ||
+          !t.markdown.includes("Loaded metrics") ||
+          env.updateLog.length !== 0 ||
+          env.extractCounts.get(203) !== 2 ||
+          !t.hydration_outcome ||
+          t.hydration_outcome.retried !== true ||
+          t.hydration_outcome.focus_attempted !== false ||
+          t.hydration_outcome.hydrated !== true
+        ) {
+          throw new Error(`Test 31d generic settle retry failed: ${JSON.stringify({ t, updateLog: env.updateLog })}`);
+        }
+      }
+
+      // 31e. Safety invariants: pinned target tab never focused, active tab never cycled, selector miss skips retry, closed prior tab handled softly
+      {
+        const pinnedTabs = [
+          { id: 50, windowId: 1, index: 0, title: "Work", url: "https://work.example.com", active: true, pinned: false, status: "complete", groupId: -1 },
+          { id: 204, windowId: 1, index: 1, title: "Pinned HC", url: "https://hiringcafe.com/saved?feed=pin", active: false, pinned: true, status: "complete", groupId: -1 },
+        ];
+        const pinnedEnv = createHydrationSwEnv({
+          tabsState: pinnedTabs,
+          onProbe: () => ({ ready: false, reason: "hiringcafe_hydrating" }),
+          onExtract: (tab) => ({ title: tab.title, url: tab.url, markdown: hcLoadingText, char_count: 303, truncated: false, is_subframe: false }),
+        });
+        const pinnedOut = await pinnedEnv.ctx.handleReadTabs({ tab_ids: [204] });
+        if (
+          pinnedEnv.updateLog.length !== 0 ||
+          pinnedOut.tabs[0].hydration_outcome.focus_attempted !== false ||
+          pinnedOut.tabs[0].hydration_outcome.focus_skipped_reason !== "pinned_tab"
+        ) {
+          throw new Error(`Test 31e pinned tab invariant failed: ${JSON.stringify({ out: pinnedOut.tabs[0].hydration_outcome, updateLog: pinnedEnv.updateLog })}`);
+        }
+
+        const activeTabs = [
+          { id: 205, windowId: 1, index: 0, title: "Active HC", url: "https://hiringcafe.com/saved?feed=act", active: true, pinned: false, status: "complete", groupId: -1 },
+        ];
+        const activeEnv = createHydrationSwEnv({
+          tabsState: activeTabs,
+          onProbe: () => ({ ready: false, reason: "hiringcafe_hydrating" }),
+          onExtract: (tab) => ({ title: tab.title, url: tab.url, markdown: hcLoadingText, char_count: 303, truncated: false, is_subframe: false }),
+        });
+        const activeOut = await activeEnv.ctx.handleReadTabs({ tab_ids: [205] });
+        if (
+          activeEnv.updateLog.length !== 0 ||
+          activeOut.tabs[0].hydration_outcome.focus_skipped_reason !== "already_active"
+        ) {
+          throw new Error(`Test 31e already-active invariant failed: ${JSON.stringify({ out: activeOut.tabs[0].hydration_outcome, updateLog: activeEnv.updateLog })}`);
+        }
+
+        const selectorTabs = [
+          { id: 206, windowId: 1, index: 0, title: "HC", url: "https://hiringcafe.com/saved?feed=sel", active: false, pinned: false, status: "complete", groupId: -1 },
+        ];
+        const selectorEnv = createHydrationSwEnv({
+          tabsState: selectorTabs,
+          onProbe: () => ({ ready: false, reason: "hiringcafe_hydrating" }),
+          onExtract: (tab) => ({ title: tab.title, url: tab.url, markdown: "[No elements matched selector '.missing']", char_count: 42, selector_matched: 0, truncated: false, is_subframe: false }),
+        });
+        await selectorEnv.ctx.handleReadTabs({ tab_ids: [206], selector: ".missing" });
+        if (selectorEnv.updateLog.length !== 0 || selectorEnv.extractCounts.get(206) !== 1) {
+          throw new Error(`Test 31e selector_matched=0 should skip focus retry: ${JSON.stringify({ updateLog: selectorEnv.updateLog, extracts: selectorEnv.extractCounts.get(206) })}`);
+        }
+
+        const closedPriorTabs = [
+          { id: 50, windowId: 1, index: 0, title: "Closing Tab", url: "https://closing.example.com", active: true, pinned: false, status: "complete", groupId: -1 },
+          { id: 207, windowId: 1, index: 1, title: "HC", url: "https://hiringcafe.com/saved?feed=cp", active: false, pinned: false, status: "complete", groupId: -1 },
+        ];
+        const closedPriorEnv = createHydrationSwEnv({
+          tabsState: closedPriorTabs,
+          throwOnGetPrior: true,
+          onProbe: (tab) => (tab.active ? { ready: true, reason: "hiringcafe_hydrated" } : { ready: false, reason: "hiringcafe_hydrating" }),
+          onExtract: (tab, n) => ({ title: tab.title, url: tab.url, markdown: n > 1 ? "# Feed Ready\nJob 1" : hcLoadingText, char_count: n > 1 ? 600 : 303, truncated: false, is_subframe: false }),
+        });
+        const closedPriorOut = await closedPriorEnv.ctx.handleReadTabs({ tab_ids: [207] });
+        if (
+          !closedPriorOut.tabs[0].ok ||
+          closedPriorOut.tabs[0].hydration_outcome.focus_attempted !== true ||
+          closedPriorOut.tabs[0].hydration_outcome.focus_restored !== false
+        ) {
+          throw new Error(`Test 31e closed prior tab handling failed: ${JSON.stringify(closedPriorOut.tabs[0])}`);
+        }
+      }
+
+      // 31f. Concurrent Promise.all reads on 2 stuck HiringCafe tabs in the same window serialize focus-and-restore cleanly
+      {
+        const multiTabs = [
+          { id: 70, windowId: 7, index: 0, title: "Home", url: "https://home.example.com", active: true, pinned: false, status: "complete", groupId: -1 },
+          { id: 301, windowId: 7, index: 1, title: "HC Feed 1", url: "https://hiringcafe.com/saved?feed=1", active: false, pinned: false, status: "complete", groupId: -1 },
+          { id: 302, windowId: 7, index: 2, title: "HC Feed 2", url: "https://hiringcafe.com/saved?feed=2", active: false, pinned: false, status: "complete", groupId: -1 },
+        ];
+        const hydratedIds = new Set();
+        const multiEnv = createHydrationSwEnv({
+          tabsState: multiTabs,
+          onProbe: (tab) => {
+            if (tab.active) {
+              hydratedIds.add(tab.id);
+              return { ready: true, reason: "hiringcafe_hydrated" };
+            }
+            return hydratedIds.has(tab.id)
+              ? { ready: true, reason: "hiringcafe_hydrated" }
+              : { ready: false, reason: "hiringcafe_hydrating" };
+          },
+          onExtract: (tab) => ({
+            title: tab.title,
+            url: tab.url,
+            markdown: hydratedIds.has(tab.id) ? `# Hydrated ${tab.id}` : hcLoadingText,
+            char_count: hydratedIds.has(tab.id) ? 600 : 303,
+            truncated: false,
+            is_subframe: false,
+          }),
+        });
+        const multiOut = await multiEnv.ctx.handleReadTabs({ tab_ids: [301, 302] });
+        const seq = multiEnv.updateLog.map((e) => e.id).join(",");
+        if (
+          (seq !== "301,70,302,70" && seq !== "302,70,301,70") ||
+          !multiOut.tabs.every((t) => t.ok && t.markdown.includes(`Hydrated ${t.tab_id}`) && t.hydration_outcome.focus_restored === true) ||
+          multiTabs.find((x) => x.id === 70).active !== true
+        ) {
+          throw new Error(`Test 31f per-window focus serialization failed: ${JSON.stringify({ seq, tabs: multiOut.tabs.map((x) => ({ id: x.tab_id, md: x.markdown, h: x.hydration_outcome })) })}`);
+        }
       }
     }
 
