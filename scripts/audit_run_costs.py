@@ -57,6 +57,8 @@ def _infer_model_from_fields(
         return raw_model_name or "gemini-4-carbon", raw_model_tier or "ultra"
     if "strong" in reasoning_str:
         return raw_model_name or "gemini-4-neon", raw_model_tier or "strong"
+    if "gemini-helium" in reasoning_str or "gemini-4-helium" in reasoning_str or "helium" in reasoning_str:
+        return raw_model_name or "gemini-helium", raw_model_tier or "medium"
     if "gemini-4-hydrogen" in reasoning_str or "hydrogen" in reasoning_str:
         return raw_model_name or "gemini-4-hydrogen", raw_model_tier or "medium"
     if "gemini-3.5-flash-lite" in reasoning_str or "flash-lite" in reasoning_str:

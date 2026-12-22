@@ -257,7 +257,7 @@ def spawn_subagent(
     parent_thread = parent_ctx.get("thread_id") or parent_convo
 
     # `"ultralow"` resolves independently of the parent turn's provider (`NEXUS_MODEL_ULTRALOW`, e.g. `claude-haiku-5-5`
-    # spawned from a `gemini-4-hydrogen` Head Agent for high-volume email/web/tab summarization), whereas `"low"` / `"medium"`
+    # spawned from a `gemini-helium` Head Agent for high-volume email/web/tab summarization), whereas `"low"` / `"medium"`
     # match the parent turn's provider when chatting on Anthropic (`"anthropic:low"` -> `claude-haiku-5-5`).
     parent_provider = get_active_turn_provider(parent_convo)
     if effective_tier == "ultralow":

@@ -72,7 +72,19 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
         "cached": 0.20,     # $0.20 / 1M cached tokens (95% implicit caching discount)
         "output": 20.00,    # $20.00 / 1M completion & reasoning tokens
     },
-    # Balanced / High-Efficiency Workhorse Tier: Gemini 4 Hydrogen (flat rate across entire 1M context window)
+    # Balanced / High-Efficiency Workhorse Tier: Gemini Helium (flat rate across entire 1M unified context window)
+    "gemini-helium": {
+        "input": 1.50,      # $1.50 / 1M prompt tokens
+        "cached": 0.075,    # $0.075 / 1M cached tokens (95% implicit caching discount)
+        "output": 7.50,     # $7.50 / 1M completion & reasoning tokens
+    },
+    # Alias for Gemini Helium (`models/gemini-4-helium` serves identical weights/rates)
+    "gemini-4-helium": {
+        "input": 1.50,
+        "cached": 0.075,
+        "output": 7.50,
+    },
+    # Legacy Balanced Workhorse Tier: Gemini 4 Hydrogen (retained for historical SQLite audit accuracy; flat 1M rate)
     "gemini-4-hydrogen": {
         "input": 1.50,      # $1.50 / 1M prompt tokens
         "cached": 0.075,    # $0.075 / 1M cached tokens (95% implicit caching discount)
@@ -255,7 +267,7 @@ MODEL_PRICING: Dict[str, Dict[str, float]] = {
 TIER_FALLBACK_PRICING: Dict[str, Dict[str, float]] = {
     "ultralow": MODEL_PRICING["claude-haiku-5-5"],
     "low": MODEL_PRICING["gemini-3.5-flash-lite"],
-    "medium": MODEL_PRICING["gemini-4-hydrogen"],
+    "medium": MODEL_PRICING["gemini-helium"],
     "strong": MODEL_PRICING["gemini-4-neon"],
     "ultra": MODEL_PRICING["gemini-4-carbon"],
 }
@@ -315,7 +327,9 @@ def resolve_model_pricing(
 
         # 3. Model family heuristic patterns
         if base_rates is None:
-            if "hydrogen" in clean_model:
+            if "helium" in clean_model:
+                base_rates = MODEL_PRICING["gemini-helium"]
+            elif "hydrogen" in clean_model:
                 base_rates = MODEL_PRICING["gemini-4-hydrogen"]
             elif "flash-lite" in clean_model:
                 base_rates = MODEL_PRICING["gemini-3.5-flash-lite"]
@@ -377,7 +391,7 @@ def resolve_model_pricing(
     # - OpenAI GPT-6 Astra steps up >272k input tokens ($10/$1/$50 -> $20/$2/$75).
     # - Claude Haiku 5.5 steps up 5x above 100k input tokens ($0.10/$0.01/$0.50 -> $0.50/$0.05/$2.50).
     # - Legacy Gemini 1.5/2.5 Pro models double rates above 128k tokens.
-    # - Gemini 4 (Carbon/Neon/Argon/Hydrogen), Flash-Lite 3.5, Claude Fable/Opus/Sonnet, and other OpenAI models stay flat.
+    # - Gemini 4 (Carbon/Neon/Argon/Hydrogen), Gemini Helium, Flash-Lite 3.5, Claude Fable/Opus/Sonnet, and other OpenAI models stay flat.
     is_gpt6_astra = (
         clean_model == "gpt-6-astra"
         or ("astra" in clean_model and "6.2" not in clean_model and "6-2" not in clean_model)
@@ -395,12 +409,14 @@ def resolve_model_pricing(
     is_non_gemini_provider = any(
         tok in clean_model for tok in ("claude", "fable", "opus", "sonnet", "haiku", "gpt", "astra", "luna", "o1", "o3")
     )
-    # Exclude flat-rate Gemini 4 (Carbon/Neon/Argon/Hydrogen) and Flash/Mini/Luna families even on tier-only lookups
+    # Exclude flat-rate Gemini 4 (Carbon/Neon/Argon/Hydrogen), Gemini Helium, and Flash/Mini/Luna families even on tier-only lookups
     is_flat_gemini4_or_flash = (
-        any(tok in clean_model for tok in ("carbon", "neon", "argon", "hydrogen", "flash", "mini", "luna"))
+        any(tok in clean_model for tok in ("carbon", "neon", "argon", "helium", "hydrogen", "flash", "mini", "luna"))
         or base_rates in (
             MODEL_PRICING["gemini-4-carbon"],
             MODEL_PRICING["gemini-4-neon"],
+            MODEL_PRICING["gemini-helium"],
+            MODEL_PRICING["gemini-4-helium"],
             MODEL_PRICING["gemini-4-hydrogen"],
             MODEL_PRICING["gemini-4-argon"],
             MODEL_PRICING["gemini-3.5-flash-lite"],

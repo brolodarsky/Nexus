@@ -438,8 +438,8 @@ def transcribe_audio_bytes(
       1. Primary (OpenAI Whisper API): When `OPENAI_API_KEY` is configured, transcribes via OpenAI's
          `whisper-1` endpoint. Whisper is specialized for speech-to-text, returning high-accuracy
          transcripts in ~1-2 seconds with near-zero hallucination on silence or accents.
-      2. Secondary / Fallback (Gemini Hydrogen Multimodal Audio): When `GEMINI_API_KEY` is configured,
-         sends base64-encoded audio directly to the low-tier Gemini model (`gemini-4-hydrogen`),
+      2. Secondary / Fallback (Gemini Multimodal Audio): When `GEMINI_API_KEY` is configured,
+         sends base64-encoded audio directly to the low-tier Gemini model (`gemini:low`),
          which natively decodes audio/ogg, audio/mp3, audio/wav, and audio/flac.
     """
     if not audio_bytes:
@@ -484,7 +484,7 @@ def transcribe_audio_bytes(
         except Exception as exc:
             errors.append(f"OpenAI Whisper transcription failed: {exc}")
 
-    # 2. Secondary Path: Gemini Hydrogen native multimodal audio transcription
+    # 2. Secondary Path: Gemini native multimodal audio transcription (low-tier Gemini model)
     if gemini_key:
         try:
             from nexus.agent.sanitization import extract_message_text

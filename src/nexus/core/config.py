@@ -34,11 +34,11 @@ class EngineSettings(BaseSettings):
     ai_provider: str = "auto"
     # Default Gemini model identifiers mapped symmetrically across all 4 capability tiers:
     # - `"low"` (`gemini-3.5-flash-lite`): Fast, low-cost subagents, mobile queries, and lightweight extraction ($0.30/$2.50, flat 1M).
-    # - `"medium"` (`gemini-4-hydrogen`): Everyday interactive Commander default ($1.50/$7.50, flat 1M rate).
+    # - `"medium"` (`gemini-helium`): Everyday interactive Commander default ($1.50/$7.50, flat 1M rate).
     # - `"strong"` (`gemini-4-neon`): Fast frontier reasoning reserved for explicit escalation or `1× Boost` turns ($3/$15, flat 1M).
     # - `"ultra"` (`gemini-4-carbon`): Maximum-depth frontier reasoning and deep verification loops ($4/$20, flat 1M).
     gemini_model_low: str = "gemini-3.5-flash-lite"
-    gemini_model_medium: str = "gemini-4-hydrogen"
+    gemini_model_medium: str = "gemini-helium"
     gemini_model_strong: str = "gemini-4-neon"
     gemini_model_ultra: str = "gemini-4-carbon"
     # Default Anthropic Claude model identifiers mapped across all 4 capability tiers
@@ -48,7 +48,7 @@ class EngineSettings(BaseSettings):
     anthropic_model_strong: str = "claude-opus-5-5"
     anthropic_model_ultra: str = "claude-fable-5-2"
     # Default tier selection (`"ultralow"`, `"low"`, `"medium"`, `"strong"`, or `"ultra"`) for the parent NexusAgent vs. spawned subagents:
-    # Primary Commander defaults to `"medium"` (`gemini-4-hydrogen` / `claude-sonnet-5-5`), while subagents default to `"low"`.
+    # Primary Commander defaults to `"medium"` (`gemini-helium` / `claude-sonnet-5-5`), while subagents default to `"low"`.
     # `"ultralow"` (`nexus_model_ultralow`, default `claude-haiku-5-5`) resolves independently of the active parent provider
     # whenever its provider API key is configured, giving the Orchestrator an opt-in ~$0.10/$0.50 tier for high-volume email/web/tab summarization.
     nexus_primary_tier: str = "medium"

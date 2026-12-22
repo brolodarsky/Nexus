@@ -43,7 +43,7 @@ def test_engine_settings_timeout_and_retries_defaults(monkeypatch: pytest.Monkey
     assert settings.nexus_primary_tier == "medium"
     assert settings.gemini_model_ultra == "gemini-4-carbon"
     assert settings.gemini_model_strong == "gemini-4-neon"
-    assert settings.gemini_model_medium == "gemini-4-hydrogen"
+    assert settings.gemini_model_medium == "gemini-helium"
     assert settings.gemini_model_low == "gemini-3.5-flash-lite"
     assert settings.anthropic_model_ultra == "claude-fable-5-2"
     assert settings.openai_model_ultra == "gpt-6-astra"
@@ -150,11 +150,11 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
     catalog = get_available_models()
     assert catalog["provider"] == "gemini"
     assert catalog["default_tier"] == "medium"
-    assert catalog["default_model"] == "gemini-4-hydrogen"
+    assert catalog["default_model"] == "gemini-helium"
     assert [m["label"] for m in catalog["models"]] == [
         "Gemini 4 Carbon",
         "Gemini 4 Neon",
-        "Gemini 4 Hydrogen",
+        "Gemini Helium",
         "Gemini 3.5 Flash-Lite",
         "Claude Fable 5.2",
         "Claude Opus 5.5",
@@ -184,11 +184,12 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
     assert strong_entry["pricing"]["summary"] == "$3 / $15"
     assert strong_entry["pricing"]["note"] is None
 
-    hydrogen_entry = next(m for m in catalog["models"] if m["id"] == "medium")
-    assert hydrogen_entry["model_name"] == "gemini-4-hydrogen"
-    assert hydrogen_entry["provider"] == "gemini"
-    assert hydrogen_entry["tier"] == "medium"
-    assert hydrogen_entry["pricing"]["summary"] == "$1.50 / $7.50"
+    helium_entry = next(m for m in catalog["models"] if m["id"] == "medium")
+    assert helium_entry["model_name"] == "gemini-helium"
+    assert helium_entry["short_label"] == "Helium"
+    assert helium_entry["provider"] == "gemini"
+    assert helium_entry["tier"] == "medium"
+    assert helium_entry["pricing"]["summary"] == "$1.50 / $7.50"
 
     low_entry = next(m for m in catalog["models"] if m["id"] == "low")
     assert low_entry["model_name"] == "gemini-3.5-flash-lite"
@@ -264,7 +265,22 @@ def test_per_turn_model_tier_routing_and_catalog(monkeypatch: pytest.MonkeyPatch
 
     med_cfg = resolve_model_config("medium")
     assert med_cfg["tier"] == "medium"
-    assert med_cfg["model_name"] == "gemini-4-hydrogen"
+    assert med_cfg["model_name"] == "gemini-helium"
+
+    helium_cfg = resolve_model_config("gemini-helium")
+    assert helium_cfg["tier"] == "medium"
+    assert helium_cfg["provider"] == "gemini"
+    assert helium_cfg["model_name"] == "gemini-helium"
+
+    helium_v4_cfg = resolve_model_config("gemini-4-helium")
+    assert helium_v4_cfg["tier"] == "medium"
+    assert helium_v4_cfg["provider"] == "gemini"
+    assert helium_v4_cfg["model_name"] == "gemini-helium"
+
+    helium_alias_cfg = resolve_model_config("helium")
+    assert helium_alias_cfg["tier"] == "medium"
+    assert helium_alias_cfg["provider"] == "gemini"
+    assert helium_alias_cfg["model_name"] == "gemini-helium"
 
     hydrogen_cfg = resolve_model_config("gemini-4-hydrogen")
     assert hydrogen_cfg["tier"] == "medium"
@@ -757,6 +773,7 @@ def test_infer_message_provider_metadata_and_structural_markers() -> None:
 
     # Model-name fallback without model_provider
     assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model_name": "gemini-4-carbon"})) == "gemini"
+    assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model_name": "gemini-helium"})) == "gemini"
     assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model_name": "gemini-4-hydrogen"})) == "gemini"
     assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model": "claude-fable-5-2"})) == "anthropic"
     assert _infer_message_provider(AIMessage(content="hi", response_metadata={"model": "claude-opus-5-5"})) == "anthropic"

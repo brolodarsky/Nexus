@@ -13,7 +13,7 @@ import type { ChatHistoryEntry, ModelOption, TraceEvent } from "@/lib/api";
 // - domain: optional classified knowledge domain returned by the orchestrator
 // - confidence: optional router confidence score (0.0 to 1.0)
 // - modelTier: capability tier executed for this turn ("strong", "medium", "low")
-// - modelName: concrete LLM identifier (e.g., "gemini-4-neon", "gemini-4-hydrogen")
+// - modelName: concrete LLM identifier (e.g., "gemini-4-neon", "gemini-helium")
 // - costUsd: estimated USD inference cost for this execution turn
 // - trace: optional array of lossless SSE TraceEvent payloads for ThinkingPanel inspection
 // - hasTrace: whether this message has execution traces stored in message_traces (enables lazy on-demand load)
@@ -45,6 +45,7 @@ export const RETIRED_MODEL_REPLACEMENTS: Record<string, string> = {
   "claude-sonnet-4.5": "claude-sonnet-5-5",
   "claude-opus-4-5": "claude-opus-5-5",
   "claude-opus-4.5": "claude-opus-5-5",
+  "gemini-4-helium": "medium",
   "gemini-4-hydrogen": "medium",
   "gemini-4-argon": "strong",
   "gemini-3.8-flash": "low",
@@ -194,9 +195,9 @@ export const FALLBACK_MODELS: ModelOption[] = [
     id: "medium",
     tier: "medium",
     provider: "gemini",
-    model_name: "gemini-4-hydrogen",
-    label: "Gemini 4 Hydrogen",
-    short_label: "Hydrogen",
+    model_name: "gemini-helium",
+    label: "Gemini Helium",
+    short_label: "Helium",
     description:
       "Everyday coding, fast tool loops, and large-context work at mid-tier cost.",
     pricing: {
@@ -339,7 +340,7 @@ export function resolveModelOption(
  *
  * - modelOptions: Ordered `ModelOption[]` catalog from `GET /api/agents/models` (or `FALLBACK_MODELS`).
  * - ref: Optional remembered model reference (`Pick<RunModelRef, "name" | "tier">`).
- * - Returns: Matching `ModelOption.id` string (e.g. `"strong"`, `"gemini-4-hydrogen"`, `"claude-haiku-5-5"`), or `null`.
+ * - Returns: Matching `ModelOption.id` string (e.g. `"strong"`, `"medium"`, `"claude-haiku-5-5"`), or `null`.
  */
 export function resolveConversationModelSelection(
   modelOptions: ModelOption[],
@@ -428,6 +429,7 @@ export function resolveLiveModelLabel(
 
 // Human-readable display labels for retired or non-catalog model identifiers stored in historical message records
 const LEGACY_MODEL_LABELS: Record<string, string> = {
+  "gemini-4-hydrogen": "Gemini 4 Hydrogen",
   "gemini-4-argon": "Gemini 4 Argon",
   "gemini-3.8-flash": "Gemini 3.8 Flash",
   "claude-opus-4-5": "Claude Opus 4.5",
@@ -573,12 +575,13 @@ export function extractTurnCost(
     const isSonnet45 = lowerName.includes("sonnet-4") || lowerName.includes("sonnet 4");
     const isSonnet = lowerName.includes("sonnet");
     const isHaiku = lowerName.includes("haiku");
-    // Default active "low" tier to Gemini 3.5 Flash-Lite ($0.30/$0.03/$2.50), "medium" to Hydrogen ($1.50/$0.075/$7.50),
+    // Default active "low" tier to Gemini 3.5 Flash-Lite ($0.30/$0.03/$2.50), "medium" to Helium / legacy Hydrogen ($1.50/$0.075/$7.50),
     // "strong" to Neon ($3/$0.15/$15), and "ultra" to Carbon ($4/$0.20/$20), while preserving legacy 3.8 Flash and Argon rates.
     const isCarbon =
       lowerName.includes("carbon") ||
       (!lowerName && modelTier === "ultra");
-    const isHydrogen =
+    const isHeliumOrHydrogen =
+      lowerName.includes("helium") ||
       lowerName.includes("hydrogen") ||
       (!lowerName && modelTier === "medium");
     const isFlash38 =
@@ -587,7 +590,7 @@ export function extractTurnCost(
       !isFlash38 &&
       (lowerName.includes("flash-lite") ||
         lowerName.includes("flash") ||
-        (modelTier === "low" && !isHydrogen && !isSonnet && !isOpus && !isFable && !isHaiku));
+        (modelTier === "low" && !isHeliumOrHydrogen && !isSonnet && !isOpus && !isFable && !isHaiku));
     const isArgon = lowerName.includes("argon");
 
     // Claude Haiku 5.5 steps up 5x above 100k input tokens ($0.10/$0.01/$0.50 -> $0.50/$0.05/$2.50)
@@ -603,9 +606,9 @@ export function extractTurnCost(
     const flash38OutRate = isFlash38StandardPricingActive() ? 7.50 : 3.75;
 
     // Resolve per-million-token pricing across Anthropic Claude and Google Gemini model families (defaulting Strong fallback to Gemini 4 Neon $3/$0.15/$15)
-    const inRate = isFable ? 8.00 : isOpus45 ? 5.00 : isOpus ? 4.00 : isSonnet45 ? 3.00 : isSonnet ? 2.00 : isHaiku ? haikuInRate : isFlash38 ? flash38InRate : isFlashLite ? 0.30 : isHydrogen ? 1.50 : isCarbon ? 4.00 : isArgon ? argonInRate : 3.00;
-    const cachedRate = isFable ? 0.20 : isOpus45 ? 0.50 : isOpus ? 0.20 : isSonnet45 ? 0.30 : isSonnet ? 0.10 : isHaiku ? haikuCachedRate : isFlash38 ? flash38CachedRate : isFlashLite ? 0.03 : isHydrogen ? 0.075 : isCarbon ? 0.20 : isArgon ? argonCachedRate : 0.15;
-    const outRate = isFable ? 40.00 : isOpus45 ? 25.00 : isOpus ? 20.00 : isSonnet45 ? 15.00 : isSonnet ? 10.00 : isHaiku ? haikuOutRate : isFlash38 ? flash38OutRate : isFlashLite ? 2.50 : isHydrogen ? 7.50 : isCarbon ? 20.00 : isArgon ? argonOutRate : 15.00;
+    const inRate = isFable ? 8.00 : isOpus45 ? 5.00 : isOpus ? 4.00 : isSonnet45 ? 3.00 : isSonnet ? 2.00 : isHaiku ? haikuInRate : isFlash38 ? flash38InRate : isFlashLite ? 0.30 : isHeliumOrHydrogen ? 1.50 : isCarbon ? 4.00 : isArgon ? argonInRate : 3.00;
+    const cachedRate = isFable ? 0.20 : isOpus45 ? 0.50 : isOpus ? 0.20 : isSonnet45 ? 0.30 : isSonnet ? 0.10 : isHaiku ? haikuCachedRate : isFlash38 ? flash38CachedRate : isFlashLite ? 0.03 : isHeliumOrHydrogen ? 0.075 : isCarbon ? 0.20 : isArgon ? argonCachedRate : 0.15;
+    const outRate = isFable ? 40.00 : isOpus45 ? 25.00 : isOpus ? 20.00 : isSonnet45 ? 15.00 : isSonnet ? 10.00 : isHaiku ? haikuOutRate : isFlash38 ? flash38OutRate : isFlashLite ? 2.50 : isHeliumOrHydrogen ? 7.50 : isCarbon ? 20.00 : isArgon ? argonOutRate : 15.00;
 
     const uncachedIn = Math.max(0, totalIn - totalCached);
     const cost = ((uncachedIn * inRate) + (totalCached * cachedRate) + (totalOut * outRate)) / 1000000;

@@ -67,6 +67,14 @@ assert.strictEqual(
   "strong"
 );
 assert.strictEqual(
+  resolveConversationModelSelection(FALLBACK_MODELS, { name: "gemini-helium", tier: "medium" }),
+  "medium"
+);
+assert.strictEqual(
+  resolveConversationModelSelection(FALLBACK_MODELS, { name: "gemini-4-helium", tier: "medium" }),
+  "medium"
+);
+assert.strictEqual(
   resolveConversationModelSelection(FALLBACK_MODELS, { name: "gemini-4-hydrogen", tier: "medium" }),
   "medium"
 );
@@ -184,9 +192,11 @@ assert.deepStrictEqual(
 
 assert.deepStrictEqual(extractLastUsedModelFromHistory([]), null);
 
-// 7. Badge formatting and cost fallback for Gemini 4 Carbon, Gemini 4 Neon, Claude Fable 5.2, and legacy Argon / 3.8 Flash
+// 7. Badge formatting and cost fallback for Gemini 4 Carbon, Gemini 4 Neon, Gemini Helium, Claude Fable 5.2, and legacy Hydrogen / Argon / 3.8 Flash
 assert.strictEqual(formatModelBadgeLabel("gemini-4-carbon", "ultra"), "GEMINI 4 CARBON");
 assert.strictEqual(formatModelBadgeLabel("gemini-4-neon", "strong"), "GEMINI 4 NEON");
+assert.strictEqual(formatModelBadgeLabel("gemini-helium", "medium"), "GEMINI HELIUM");
+assert.strictEqual(formatModelBadgeLabel("gemini-4-hydrogen", "medium"), "GEMINI 4 HYDROGEN");
 assert.strictEqual(formatModelBadgeLabel("gemini-4-argon", "strong"), "GEMINI 4 ARGON");
 assert.strictEqual(formatModelBadgeLabel("gemini-3.8-flash", "low"), "GEMINI 3.8 FLASH");
 assert.strictEqual(formatModelBadgeLabel("claude-fable-5-2", "ultra"), "CLAUDE FABLE 5.2");
@@ -203,6 +213,8 @@ assert.strictEqual(extractTurnCost(neonTrace, null, "gemini-4-carbon", "ultra"),
 assert.strictEqual(extractTurnCost(neonTrace, null, "claude-fable-5-2", "ultra"), 5.76);
 // Neon: 200k uncached * $3/1M ($0.60) + 800k cached * $0.15/1M ($0.12) + 100k out * $15/1M ($1.50) = $2.22
 assert.strictEqual(extractTurnCost(neonTrace, null, "gemini-4-neon", "strong"), 2.22);
+// Helium: 200k uncached * $1.50/1M ($0.30) + 800k cached * $0.075/1M ($0.06) + 100k out * $7.50/1M ($0.75) = $1.11
+assert.strictEqual(extractTurnCost(neonTrace, null, "gemini-helium", "medium"), 1.11);
 // Legacy Argon: 200k uncached * $2/$4 + 800k cached * $0.10/$0.20 + 100k out * $10/$20 = $1.48 (pre-Dec 1) or $2.96 (Dec 1+)
 const argonCost = extractTurnCost(neonTrace, null, "gemini-4-argon", "strong");
 assert.ok(argonCost === 1.48 || argonCost === 2.96, `Unexpected legacy Argon cost: ${argonCost}`);

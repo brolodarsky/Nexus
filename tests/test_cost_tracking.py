@@ -20,6 +20,13 @@ from nexus.core.run_logger import get_run, list_runs, log_run
 def test_resolve_model_pricing():
     """Verifies exact, fuzzy, and tier-fallback pricing resolution."""
     # Exact matches
+    helium_rates = resolve_model_pricing("gemini-helium")
+    assert helium_rates["input"] == 1.50
+    assert helium_rates["cached"] == 0.075
+    assert helium_rates["output"] == 7.50
+    assert resolve_model_pricing("gemini-4-helium") == helium_rates
+
+    # Legacy Gemini 4 Hydrogen rates (retained for historical SQLite audit accuracy)
     hydrogen_rates = resolve_model_pricing("gemini-4-hydrogen")
     assert hydrogen_rates["input"] == 1.50
     assert hydrogen_rates["cached"] == 0.075
@@ -121,6 +128,9 @@ def test_resolve_model_pricing():
     fuzzy_neon = resolve_model_pricing("models/gemini-4-neon-exp")
     assert fuzzy_neon == neon_rates
 
+    fuzzy_helium = resolve_model_pricing("models/gemini-helium-exp")
+    assert fuzzy_helium == helium_rates
+
     fuzzy_hydrogen = resolve_model_pricing("models/gemini-4-hydrogen-exp")
     assert fuzzy_hydrogen == hydrogen_rates
 
@@ -130,14 +140,14 @@ def test_resolve_model_pricing():
     fuzzy_flash = resolve_model_pricing("models/gemini-3.8-flash-exp", as_of="2026-12-15")
     assert fuzzy_flash == flash_rates
 
-    # Tier fallbacks ("low" defaults to Gemini 3.5 Flash-Lite, "medium" to Gemini 4 Hydrogen, "strong" to Gemini 4 Neon, "ultra" to Gemini 4 Carbon)
+    # Tier fallbacks ("low" defaults to Gemini 3.5 Flash-Lite, "medium" to Gemini Helium, "strong" to Gemini 4 Neon, "ultra" to Gemini 4 Carbon)
     low_rates = resolve_model_pricing(tier="low")
     assert low_rates == TIER_FALLBACK_PRICING["low"]
     assert low_rates == flash_lite_rates
 
     med_rates = resolve_model_pricing(tier="medium")
     assert med_rates == TIER_FALLBACK_PRICING["medium"]
-    assert med_rates == hydrogen_rates
+    assert med_rates == helium_rates
 
     # Date-aware Dec 1 Gemini 4 Argon rate cutover ($2/$0.10/$10 before 2026-12-01; $4/$0.20/$20 starting 2026-12-01)
     argon_pre_dec1 = resolve_model_pricing("gemini-4-argon", as_of="2026-11-30T23:59:59Z")
@@ -197,7 +207,13 @@ def test_context_stepup_pricing_threshold():
     assert stepup_rates["cached"] == 0.625
     assert stepup_rates["output"] == 10.00
 
-    # Gemini 4 Hydrogen and Flash models do NOT double above 128k context (flat rate across entire 1M window)
+    # Gemini Helium, legacy Gemini 4 Hydrogen, and Flash models do NOT double above 128k context (flat rate across entire 1M window)
+    helium_stepup_low = resolve_model_pricing("gemini-helium", tier="low", input_tokens=500_000)
+    assert helium_stepup_low == {"input": 1.50, "cached": 0.075, "output": 7.50}
+    assert resolve_model_pricing("gemini-helium", tier="medium", input_tokens=500_000) == helium_stepup_low
+    assert resolve_model_pricing("gemini-4-helium", tier="medium", input_tokens=500_000) == helium_stepup_low
+    assert resolve_model_pricing(tier="medium", input_tokens=500_000) == helium_stepup_low
+
     hydrogen_stepup_low = resolve_model_pricing("gemini-4-hydrogen", tier="low", input_tokens=500_000)
     assert hydrogen_stepup_low["input"] == 1.50
     assert hydrogen_stepup_low["cached"] == 0.075
@@ -276,7 +292,27 @@ def test_calculate_token_cost_with_caching_discount():
     )
     assert neon_savings == 2.28
 
-    # 1,000,000 input tokens total, where 800,000 are cached on Gemini 4 Hydrogen (95% discount):
+    # 1,000,000 input tokens total, where 800,000 are cached on Gemini Helium (95% discount):
+    # Uncached: 200,000 * $1.50 / 1M = $0.300
+    # Cached:   800,000 * $0.075 / 1M = $0.060
+    # Output:   100,000 * $7.50 / 1M = $0.750
+    # Expected: $1.110
+    helium_cost = calculate_token_cost(
+        input_tokens=1_000_000,
+        output_tokens=100_000,
+        cached_tokens=800_000,
+        model_name="gemini-helium",
+    )
+    assert helium_cost == 1.11
+
+    helium_savings = calculate_cache_savings(
+        input_tokens=1_000_000,
+        cached_tokens=800_000,
+        model_name="gemini-helium",
+    )
+    assert helium_savings == 1.14
+
+    # 1,000,000 input tokens total, where 800,000 are cached on legacy Gemini 4 Hydrogen (95% discount):
     # Uncached: 200,000 * $1.50 / 1M = $0.300
     # Cached:   800,000 * $0.075 / 1M = $0.060
     # Output:   100,000 * $7.50 / 1M = $0.750

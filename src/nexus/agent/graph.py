@@ -160,7 +160,7 @@ def call_model(state: NexusAgentState, config: RunnableConfig | None = None) -> 
             for token in ("504", "deadline_exceeded", "timeout", "timed out")
         )
         # Resilient Tier Fallback: If the active strong/medium model hits a deadline timeout, fallback to the high-throughput
-        # low-latency tier (`gemini-4-hydrogen` / `claude-haiku-5-5` / `low`) to preserve the user's conversation session without crashing.
+        # low-latency tier (`gemini-3.5-flash-lite` / `claude-haiku-5-5` / `low`) to preserve the user's conversation session without crashing.
         if is_deadline_or_timeout and effective_tier != "low":
             fallback_tier_arg = "anthropic:low" if active_provider == "anthropic" else "low"
             fallback_resolved = resolve_model_config(fallback_tier_arg)

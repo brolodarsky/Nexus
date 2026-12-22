@@ -130,7 +130,7 @@ export default function ChatPage() {
   // isInputCollapsed: toggles the bottom message bar between full multiline composer and compact collapsed rail
   const [isInputCollapsed, setIsInputCollapsed] = useState<boolean>(false);
   // Per-turn model selection state: catalog of available models from `/api/agents/models` + currently selected tier
-  // Defaults everyday Commander turns to `"medium"` (`Gemini 4 Hydrogen` / `Claude Sonnet 5.5`), reserving Strong for explicit boost.
+  // Defaults everyday Commander turns to `"medium"` (`Gemini Helium` / `Claude Sonnet 5.5`), reserving Strong for explicit boost.
   const [modelOptions, setModelOptions] = useState<ModelOption[]>(FALLBACK_MODELS);
   const [selectedModelTier, setSelectedModelTier] = useState<string>("medium");
   // singleTurnBoost: when True on a `"strong"` selection, automatically reverts to `baselineModelId` right after submission

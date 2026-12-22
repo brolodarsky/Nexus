@@ -209,8 +209,13 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
         active_provider = "gemini"
         model_name = "gemini-4-neon"
         effective_tier = "strong"
+    elif lower_choice in ("gemini-helium", "gemini-4-helium", "helium"):
+        # Explicit selection of Helium maps symmetrically to Gemini `"medium"` tier
+        active_provider = "gemini"
+        model_name = "gemini-helium"
+        effective_tier = "medium"
     elif lower_choice in ("gemini-4-hydrogen", "hydrogen"):
-        # Explicit selection of Hydrogen maps symmetrically to Gemini `"medium"` tier
+        # Legacy explicit selection of Hydrogen stays mapped to Gemini `"medium"` tier
         active_provider = "gemini"
         model_name = "gemini-4-hydrogen"
         effective_tier = "medium"
@@ -229,7 +234,7 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
             active_provider = "anthropic"
             raw_choice = _normalize_anthropic_model_name(raw_choice)
             lower_choice = raw_choice.lower()
-        elif any(tok in lower_choice for tok in ("gemini", "carbon", "neon", "argon", "hydrogen", "flash")):
+        elif any(tok in lower_choice for tok in ("gemini", "carbon", "neon", "argon", "helium", "hydrogen", "flash")):
             active_provider = "gemini"
         elif any(tok in lower_choice for tok in ("gpt", "astra", "luna", "sol", "terra", "mini", "o1", "o3")):
             active_provider = "openai"
@@ -238,7 +243,7 @@ def resolve_model_config(tier: str | None = None, provider: str | None = None) -
         # 2. Reverse-lookup its tier if it matches a configured tier, else classify `"low"` / `"medium"` / `"strong"` / `"ultra"` by family name
         matched_tier = next((t for t, m in active_map.items() if m.lower() == lower_choice), None)
         is_fast_family = any(tok in lower_choice for tok in ("flash", "mini", "haiku", "luna"))
-        is_medium_family = any(tok in lower_choice for tok in ("sonnet", "hydrogen", "terra"))
+        is_medium_family = any(tok in lower_choice for tok in ("sonnet", "helium", "hydrogen", "terra"))
         is_ultra_family = any(tok in lower_choice for tok in ("carbon", "fable", "astra"))
         effective_tier = matched_tier or (
             "low"
@@ -285,6 +290,12 @@ _MODEL_CATALOG_META: dict[str, dict[str, str | None]] = {
         "short_label": "Argon",
         "description": "Deep multi-step reasoning, cross-document synthesis, and hard analytical problems.",
         "pricing_note": "$4/$20 Dec 1",
+    },
+    "gemini-helium": {
+        "label": "Gemini Helium",
+        "short_label": "Helium",
+        "description": "Everyday coding, fast tool loops, and large-context work at mid-tier cost.",
+        "pricing_note": None,
     },
     "gemini-4-hydrogen": {
         "label": "Gemini 4 Hydrogen",
@@ -423,14 +434,14 @@ def get_available_models() -> dict[str, Any]:
             _build_model_catalog_entry("medium", "medium", medium_cfg["provider"], medium_cfg["model_name"])
         )
 
-    # Order Gemini symmetrically (Ultra Carbon -> Strong Neon -> Hydrogen Medium -> Low Flash-Lite) when Hydrogen isn't already bound above
+    # Order Gemini symmetrically (Ultra Carbon -> Strong Neon -> Helium Medium -> Low Flash-Lite) when Helium isn't already bound above
     if (
         default_resolved["provider"] != "anthropic"
-        and "gemini-4-hydrogen" not in (ultra_cfg["model_name"], strong_cfg["model_name"], low_cfg["model_name"])
-        and not any(m["model_name"] == "gemini-4-hydrogen" for m in models)
+        and "gemini-helium" not in (ultra_cfg["model_name"], strong_cfg["model_name"], low_cfg["model_name"])
+        and not any(m["model_name"] == "gemini-helium" for m in models)
     ):
         models.append(
-            _build_model_catalog_entry("gemini-4-hydrogen", "medium", "gemini", "gemini-4-hydrogen")
+            _build_model_catalog_entry("gemini-helium", "medium", "gemini", "gemini-helium")
         )
 
     models.append(

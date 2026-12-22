@@ -561,7 +561,7 @@ def _cooperative_sleep(seconds: float, thread_ids: Sequence[Optional[str]]) -> N
 # `messages: list[BaseMessage]` is the message history submitted to `.invoke()`.
 # `tracer: AgentTracer` is the telemetry tracer emitting structured events to terminal and SSE stream.
 # `thread_ids: Sequence[Optional[str]]` contains thread and conversation IDs for cooperative cancellation checks.
-# `model_name: str` is the active model identifier (e.g. `'gemini-4-hydrogen'`) displayed in telemetry.
+# `model_name: str` is the active model identifier (e.g. `'gemini-helium'`) displayed in telemetry.
 # `tier: str` is the capability tier (e.g. `'low'`, `'strong'`).
 # `max_retries: int = 3` maximum number of rate-limit backoff retry attempts before re-raising.
 # `-> BaseMessage` returns the model output (`AIMessage`).

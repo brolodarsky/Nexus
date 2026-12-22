@@ -14,7 +14,7 @@ export interface AskResponse {
   confidence: number | null;  // Router confidence score between 0.0 and 1.0
   reasoning: string | null;   // Explanation of why the router selected this agent
   model_tier?: string | null; // Effective model tier used for this turn ("strong", "medium", "low")
-  model_name?: string | null; // Concrete provider model identifier (e.g. "gemini-4-neon", "gemini-4-hydrogen")
+  model_name?: string | null; // Concrete provider model identifier (e.g. "gemini-4-neon", "gemini-helium")
   cost_usd?: number | null;   // Estimated USD inference cost for this execution turn
   timestamp: string;          // ISO-8601 timestamp of response generation
 }
@@ -30,12 +30,12 @@ export interface ModelPricingInfo {
 
 // Interface describing a single selectable model/tier option in the Chat UI
 export interface ModelOption {
-  id: string;                 // Selection key passed as `model_tier` (e.g. "ultra", "strong", "low", "gemini-4-hydrogen", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+  id: string;                 // Selection key passed as `model_tier` (e.g. "ultra", "strong", "medium", "low", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
   tier: "ultralow" | "low" | "medium" | "strong" | "ultra" | string; // Capability/cost tier
   provider?: string;          // LLM provider family ("gemini", "anthropic", "openai")
   model_name: string;         // Concrete LLM identifier (e.g. "gemini-4-carbon", "gemini-4-neon", "claude-opus-5-5")
   label: string;              // Standardized dropdown label (e.g. "Gemini 4 Carbon", "Gemini 4 Neon", "Claude Opus 5.5")
-  short_label: string;        // Compact pill label (e.g. "Carbon", "Neon", "Hydrogen", "Flash-Lite", "Fable 5.2", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5")
+  short_label: string;        // Compact pill label (e.g. "Carbon", "Neon", "Helium", "Flash-Lite", "Fable 5.2", "Opus 5.5", "Sonnet 5.5", "Haiku 5.5")
   description: string;        // Single-sentence explanation of when to select this model
   pricing?: ModelPricingInfo; // Verified per-1M-token USD pricing summary and caveats
 }
@@ -276,7 +276,7 @@ export async function updateConversationTitle(
   );
 }
 
-// Automatically generates a concise 3-6 word topic title using the low-tier model (Hydrogen / Sonnet)
+// Automatically generates a concise 3-6 word topic title using the low-tier model (Flash-Lite / Haiku)
 // - conversationId: target conversation thread to summarize and update in SQLite chats.db
 // - force: when true (manual ✨ trigger), regenerates even if already titled; when false, coalesces with backend Turn-1 job
 // Promise settles with `{ status: "updated" | "unchanged", conversation_id, title }`
