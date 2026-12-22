@@ -16,7 +16,7 @@ from pathlib import Path
 
 from docx import Document
 from docx.shared import Pt, Inches, RGBColor
-from docx.enum.text import WD_ALIGN_PARAGRAPH
+from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_TAB_ALIGNMENT
 from docx.oxml.ns import qn
 
 # Support both package import (`nexus.shared_tools.resume_engine.service`) and direct CLI execution
@@ -43,7 +43,18 @@ MARGIN_TOP = Inches(0.45)
 MARGIN_BOTTOM = Inches(0.45)
 MARGIN_LEFT = Inches(0.5)
 MARGIN_RIGHT = Inches(0.5)
+# Usable Letter content width (8.5in minus left/right margins = 7.5in) for flush-right tab stops
+USABLE_WIDTH = Inches(8.5) - MARGIN_LEFT - MARGIN_RIGHT
 DEFAULT_LINE_SPACING = 1.15
+
+# Mirrors DATE_SEGMENT_RE in render.js: matches year, month-year, season-year, or range
+DATE_SEGMENT_RE = re.compile(
+    r"^(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+"
+    r"|(?:Spring|Summer|Fall|Autumn|Winter|Expected)\s+)?(?:19|20)\d{2}"
+    r"(?:\s*[–—-]\s*(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+"
+    r"|(?:Spring|Summer|Fall|Autumn|Winter|Expected)\s+)?(?:(?:19|20)\d{2}|Present|Current))?$",
+    re.IGNORECASE,
+)
 
 DEFAULT_SOURCE = Path(__file__).resolve().parents[4] / "Vault" / "3. Operations" / "3.1. Career Strategy & Revenue" / "3.1.3. Professional Portfolio & Evidence" / "Resumes" / "Resume - Technical.md"
 
@@ -173,6 +184,24 @@ def _parse_bullet(line):
     return m.group(1) if m else None
 
 
+def _split_heading_date(content: str) -> tuple[str, str | None]:
+    """Split a trailing '| <date>' token from an H3/H4 heading for flush-right tab alignment.
+
+    Returns (left_text, date_text) when the trailing pipe segment is a valid date
+    (ignoring inline Markdown bold/italic markers), else (content, None).
+    """
+    if "|" not in content:
+        return content, None
+
+    left_raw, right_raw = content.rsplit("|", 1)
+    # Strip surrounding Markdown emphasis markers (* or _) before matching the date regex
+    plain_right = right_raw.strip().strip("*_").strip()
+    if not DATE_SEGMENT_RE.match(plain_right):
+        return content, None
+
+    return left_raw.strip(), right_raw.strip()
+
+
 # ---------------------------------------------------------------------------
 # Main renderer
 # ---------------------------------------------------------------------------
@@ -244,13 +273,31 @@ def render_docx(source_path=None):
             if level == 3:
                 p = doc.add_paragraph()
                 _set_paragraph_spacing(p, before=Pt(4.5), after=Pt(1.5), line_spacing=1.15)
-                _add_formatted_text(p, content, font_size=FONT_SIZE_H3, base_bold=True)
+                left_text, date_text = _split_heading_date(content)
+                if date_text:
+                    # Right-aligned tab stop at the right margin pins the trailing date flush-right
+                    p.paragraph_format.tab_stops.add_tab_stop(USABLE_WIDTH, WD_TAB_ALIGNMENT.RIGHT)
+                    _add_formatted_text(p, left_text, font_size=FONT_SIZE_H3, base_bold=True)
+                    tab_run = p.add_run("\t")
+                    _set_run_font(tab_run, size=FONT_SIZE_H3, bold=True)
+                    _add_formatted_text(p, date_text, font_size=FONT_SIZE_H3, base_bold=True)
+                else:
+                    _add_formatted_text(p, content, font_size=FONT_SIZE_H3, base_bold=True)
                 continue
 
             if level == 4:
                 p = doc.add_paragraph()
                 _set_paragraph_spacing(p, before=Pt(3), after=Pt(1), line_spacing=1.15)
-                _add_formatted_text(p, content, font_size=FONT_SIZE_H4, base_bold=False)
+                left_text, date_text = _split_heading_date(content)
+                if date_text:
+                    # Right-aligned tab stop at the right margin pins the trailing date flush-right
+                    p.paragraph_format.tab_stops.add_tab_stop(USABLE_WIDTH, WD_TAB_ALIGNMENT.RIGHT)
+                    _add_formatted_text(p, left_text, font_size=FONT_SIZE_H4, base_bold=False)
+                    tab_run = p.add_run("\t")
+                    _set_run_font(tab_run, size=FONT_SIZE_H4, bold=False)
+                    _add_formatted_text(p, date_text, font_size=FONT_SIZE_H4, base_bold=False)
+                else:
+                    _add_formatted_text(p, content, font_size=FONT_SIZE_H4, base_bold=False)
                 continue
 
         # Check for bullet

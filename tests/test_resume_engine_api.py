@@ -221,3 +221,126 @@ def test_canonical_resumes_output_filenames_and_download_headers(client):
         )
         assert resp.status_code == 200
         assert f'filename="{expected_stem}.pdf"' in resp.headers.get("content-disposition", "")
+
+
+def test_split_heading_date_helper():
+    """Verify _split_heading_date splits valid trailing dates and ignores non-date pipes."""
+    assert render_docx_mod._split_heading_date("**Nexus** | *Lead* | **Jan 2025 – Present**") == (
+        "**Nexus** | *Lead*",
+        "**Jan 2025 – Present**",
+    )
+    assert render_docx_mod._split_heading_date("**Fordham** | GPA: 3.7 | **Sept 2023 – Dec 2025**") == (
+        "**Fordham** | GPA: 3.7",
+        "**Sept 2023 – Dec 2025**",
+    )
+    assert render_docx_mod._split_heading_date("**Practice** | *Freelance* | **2025**") == (
+        "**Practice** | *Freelance*",
+        "**2025**",
+    )
+    assert render_docx_mod._split_heading_date("**Acme** | *Intern* | Summer 2024") == (
+        "**Acme** | *Intern*",
+        "Summer 2024",
+    )
+    # Non-date trailing segments and pipe-less headings must remain untouched
+    non_date = "**Fordham** | *BS, CS* | GPA: 3.7"
+    assert render_docx_mod._split_heading_date(non_date) == (non_date, None)
+    assert render_docx_mod._split_heading_date("Plain Heading") == ("Plain Heading", None)
+
+
+def test_render_docx_right_aligns_heading_dates(tmp_path, monkeypatch):
+    """Verify render_docx adds a right-aligned tab stop and tab run for H3/H4 trailing dates."""
+    from docx import Document
+    from docx.enum.text import WD_TAB_ALIGNMENT
+
+    downloads_dir = tmp_path / "Downloads"
+    downloads_dir.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    source_dir = tmp_path / "portfolio"
+    source_dir.mkdir()
+    md_path = source_dir / "Resume - AlignTest.md"
+    md_path.write_text(
+        "# Jane Doe\n"
+        "## Experience\n"
+        "### **Acme** | *Engineer* | **Jan 2025 – Present**\n"
+        "- Shipped APIs.\n"
+        "### **Side Project** | Open Source\n"
+        "## Education\n"
+        "#### **Fordham** | *BS, CS* | GPA: 3.7 | **Sept 2023 – Dec 2025**\n",
+        encoding="utf-8",
+    )
+
+    render_docx_mod.render_docx(str(md_path))
+    doc = Document(str(source_dir / "Resume - AlignTest.docx"))
+
+    h3_date_p = next(p for p in doc.paragraphs if "Acme" in p.text)
+    assert "\t" in h3_date_p.text
+    assert len(h3_date_p.paragraph_format.tab_stops) == 1
+    assert h3_date_p.paragraph_format.tab_stops[0].alignment == WD_TAB_ALIGNMENT.RIGHT
+
+    h3_plain_p = next(p for p in doc.paragraphs if "Side Project" in p.text)
+    assert "\t" not in h3_plain_p.text
+    assert len(h3_plain_p.paragraph_format.tab_stops) == 0
+
+    h4_date_p = next(p for p in doc.paragraphs if "Fordham" in p.text)
+    assert "\t" in h4_date_p.text
+    assert len(h4_date_p.paragraph_format.tab_stops) == 1
+    assert h4_date_p.paragraph_format.tab_stops[0].alignment == WD_TAB_ALIGNMENT.RIGHT
+
+
+def test_render_js_right_aligns_heading_dates(tmp_path):
+    """Verify alignHeadingDates wraps trailing H3/H4 dates and render.js emits a 1-page PDF."""
+    node_script = (
+        "const { alignHeadingDates } = require('./render.js');"
+        "const h3 = alignHeadingDates('<h3><strong>Acme</strong> | <em>Eng</em> | <strong>Jan 2025 – Present</strong></h3>');"
+        "if (!h3.includes('class=\"heading-split\"') || !h3.includes('class=\"heading-date\"><strong>Jan 2025 – Present</strong>')) process.exit(2);"
+        "const h4 = alignHeadingDates('<h4><strong>Fordham</strong> | GPA: 3.7 | <strong>Sept 2023 – Dec 2025</strong></h4>');"
+        "if (!h4.includes('class=\"heading-split\"') || !h4.includes('class=\"heading-date\"><strong>Sept 2023 – Dec 2025</strong>')) process.exit(3);"
+        "const skip = alignHeadingDates('<h3><strong>Foo</strong> | Bar | GPA: 3.7</h3>');"
+        "if (skip.includes('heading-split')) process.exit(4);"
+        "const tagPipe = alignHeadingDates('<h3><a href=\"https://example.com?a|b\">Link</a></h3>');"
+        "if (tagPipe.includes('heading-split')) process.exit(5);"
+        "console.log('OK');"
+    )
+    unit = subprocess.run(
+        ["node", "-e", node_script],
+        cwd=str(service.ENGINE_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=15,
+        check=True,
+    )
+    assert "OK" in unit.stdout
+
+    downloads_dir = tmp_path / "Downloads"
+    downloads_dir.mkdir()
+    source_dir = tmp_path / "portfolio"
+    source_dir.mkdir()
+    md_path = source_dir / "Resume - AlignTest.md"
+    md_path.write_text(
+        "# Jane Doe\n"
+        "## Experience\n"
+        "### **Acme** | *Engineer* | **Jan 2025 – Present**\n"
+        "- Built backend services.\n"
+        "## Education\n"
+        "#### **Fordham** | *BS, CS* | GPA: 3.7 | **Sept 2023 – Dec 2025**\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["USERPROFILE"] = str(tmp_path)
+    proc = subprocess.run(
+        ["node", "render.js", str(md_path)],
+        cwd=str(service.ENGINE_DIR),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=True,
+    )
+    assert (source_dir / "Resume - AlignTest.pdf").exists()
+    metrics_line = next(line for line in proc.stdout.splitlines() if "[METRICS_JSON]" in line)
+    metrics = json.loads(metrics_line.split("[METRICS_JSON]", 1)[1].strip())
+    assert metrics[0]["pages"] == 1

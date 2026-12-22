@@ -80,6 +80,38 @@ function resolveOutputStem(mdPath, markdownContent) {
 }
 
 // ---------------------------------------------------------------------------
+// Heading Date Right-Alignment
+// Matches a single year, month-year, season-year, or range ending in a year /
+// Present / Current so only trailing date segments pin flush-right.
+// ---------------------------------------------------------------------------
+const DATE_SEGMENT_RE = /^(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+|(?:Spring|Summer|Fall|Autumn|Winter|Expected)\s+)?(?:19|20)\d{2}(?:\s*[–—-]\s*(?:(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+|(?:Spring|Summer|Fall|Autumn|Winter|Expected)\s+)?(?:(?:19|20)\d{2}|Present|Current))?$/i;
+
+// Splits <h3>/<h4> lines on their last pipe outside HTML tags when the trailing
+// segment is a date, wrapping both sides in flex-friendly <span> elements.
+function alignHeadingDates(html) {
+    return html.replace(/<(h[34])>([\s\S]*?)<\/\1>/g, (fullMatch, tag, innerHtml) => {
+        const pipeIdx = innerHtml.lastIndexOf('|');
+        if (pipeIdx === -1) return fullMatch;
+
+        // Guard against splitting inside an HTML tag attribute (no unclosed '<' after pipeIdx)
+        const afterPipe = innerHtml.slice(pipeIdx + 1);
+        const lastOpen = afterPipe.indexOf('<');
+        const lastClose = afterPipe.indexOf('>');
+        if (lastClose !== -1 && (lastOpen === -1 || lastClose < lastOpen)) {
+            return fullMatch;
+        }
+
+        const leftHtml = innerHtml.slice(0, pipeIdx).trim();
+        const rightHtml = afterPipe.trim();
+        // Strip inline HTML tags (e.g. <strong>...</strong>) before regex-testing the date text
+        const plainRight = rightHtml.replace(/<[^>]+>/g, '').trim();
+        if (!DATE_SEGMENT_RE.test(plainRight)) return fullMatch;
+
+        return `<${tag} class="heading-split"><span class="heading-left">${leftHtml}</span><span class="heading-date">${rightHtml}</span></${tag}>`;
+    });
+}
+
+// ---------------------------------------------------------------------------
 // Render a single markdown file to PDF and return page geometry metrics
 // ---------------------------------------------------------------------------
 async function renderToPdf(mdPath, browser) {
@@ -100,7 +132,7 @@ async function renderToPdf(mdPath, browser) {
     const outputPath = path.join(parentDir, `${outputStem}.pdf`);
     const downloadsPath = path.join(process.env.USERPROFILE || '', 'Downloads', `${outputStem}.pdf`);
 
-    const htmlContent = marked.parse(contentClean);
+    const htmlContent = alignHeadingDates(marked.parse(contentClean));
 
     const fullHtml = `
     <!DOCTYPE html>
@@ -254,7 +286,12 @@ async function main() {
     console.log('  Done.');
 }
 
-main().catch(err => {
-    console.error('Error:', err);
-    process.exit(1);
-});
+if (require.main === module) {
+    main().catch(err => {
+        console.error('Error:', err);
+        process.exit(1);
+    });
+}
+
+// Export pure helpers so pytest/Node can unit-test date splitting without launching Chromium
+module.exports = { alignHeadingDates, resolveOutputStem };

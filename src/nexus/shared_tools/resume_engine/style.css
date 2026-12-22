@@ -110,6 +110,23 @@ h4 + p {
     line-height: 1.22;
 }
 
+/* Flexbox split header: pins trailing date tokens flush-right on <h3>/<h4> lines
+ * while keeping semantic <h3>/<h4> tags intact so adjacent-sibling rules (h3 + p, h4 + p) still match */
+h3.heading-split,
+h4.heading-split {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 0.75rem;
+}
+
+/* white-space: nowrap + flex-shrink: 0 prevent date ranges from wrapping or compressing */
+.heading-date {
+    white-space: nowrap;
+    flex-shrink: 0;
+    text-align: right;
+}
+
 p,
 ul {
     margin-top: 0.15rem;
