@@ -1,5 +1,6 @@
 import ctypes
 from contextlib import contextmanager
+import hashlib
 import sqlite3
 import json
 # difflib: Stdlib sequence differ; SequenceMatcher yields line-level edit opcodes used by the 3-way rebase merge
@@ -23,6 +24,28 @@ from nexus.core.trace import resolve_thread_run_id
 
 # DB_PATH: Resolves to `src/nexus/hitl.db`, the SQLite ledger for Two-Phase Commit (HITL) file mutations
 DB_PATH = Path(__file__).resolve().parent.parent / "hitl.db"
+
+# ── Governed Binary Asset Archival Allowlists ────────────────────────────────
+# ARCHIVE_ALLOWED_SOURCE_SUBDIRS: Strict allowlist of `logs/` staging folders from which binary assets
+# may be copied into `Vault/` via HITL (`archive_asset`). Blocks `.env`, `.secrets/`, DBs, and arbitrary host paths.
+ARCHIVE_ALLOWED_SOURCE_SUBDIRS: tuple[str, ...] = (
+    "email_attachments",
+    "browser_media",
+    "pdf_outputs",
+    "media_audio",
+    "uploads",
+    "gdrive_staging",
+)
+# ARCHIVE_ALLOWED_EXTENSIONS: Durable document, image, office, data, audio, and video formats allowed for Vault archival.
+# Deliberately excludes executables, scripts, shortcuts, HTML/XML, macros, and compressed archives.
+ARCHIVE_ALLOWED_EXTENSIONS: frozenset[str] = frozenset({
+    ".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".tiff", ".tif", ".bmp",
+    ".docx", ".xlsx", ".pptx", ".csv", ".tsv", ".txt", ".md", ".json",
+    ".mp3", ".m4a", ".wav", ".ogg", ".opus", ".flac",
+    ".mp4", ".webm", ".mkv", ".eml", ".ics",
+})
+# ARCHIVE_MAX_BYTES: Per-file size ceiling (100 MiB) preventing accidental multi-GB OBS captures from bloating Syncthing.
+ARCHIVE_MAX_BYTES: int = 100 * 1024 * 1024
 
 # _hitl_execution_context: Holds the active turn/subagent provenance (`conversation_id`, `thread_id`,
 # `agent_id`, `agent_role`, `run_id`) so `modify_file` and `create_file` automatically record full lineage in `hitl.db`.
@@ -176,10 +199,12 @@ def init_db():
                 agent_id TEXT,
                 agent_role TEXT,
                 destination_file TEXT,
-                run_id TEXT
+                run_id TEXT,
+                source_file TEXT,
+                source_sha256 TEXT
             )
         ''')
-        # Idempotent schema migration: add provenance, destination_file, rejection_reason, resolved_at, and run_id columns
+        # Idempotent schema migration: add provenance, destination_file, rejection_reason, resolved_at, run_id, and archive source columns
         cursor.execute("PRAGMA table_info(transactions)")
         existing_cols = {row["name"] for row in cursor.fetchall()}
         for col_name, col_type in (
@@ -191,6 +216,8 @@ def init_db():
             ("rejection_reason", "TEXT"),
             ("resolved_at", "TIMESTAMP"),
             ("run_id", "TEXT"),
+            ("source_file", "TEXT"),
+            ("source_sha256", "TEXT"),
         ):
             if col_name not in existing_cols:
                 cursor.execute(f"ALTER TABLE transactions ADD COLUMN {col_name} {col_type}")
@@ -339,13 +366,15 @@ def add_transaction(
     agent_role: Optional[str] = None,
     destination_file: Optional[str] = None,
     run_id: Optional[str] = None,
+    source_file: Optional[str] = None,
+    source_sha256: Optional[str] = None,
 ) -> int:
     """Inserts a pending HITL transaction or coalesces in-place if `target_file` already has a pending edit.
 
     Automatically enriches the row with `conversation_id`, `thread_id`, `agent_id`, `agent_role`, and `run_id` from
     `get_hitl_execution_context()` (or `resolve_thread_run_id()`) when not explicitly supplied by the caller.
-    Supports atomic file moves (`action_type="move"` / `"move_file"`) by storing `destination_file`,
-    and file deletions (`action_type="delete"` / `"delete_file"`).
+    Supports atomic file moves (`action_type="move"` / `"move_file"`), file deletions (`action_type="delete"` / `"delete_file"`),
+    and governed binary asset archival (`action_type="archive_asset"`, storing `source_file` and `source_sha256`).
 
     Cumulative Overlay Stacking:
       - If `target_file` already has one or more `status = 'pending'` rows, we preserve the earliest
@@ -372,6 +401,8 @@ def add_transaction(
 
     norm_target = _normalize_target_file(target_file)
     norm_dest = _normalize_target_file(destination_file) if destination_file else None
+    clean_source = (source_file or "").strip().replace("\\", "/") or None
+    clean_source_sha = (source_sha256 or "").strip().lower() or None
     with get_file_mutation_lock(norm_target):
         with get_db_connection() as conn:
             cursor = conn.cursor()
@@ -391,8 +422,8 @@ def add_transaction(
                 newest = existing_rows[-1]
                 tx_id = int(newest["id"])
 
-                # Explicit move or delete takes precedence; otherwise preserve earliest pending 'create'
-                if action_type in ("delete", "delete_file", "move", "move_file"):
+                # Explicit move, delete, or binary archive takes precedence; otherwise preserve earliest pending 'create'
+                if action_type in ("delete", "delete_file", "move", "move_file", "archive_asset"):
                     baseline_action = action_type
                 elif oldest["action_type"] == "create":
                     baseline_action = "create"
@@ -411,6 +442,8 @@ def add_transaction(
                 merged_agent_role = eff_agent_role or newest.get("agent_role") or oldest.get("agent_role")
                 merged_dest = norm_dest or newest.get("destination_file")
                 merged_run_id = eff_run_id or newest.get("run_id") or oldest.get("run_id")
+                merged_source = clean_source or newest.get("source_file") or oldest.get("source_file")
+                merged_source_sha = clean_source_sha or newest.get("source_sha256") or oldest.get("source_sha256")
 
                 cursor.execute(
                     '''
@@ -427,6 +460,8 @@ def add_transaction(
                         agent_role = ?,
                         destination_file = ?,
                         run_id = ?,
+                        source_file = ?,
+                        source_sha256 = ?,
                         created_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     ''',
@@ -443,6 +478,8 @@ def add_transaction(
                         merged_agent_role,
                         merged_dest,
                         merged_run_id,
+                        merged_source,
+                        merged_source_sha,
                         tx_id,
                     ),
                 )
@@ -462,8 +499,8 @@ def add_transaction(
                 '''
                 INSERT INTO transactions
                 (agent_name, action_type, target_file, original_content, proposed_content, reasoning, status,
-                 conversation_id, thread_id, agent_id, agent_role, destination_file, run_id)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?)
+                 conversation_id, thread_id, agent_id, agent_role, destination_file, run_id, source_file, source_sha256)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
                 ''',
                 (
                     eff_agent_name,
@@ -478,6 +515,8 @@ def add_transaction(
                     eff_agent_role,
                     norm_dest,
                     eff_run_id,
+                    clean_source,
+                    clean_source_sha,
                 ),
             )
             tx_id = cursor.lastrowid
@@ -934,6 +973,97 @@ def _resolve_commit_path(target_file: str, root: Path) -> Path:
     return path
 
 
+# Signature: `(path: Path) -> tuple[str, int]` streams a file in 64 KiB chunks to avoid loading 100 MiB binaries into RAM.
+def compute_file_sha256(path: Path) -> tuple[str, int]:
+    """Return `(sha256_hex, size_bytes)` for `path` using bounded 64 KiB streaming reads."""
+    digest = hashlib.sha256()
+    total_bytes = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            digest.update(chunk)
+            total_bytes += len(chunk)
+    return digest.hexdigest(), total_bytes
+
+
+def format_binary_asset_marker(path: Path) -> Optional[str]:
+    """Return a deterministic `[Binary file (<bytes> bytes, sha256=<hex>)]` baseline marker, or `None` if absent."""
+    if not path.exists():
+        return None
+    sha_hex, size_bytes = compute_file_sha256(path)
+    return f"[Binary file ({size_bytes} bytes, sha256={sha_hex})]"
+
+
+# Signature: `(source_path: str, root: Path) -> tuple[Path, str]` validates containment under allowlisted `logs/` subdirs.
+def resolve_archive_source_path(source_path: str, root: Path) -> tuple[Path, str]:
+    """Validate and resolve a staged source file inside allowlisted `logs/<subdir>/` directories.
+
+    Raises:
+        FileNotFoundError: Source path is inside the allowlist, has no symlink escape, but does not exist on disk.
+        HitlCommitError: Source is empty, a symlink, outside allowlisted `logs/` subdirs, disallowed extension, or oversized.
+    """
+    raw = (source_path or "").strip()
+    if not raw:
+        raise HitlCommitError("Source path cannot be empty.")
+
+    root_resolved = Path(root).resolve()
+    logs_root = (root_resolved / "logs").resolve()
+    input_path = Path(raw)
+    candidate = input_path if input_path.is_absolute() else (root_resolved / input_path)
+
+    # Check raw (pre-resolve) symlink status first so a symlink pointing inside `logs/` cannot slip past containment.
+    if candidate.is_symlink():
+        raise HitlCommitError(f"Refusing symlink archive source: '{source_path}'")
+
+    # Reject any symlink component between `logs/` and the target file before calling `.resolve()`.
+    try:
+        un_resolved_abs = Path(os.path.normpath(str(candidate)))
+        rel_check = un_resolved_abs.relative_to(Path(os.path.normpath(str(logs_root))))
+    except ValueError:
+        rel_check = None
+    if rel_check is not None:
+        walk = logs_root
+        for part in rel_check.parts:
+            walk = walk / part
+            if walk.is_symlink():
+                raise HitlCommitError(f"Refusing symlink component in archive source: '{source_path}'")
+
+    resolved = candidate.resolve()
+    allowed_match = False
+    for subdir in ARCHIVE_ALLOWED_SOURCE_SUBDIRS:
+        subdir_root = (logs_root / subdir).resolve()
+        if resolved.is_relative_to(subdir_root) and resolved != subdir_root:
+            allowed_match = True
+            break
+    if not allowed_match:
+        allowed_list = ", ".join(f"`logs/{s}/`" for s in ARCHIVE_ALLOWED_SOURCE_SUBDIRS)
+        raise HitlCommitError(
+            f"Refusing archive source outside allowlisted staging folders ({allowed_list}): '{source_path}'"
+        )
+
+    if not resolved.exists():
+        raise FileNotFoundError(f"Archive source file does not exist: 'logs/{resolved.relative_to(logs_root).as_posix()}'")
+    if not resolved.is_file():
+        raise HitlCommitError(f"Archive source must be a regular file: '{source_path}'")
+
+    ext = resolved.suffix.lower()
+    if ext not in ARCHIVE_ALLOWED_EXTENSIONS:
+        raise HitlCommitError(
+            f"Refusing disallowed file extension '{ext or '(none)'}' for Vault archival: '{source_path}'"
+        )
+
+    size_bytes = resolved.stat().st_size
+    if size_bytes > ARCHIVE_MAX_BYTES:
+        raise HitlCommitError(
+            f"Refusing oversized archive source ({size_bytes:,} bytes exceeds {ARCHIVE_MAX_BYTES:,}-byte cap): '{source_path}'"
+        )
+
+    norm_rel = f"logs/{resolved.relative_to(logs_root).as_posix()}"
+    return resolved, norm_rel
+
+
 def _read_disk(path: Path) -> Optional[str]:
     """Reads current note text exactly as stored (`newline=""` preserves CRLF), or metadata placeholder if binary, or `None` if the file is absent."""
     if not path.exists():
@@ -1190,6 +1320,100 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
             "forced": is_forced,
         }
 
+    elif action_type == "archive_asset":
+        src_ref = (tx.get("source_file") or "").strip()
+        if not src_ref:
+            raise HitlCommitError(f"Archive transaction #{tx_id} is missing source_file")
+
+        try:
+            src_path, norm_src = resolve_archive_source_path(src_ref, root)
+        except FileNotFoundError as exc:
+            err_msg = f"Stale base for Transaction #{tx_id}: {exc}"
+            record_hitl_outcome(tx, "stale_base", detail=err_msg)
+            raise StaleBaseError(err_msg, None)
+
+        dst_path = _resolve_commit_path(tx["target_file"], root)
+        dst_ext = dst_path.suffix.lower()
+        src_ext = src_path.suffix.lower()
+        if dst_ext not in ARCHIVE_ALLOWED_EXTENSIONS or dst_ext != src_ext:
+            raise HitlCommitError(
+                f"Archive destination extension '{dst_ext or '(none)'}' must match allowed source extension '{src_ext}'."
+            )
+
+        live_sha256, live_size = compute_file_sha256(src_path)
+        expected_sha = (tx.get("source_sha256") or "").strip().lower()
+        is_src_stale = bool(expected_sha and live_sha256 != expected_sha)
+        if is_src_stale and not force:
+            err_msg = f"Stale base for Transaction #{tx_id}: staged source file checksum changed after staging."
+            record_hitl_outcome(tx, "stale_base", detail=err_msg)
+            raise StaleBaseError(err_msg, None)
+
+        current_dst_marker = format_binary_asset_marker(dst_path)
+        is_dst_stale = not _content_matches(current_dst_marker, tx["original_content"])
+        if is_dst_stale and not force:
+            if current_dst_marker is None:
+                reason = "the destination binary was removed after this archival was staged"
+            elif tx["original_content"] is None:
+                reason = "a file was created at the destination path after this archival was staged"
+            else:
+                reason = "the destination binary changed after this archival was staged"
+            err_msg = f"Stale base for Transaction #{tx_id}: {reason}."
+            record_hitl_outcome(tx, "stale_base", detail=err_msg)
+            raise StaleBaseError(err_msg, current_dst_marker)
+
+        is_forced = bool(force and (is_src_stale or is_dst_stale))
+        applied_marker = f"[Binary file ({live_size} bytes, sha256={live_sha256})]"
+        with get_db_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                '''
+                INSERT INTO revisions (tx_id, target_file, prior_content, applied_content)
+                VALUES (?, ?, ?, ?)
+                ''',
+                (tx_id, tx["target_file"], current_dst_marker, applied_marker),
+            )
+            revision_id = cursor.lastrowid
+
+            # Copy into a sibling temp file, re-hash to detect mid-copy corruption, then atomically swap into place.
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dst = dst_path.with_name(f".{dst_path.name}.hitl-tmp")
+            try:
+                shutil.copy2(src_path, tmp_dst)
+                copied_sha, copied_size = compute_file_sha256(tmp_dst)
+                if (copied_sha, copied_size) != (live_sha256, live_size):
+                    raise HitlCommitError(
+                        f"Checksum mismatch while copying archive asset for Transaction #{tx_id}."
+                    )
+                os.replace(tmp_dst, dst_path)
+            except Exception:
+                if tmp_dst.exists():
+                    try:
+                        tmp_dst.unlink()
+                    except OSError:
+                        pass
+                raise
+
+            cursor.execute(
+                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (tx_id,),
+            )
+            detail_msg = (
+                f"Binary asset archived ({live_size:,} B, sha256={live_sha256[:12]}...)."
+                if not is_forced
+                else f"Binary asset force-archived over drift ({live_size:,} B, sha256={live_sha256[:12]}...)."
+            )
+            record_hitl_outcome(tx, "approved", detail=detail_msg, forced=is_forced, conn=conn)
+            conn.commit()
+
+        return {
+            "revision_id": revision_id,
+            "target_file": tx["target_file"],
+            "source_file": norm_src,
+            "sha256": live_sha256,
+            "size_bytes": live_size,
+            "forced": is_forced,
+        }
+
     else:
         path = _resolve_commit_path(tx["target_file"], root)
         current = _read_disk(path)
@@ -1341,7 +1565,51 @@ def rollback_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[st
                 "forced": is_forced,
             }
 
-        # Case 2: Rollback file deletion (restores deleted note from prior_content)
+        # Case 2: Rollback binary asset archival (safe unlink for newly created assets; refuse overwrite rollback)
+        elif action_type == "archive_asset":
+            dst_path = _resolve_commit_path(rev["target_file"], root)
+            if rev["prior_content"] is not None:
+                raise HitlCommitError(
+                    f"Cannot roll back overwritten binary asset for Transaction #{tx_id}; restore prior binary from backup/Syncthing."
+                )
+
+            current_marker = format_binary_asset_marker(dst_path)
+            drifted = not _content_matches(current_marker, rev["applied_content"])
+            if drifted and not force:
+                err_msg = (
+                    f"Cannot roll back Transaction #{tx_id}: archived binary changed on disk after approval."
+                )
+                record_hitl_outcome(outcome_tx, "stale_base", detail=err_msg, conn=conn)
+                conn.commit()
+                raise StaleBaseError(err_msg, current_marker)
+
+            if dst_path.exists():
+                dst_path.unlink()
+
+            is_forced = bool(force and drifted)
+            cursor.execute(
+                '''
+                UPDATE revisions
+                SET rolled_back = 1, rolled_back_at = CURRENT_TIMESTAMP, overwritten_content = ?
+                WHERE id = ?
+                ''',
+                (current_marker if drifted else None, rev["id"]),
+            )
+            cursor.execute(
+                "UPDATE transactions SET status = 'rolled_back', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
+                (tx_id,),
+            )
+            record_hitl_outcome(
+                outcome_tx,
+                "rolled_back",
+                detail="Binary asset archival rolled back; newly created file removed.",
+                forced=is_forced,
+                conn=conn,
+            )
+            conn.commit()
+            return {"revision_id": rev["id"], "target_file": rev["target_file"], "forced": is_forced}
+
+        # Case 3: Rollback file deletion (restores deleted note from prior_content)
         elif action_type in ("delete", "delete_file") or (rev["applied_content"] == "" and rev["prior_content"] is not None):
             path = _resolve_commit_path(rev["target_file"], root)
             current = _read_disk(path)
@@ -1485,6 +1753,11 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
     """
     tx = _require_pending(tx_id)
     action_type = tx.get("action_type", "")
+
+    if action_type == "archive_asset":
+        err_msg = "Binary asset archive transactions cannot be text-rebased; reject and re-stage or force-approve."
+        record_hitl_outcome(tx, "rebase_conflict", detail=err_msg)
+        raise MergeConflictError(err_msg)
 
     if action_type in ("delete", "delete_file"):
         path = _resolve_commit_path(tx["target_file"], root)

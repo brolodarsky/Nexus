@@ -45,7 +45,7 @@ mcp = FastMCP(
         "Chrome Browser Bridge, Tavily web search, cache:// captures, <20 MB OBS/video audio extraction, YouTube/media transcription, and portfolio tools). "
         "IDE agents with native filesystem tools should use native tools for Engine code and local Vault reads "
         "(backed by the External Agent Adapter hook for HITL overlays and instruction sync), and route Vault writes "
-        "(`modify_file`, `create_file`, `move_file`, `delete_file`) through this server so changes stage into the "
+        "(`modify_file`, `create_file`, `move_file`, `delete_file`, `archive_vault_asset`) through this server so changes stage into the "
         "Nexus HITL GUI for review."
     ),
 )

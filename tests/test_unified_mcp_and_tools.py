@@ -31,13 +31,13 @@ from nexus.shared_tools import shared as shared_mod
 
 
 def test_unified_mcp_and_agent_tool_parity() -> None:
-    """`FastMCP` and `NexusAgent` (`TOOLS`) expose the exact same 39 tools, with legacy splits removed."""
+    """`FastMCP` and `NexusAgent` (`TOOLS`) expose the exact same 40 tools, with legacy splits removed."""
     agent_names = [t.name for t in TOOLS]
     mcp_tools = mcp._tool_manager.list_tools()
     mcp_names = [t.name for t in mcp_tools]
 
-    assert len(CORE_TOOLS) == 38
-    assert len(TOOLS) == 39
+    assert len(CORE_TOOLS) == 39
+    assert len(TOOLS) == 40
     assert agent_names == mcp_names
 
     # Retired tools/modules must not exist
@@ -64,12 +64,13 @@ def test_unified_mcp_and_agent_tool_parity() -> None:
         "inspect_pdf_form",
         "fill_pdf_form",
         "extract_media_audio",
+        "archive_vault_asset",
     }
     assert expected_promoted <= set(agent_names)
 
 
 def test_slimmed_tool_descriptions_budget() -> None:
-    """All 39 unified tool descriptions stay compact (< 20,000 chars) after docstring slimming."""
+    """All 40 unified tool descriptions stay compact (< 20,000 chars) after docstring slimming."""
     total_desc_chars = sum(len(t.description) for t in TOOLS)
     assert total_desc_chars < 20_000
 

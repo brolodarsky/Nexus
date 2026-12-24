@@ -140,7 +140,7 @@ function getActionTheme(action?: string | null) {
       badge: "bg-accent-rose/20 text-accent-rose border-accent-rose/40",
     };
   }
-  if (norm === "create" || norm === "write") {
+  if (norm === "create" || norm === "write" || norm === "archive_asset" || norm === "archive") {
     return {
       text: "text-accent-emerald",
       badge: "bg-accent-emerald/20 text-accent-emerald border-accent-emerald/40",
@@ -849,6 +849,7 @@ export default function HitlPage() {
     Boolean(selectedTx) &&
     (selectedNormAction === "create" ||
       selectedNormAction === "write" ||
+      selectedNormAction === "archive_asset" ||
       !(selectedTx?.original_content || "").trim()) &&
     Boolean(selectedTx?.proposed_content?.trim());
 

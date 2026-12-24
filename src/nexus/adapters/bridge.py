@@ -152,7 +152,7 @@ def check_vault_write_guard(
         (
             f"Blocked direct Vault write to `{vault_rel}`. "
             "Route Vault mutations through the `nexus` MCP server (`modify_file`, `create_file`, "
-            "`move_file`, or `delete_file`) so changes stage cleanly into the Nexus HITL GUI for review."
+            "`move_file`, `delete_file`, or `archive_vault_asset`) so changes stage cleanly into the Nexus HITL GUI for review."
         ),
     )
 

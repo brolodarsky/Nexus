@@ -1426,6 +1426,139 @@ def delete_file(
         )
 
 
+# Signature breakdown for archive_vault_asset:
+# - source_path: Path inside an allowlisted `logs/<subdir>/` staging folder (e.g. `logs/email_attachments/<id>/file.pdf`).
+# - destination_path: Target Vault-relative path including matching file extension (e.g. `0. Inbox/Doc.pdf`).
+# - reasoning: Concise justification displayed in the HITL review queue.
+# - overwrite: Guard preventing accidental replacement of an existing Vault binary unless explicitly requested.
+@tool
+def archive_vault_asset(
+    source_path: str,
+    destination_path: str,
+    reasoning: str,
+    overwrite: bool = False,
+) -> str:
+    """Stage copying a binary file from allowlisted `logs/` staging dirs into `Vault/` via HITL with SHA-256 verification.
+
+    Args:
+        source_path: File inside `logs/{email_attachments,browser_media,pdf_outputs,media_audio,uploads,gdrive_staging}/`.
+        destination_path: Target Vault-relative path with matching extension.
+        reasoning: Concise justification for HITL review.
+        overwrite: Set True only to replace an existing Vault file (default: False).
+    """
+    from nexus.core.hitl_queue import (
+        ARCHIVE_ALLOWED_EXTENSIONS,
+        HitlCommitError,
+        add_transaction,
+        compute_file_sha256,
+        format_binary_asset_marker,
+        get_file_mutation_lock,
+        resolve_archive_source_path,
+    )
+    from nexus.core.instruction_guard import check_write_instruction_gate
+
+    if not source_path or not source_path.strip():
+        return "Error: `source_path` cannot be empty in `archive_vault_asset`."
+    if not destination_path or not destination_path.strip():
+        return "Error: `destination_path` cannot be empty in `archive_vault_asset`."
+    if not reasoning or not reasoning.strip():
+        return "Error: `reasoning` cannot be empty in `archive_vault_asset`. Provide context for HITL review."
+
+    # Anchor source resolution to `VAULT_PATH.resolve().parent` so test suites monkeypatching `VAULT_PATH` stay isolated.
+    resolved_vault = VAULT_PATH.resolve()
+    project_root = resolved_vault.parent
+
+    try:
+        resolved_src, norm_src_rel = resolve_archive_source_path(source_path, root=project_root)
+    except (HitlCommitError, FileNotFoundError) as exc:
+        return f"Error: {exc}"
+
+    clean_dst = destination_path.strip().replace("\\", "/").lstrip("/")
+    if clean_dst.startswith("Vault/"):
+        clean_dst = clean_dst[len("Vault/"):]
+    if not clean_dst or clean_dst.endswith("/"):
+        return f"Error: `destination_path` must include a filename with extension: '{destination_path}'"
+
+    # Check symlink components along the destination path before `.resolve()` so symlinks cannot escape `Vault/`.
+    raw_dst_candidate = resolved_vault / clean_dst
+    walk_dst = resolved_vault
+    for part in Path(os.path.normpath(clean_dst)).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return f"Error: Refusing to archive file outside the Vault: '{destination_path}'"
+        walk_dst = walk_dst / part
+        if walk_dst.is_symlink():
+            return f"Error: Refusing symlink target inside destination path: '{destination_path}'"
+
+    dst_path = raw_dst_candidate.resolve()
+    if not dst_path.is_relative_to(resolved_vault) or dst_path == resolved_vault:
+        return f"Error: Refusing to archive file outside the Vault: '{destination_path}'"
+
+    src_ext = resolved_src.suffix.lower()
+    dst_ext = dst_path.suffix.lower()
+    if not dst_ext:
+        return f"Error: Destination path must include an explicit extension matching '{src_ext}': '{destination_path}'"
+    if dst_ext not in ARCHIVE_ALLOWED_EXTENSIONS or dst_ext != src_ext:
+        return (
+            f"Error: Destination extension '{dst_ext}' must be allowed and match source extension '{src_ext}'."
+        )
+
+    norm_dst_rel = dst_path.relative_to(resolved_vault).as_posix()
+    hitl_target_file = f"Vault/{norm_dst_rel}"
+
+    with get_file_mutation_lock(hitl_target_file):
+        if dst_path.exists() and not overwrite:
+            return (
+                f"Error: Destination file '{hitl_target_file}' already exists on disk. "
+                f"Pass `overwrite=True` if you intentionally intend to replace it."
+            )
+
+        gate_msg = check_write_instruction_gate(
+            norm_dst_rel,
+            working_base=None,
+            target_text=None,
+            is_create=True,
+            vault_path=VAULT_PATH,
+        )
+        if gate_msg is not None:
+            return gate_msg
+
+        src_sha256, src_size = compute_file_sha256(resolved_src)
+        existing_marker = format_binary_asset_marker(dst_path)
+        human_size = (
+            f"{src_size / (1024 * 1024):.2f} MB"
+            if src_size >= 1024 * 1024
+            else (f"{src_size / 1024:.1f} KB" if src_size >= 1024 else f"{src_size} B")
+        )
+        manifest_md = (
+            f"# Binary Asset Archival Manifest\n\n"
+            f"| Field | Value |\n"
+            f"| :--- | :--- |\n"
+            f"| **Source** | `{norm_src_rel}` |\n"
+            f"| **Destination** | `{hitl_target_file}` |\n"
+            f"| **Size** | `{src_size:,}` bytes ({human_size}) |\n"
+            f"| **Extension** | `{src_ext}` |\n"
+            f"| **SHA-256** | `{src_sha256}` |\n"
+            f"| **Overwrite Existing** | `{'Yes' if existing_marker is not None else 'No'}` |\n"
+        )
+
+        tx_id = add_transaction(
+            agent_name="nexus_agent",
+            action_type="archive_asset",
+            target_file=hitl_target_file,
+            proposed_content=manifest_md,
+            original_content=existing_marker,
+            reasoning=reasoning.strip(),
+            source_file=norm_src_rel,
+            source_sha256=src_sha256,
+        )
+        return (
+            f"✅ Binary asset archival staged to HITL queue (Transaction #{tx_id}: `{norm_src_rel}` → "
+            f"`{hitl_target_file}` | {src_size:,} B | SHA-256 `{src_sha256}`). Awaiting human approval."
+        )
+
+
 @tool
 def get_hitl_outcomes(
     scope: str = "current",

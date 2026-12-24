@@ -39,6 +39,7 @@ from nexus.core.instruction_guard import (
 )
 from nexus.core.trace import AgentTracer
 from nexus.shared_tools.shared import (
+    archive_vault_asset,
     close_browser_tabs,
     create_calendar_event,
     create_contact,
@@ -247,7 +248,7 @@ def is_thread_cancelled(thread_id: Optional[str]) -> bool:
 
 # Literal union constraining subagent tool-binding profiles:
 # - `"readonly"` (default): 13 Vault + external/browser/email/calendar/contacts readers + `spawn_conversation`
-# - `"drafter"`: 17 tools (`"readonly"` + 4 HITL Vault mutators)
+# - `"drafter"`: 18 tools (`"readonly"` + 4 HITL Vault mutators + `archive_vault_asset`)
 # - `"vault_readonly"`: lean 4-tool Vault-only reader profile (eliminates ~3k external tool-schema tokens)
 # - `"vault_drafter"`: lean 8-tool Vault-only reader + HITL writer profile
 SubagentCapabilityProfile = Literal["readonly", "drafter", "vault_readonly", "vault_drafter"]
@@ -259,6 +260,7 @@ CORE_TOOLS = [
     create_file,
     move_file,
     delete_file,
+    archive_vault_asset,
     get_directory_structure,
     search_vault,
     get_recent_modifications,
@@ -332,13 +334,14 @@ SUBAGENT_TOOLS_READONLY = [
 ]
 
 # Drafter subagent toolset (`capability_profile="drafter"`):
-# Extends `SUBAGENT_TOOLS_READONLY` with the 4 HITL-staged Vault file mutation tools (`modify_file`, `create_file`,
-# `move_file`, `delete_file`) while keeping all external/direct-disk mutators strictly Orchestrator-only.
+# Extends `SUBAGENT_TOOLS_READONLY` with the 5 HITL-staged Vault file mutation tools (`modify_file`, `create_file`,
+# `move_file`, `delete_file`, `archive_vault_asset`) while keeping all external/direct-disk mutators strictly Orchestrator-only.
 SUBAGENT_TOOLS_DRAFTER = SUBAGENT_TOOLS_READONLY + [
     modify_file,
     create_file,
     move_file,
     delete_file,
+    archive_vault_asset,
 ]
 
 

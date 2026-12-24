@@ -59,6 +59,8 @@ class TransactionResponse(BaseModel):
     destination_file: Optional[str] = None
     rejection_reason: Optional[str] = None
     resolved_at: Optional[str] = None
+    source_file: Optional[str] = None
+    source_sha256: Optional[str] = None
 
 # Optional request payload for POST /api/hitl/{tx_id}/reject so reviewers can attach feedback for the agent.
 class RejectTransactionRequest(BaseModel):
