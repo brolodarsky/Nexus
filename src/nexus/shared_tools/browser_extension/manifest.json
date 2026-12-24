@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Nexus Browser Bridge",
-  "version": "1.8.0",
-  "description": "Local multi-profile bridge allowing the Nexus Agentic Engine to list/read Chrome Tab Groups and scoped/sliced DOM Markdown (including display: contents subtrees, ARIA table/grid/row GFM tables, <dl> key-value field pairing, and bounded SPA hydration with per-window brief focus-and-restore), discover custom SPA nav/sidebar/tab/pagination/expand/table-group/icon-control refs, capture Set-of-Mark ([ref]) annotated viewport screenshots with 2D spatial layout landmarks, navigate/scroll/hover/click non-destructive controls (hard-blocking Save/Submit/Publish/Delete/Relist/Appeal/Payment), capture modal/primary media and read-only PDF/blob documents, open/group/close tabs, and draft-fill forms with opt-in safe client-side search triggering.",
+  "version": "1.8.1",
+  "description": "Local multi-profile bridge allowing the Nexus Agentic Engine to list/read Chrome Tab Groups and scoped/sliced DOM Markdown (including display: contents subtrees, ARIA table/grid/row GFM tables, <dl> key-value field pairing, and bounded SPA hydration with SSR header-control checks and per-window brief focus-and-restore), discover custom SPA nav/sidebar/tab/pagination/expand/table-group/icon-control refs, capture occlusion-filtered Set-of-Mark ([ref]) annotated viewport screenshots with 2D spatial layout landmarks, navigate/scroll/hover/click non-destructive controls with MAIN-world window.open popup capture (hard-blocking Save/Submit/Publish/Delete/Relist/Appeal/Payment), capture modal/primary media and read-only PDF/blob documents, open/group/close tabs, and draft-fill forms with opt-in deferred client-side combobox/search triggering.",
   "permissions": [
     "tabs",
     "tabGroups",

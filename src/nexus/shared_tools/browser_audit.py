@@ -337,6 +337,12 @@ def build_read_tabs_audit(
         "step_in_leg": step_in_leg,
         "stuck_strike": int(stuck_strike or 0),
     }
+    if click_out:
+        if click_out.get("opened_tab_id") is not None:
+            payload["opened_tab_id"] = click_out.get("opened_tab_id")
+            payload["opened_url"] = str(click_out.get("opened_url") or "")
+        if click_out.get("popup_blocked_url"):
+            payload["popup_blocked_url"] = str(click_out.get("popup_blocked_url"))
     return payload
 
 
@@ -383,6 +389,9 @@ def build_fill_form_audit(
                 "value_preview": value_preview,
                 "fill_method": str(entry.get("fill_method") or "") or None,
                 "reason": _truncate(entry.get("reason") or "", 160) if entry.get("reason") else None,
+                "search_triggered": bool(entry.get("search_triggered")) if "search_triggered" in entry else None,
+                "trigger_status": str(entry.get("trigger_status") or "") or None,
+                "trigger_reason": _truncate(entry.get("trigger_reason") or "", 160) if entry.get("trigger_reason") else None,
             }
         )
 
@@ -428,6 +437,8 @@ def build_fill_form_audit(
         "skipped_count": skipped_count,
         "not_found_count": not_found_count,
         "submit_search": bool(submit_search),
+        "search_triggered_count": int(data.get("search_triggered_count") or 0),
+        "search_blocked_count": int(data.get("search_blocked_count") or 0),
         "fill_outcomes": fill_outcomes,
         "screenshot": _extract_screenshot_payload(verify_tab),
         "layout": _extract_layout_payload(verify_tab),

@@ -85,9 +85,9 @@ def test_multi_relay_handoff_preserves_append_only_findings_and_vision_hygiene(
         "read_tabs",
         lambda **_kw: {
             "ok": True,
-            "bridge_version": "1.8.0",
+            "bridge_version": "1.8.1",
             "data": {
-                "bridge_version": "1.8.0",
+                "bridge_version": "1.8.1",
                 "requested_count": 1,
                 "succeeded_count": 1,
                 "tabs": [
@@ -208,9 +208,9 @@ def test_three_strike_stuck_detector_aborts_infinite_loop(monkeypatch: pytest.Mo
         "read_tabs",
         lambda **_kw: {
             "ok": True,
-            "bridge_version": "1.8.0",
+            "bridge_version": "1.8.1",
             "data": {
-                "bridge_version": "1.8.0",
+                "bridge_version": "1.8.1",
                 "requested_count": 1,
                 "succeeded_count": 1,
                 "tabs": [
@@ -317,9 +317,9 @@ def test_start_urls_prehydration_and_redirect_origin_admission(
         read_urls.append(landed)
         return {
             "ok": True,
-            "bridge_version": "1.8.0",
+            "bridge_version": "1.8.1",
             "data": {
-                "bridge_version": "1.8.0",
+                "bridge_version": "1.8.1",
                 "requested_count": 1,
                 "succeeded_count": 1,
                 "tabs": [
@@ -424,7 +424,7 @@ def test_blocked_fill_diagnostics_submit_search_baton_dedup_and_handoff_no_crash
             verify_calls.__setitem__("n", verify_calls["n"] + 1)
             or {
                 "ok": True,
-                "bridge_version": "1.8.0",
+                "bridge_version": "1.8.1",
                 "data": {
                     "requested_count": 1,
                     "succeeded_count": 1,
@@ -489,3 +489,118 @@ def test_blocked_fill_diagnostics_submit_search_baton_dedup_and_handoff_no_crash
     )
     receipt = bw.execute_browser_task("Handoff test", tab_ids=[55], visual_mode="off", max_relays=2, steps_per_relay=3)
     assert "Browser Task COMPLETED" in receipt
+
+
+def test_v181_worker_search_block_post_fill_digest_and_ats_popups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify search_trigger=BLOCKED logging, Post-Fill Active Popover digest, priority controls, and ATS popup gating."""
+    sandbox = bw.BrowserTaskSandbox(allowed_tab_ids={55})
+    sandbox.allow_url_origin("https://hiringcafe.com/")
+    state = bw.BrowserRelayState(
+        task_id="t181",
+        goal="Search and apply",
+        cache_key="cache://browser_task/t181",
+        allowed_tab_ids=[55],
+        allowed_domains=["hiringcafe.com"],
+    )
+    tools = {
+        t.name: t
+        for t in bw._build_worker_tools(sandbox, state, visual_mode="auto", conversation_id="conv_181")
+    }
+
+    # 1. `browser_fill` surfaces `[search_trigger=BLOCKED: ...]` and appends Post-Fill Live UI digest
+    monkeypatch.setattr(
+        bw,
+        "fill_form",
+        lambda **_kw: {
+            "ok": True,
+            "bridge_version": "1.8.1",
+            "data": {
+                "tab_id": 55,
+                "url": "https://hiringcafe.com/",
+                "filled_count": 1,
+                "blocked_count": 0,
+                "skipped_count": 0,
+                "not_found_count": 0,
+                "search_triggered_count": 0,
+                "search_blocked_count": 1,
+                "results": [
+                    {
+                        "ref": "f0_5",
+                        "status": "filled",
+                        "tag": "INPUT",
+                        "label": "Job title or keyword",
+                        "new_value": "AI Engineer",
+                        "search_triggered": False,
+                        "trigger_status": "blocked",
+                        "trigger_reason": "Owning <form> has method='post'",
+                    }
+                ],
+            },
+        },
+    )
+    hc_verify_md = (
+        "## Navigation & Sidebar Controls\n- [Home](https://hiringcafe.com/) `[ref=f0_99]`\n\n"
+        "`[Button: Collapse menu, ref=f0_2]`\n"
+        "`[Button: Agent, ref=f0_3]`\n"
+        "`[Button: Classic, ref=f0_4]`\n"
+        "`[Button: Saved searches, ref=f0_14]`\n"
+        "`[Button: Filters, ref=f0_16]`\n"
+        "`[Button: Date Posted, ref=f0_18]`\n"
+        "`[Button: Search jobs, ref=f0_29]`\n"
+        "---\n## Active Menus & Popovers\n\n- `[Button: AI Engineer, ref=f0_7]`\n- `[Button: Forward Deployed Engineer, ref=f0_8]`\n"
+    )
+    monkeypatch.setattr(
+        bw,
+        "read_tabs",
+        lambda **kw: {
+            "ok": True,
+            "bridge_version": "1.8.1",
+            "data": {
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "tabs": [
+                    {
+                        "tab_id": 55,
+                        "title": "HiringCafe",
+                        "url": "https://hiringcafe.com/",
+                        "ok": True,
+                        "char_count": len(hc_verify_md),
+                        "cache_delta": "changed",
+                        "click_outcome": (
+                            {
+                                "ref": "f0_2",
+                                "status": "clicked",
+                                "label": "Apply directly",
+                                "tag": "BUTTON",
+                                "popup_blocked_url": "https://jobs.ashbyhq.com/daisy/abc",
+                            }
+                            if kw.get("click_ref") == "f0_2"
+                            else None
+                        ),
+                        "markdown": hc_verify_md,
+                    }
+                ],
+            },
+        },
+    )
+
+    fill_out = tools["browser_fill"].invoke({"tab_id": 55, "fields": {"f0_5": "AI Engineer"}, "submit_search": True})
+    assert "search_trigger=BLOCKED" in state.action_log[-1]
+    assert state.draft_fills[0]["search_blocked_count"] == 1
+    assert "Post-Fill Live UI & Updated Refs" in fill_out
+    assert "f0_7" in fill_out and "f0_29" in fill_out
+
+    # 2. Priority digest keeps popover items & Search jobs even when >5 other buttons exist
+    digest = bw._extract_key_controls_digest(hc_verify_md, max_items=10)
+    assert any("[Popover]" in item and "f0_7" in item for item in digest)
+    assert any("f0_29" in item for item in digest)
+
+    # 3. Popup safety boundary: admits safe ATS domain, rejects localhost/private IP and unknown domain with long query
+    assert sandbox.admit_click_popup_target("http://127.0.0.1:8000/secret") is False
+    assert sandbox.admit_click_popup_target("https://evil.example.org/collect") is False
+    assert sandbox.admit_click_popup_target("https://jobs.ashbyhq.com/daisy/abc?exfil=" + "x" * 350) is False
+
+    step_out = tools["browser_step"].invoke({"tab_id": 55, "click_ref": "f0_2"})
+    assert "POPUP URL CAPTURED & ADMITTED" in step_out
+    assert "ashbyhq.com" in sandbox.allowed_domains
+    assert "popup_url=https://jobs.ashbyhq.com/daisy/abc" in state.action_log[-1]

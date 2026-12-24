@@ -26,6 +26,7 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
     return outcomes;
   }
   const shouldTriggerSearch = Boolean(options && options.submit_search);
+  const deferSearchEnter = Boolean(options && options.defer_search_enter);
 
   // Recursively queries `rootNode` and nested open `shadowRoot` trees so Shadow DOM `[data-nexus-ref]`
   // handles stamped by `dom_extractor.js` (e.g. inside `<kat-checkbox>`) resolve accurately.
@@ -204,7 +205,7 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
   const SENSITIVE_FIELD_RE =
     /(?:\bcc[-_]|credit[-_ ]?card|card[-_ ]?number|\bcv[cv]\b|\bcsc\b|security[-_ ]?code|\bssn\b|social[-_ ]?security)/i;
   const BLOCKED_INPUT_TYPES = new Set(["password", "hidden", "file", "submit", "button", "reset", "image"]);
-  const SEARCH_SIGNAL_RE = /\b(?:search|filter)\b/i;
+  const SEARCH_SIGNAL_RE = /\b(?:search|filter|keywords?|query|job\s*titles?|find\s+(?:jobs?|roles?|items?|results?|people|companies|openings?))\b/i;
   const MUTATING_SEARCH_CTX_RE =
     /\b(?:send|submit|save|publish|relist|appeal|pay|payment|checkout|order|purchase|delete|remove|transfer|withdraw|password|login|sign\s*in|sign\s*up|register|comment|reply|compose|create|unsubscribe)\b/i;
   // Intentionally omit `\b` so camelCase inline handlers like `submitPostForm()` or `saveDraft()` are blocked
@@ -236,6 +237,36 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
     return el.closest ? el.closest("form") : null;
   };
 
+  // Detects an adjacent safe search button (e.g. HiringCafe's magnifying-glass "Search jobs")
+  // next to a combobox/text input that lacks a literal "search" placeholder.
+  const hasAdjacentSearchButton = (el) => {
+    let curr = el && el.parentElement;
+    for (let depth = 0; curr && depth < 3; depth += 1) {
+      const cTag = (curr.tagName || "").toUpperCase();
+      if (cTag === "BODY" || cTag === "HTML" || cTag === "MAIN") break;
+      const nearbyInputs = querySelectorAllDeep('input:not([type="hidden"]), textarea', curr);
+      if (nearbyInputs.length > 3) break;
+      const nearbyBtns = querySelectorAllDeep('button, [role="button"], input[type="submit"]', curr);
+      for (const btn of nearbyBtns) {
+        if (!btn || btn === el) continue;
+        const btnText = [
+          btn.textContent || "",
+          (btn.getAttribute && btn.getAttribute("aria-label")) || "",
+          (btn.getAttribute && btn.getAttribute("title")) || "",
+          typeof btn.value === "string" ? btn.value : "",
+        ]
+          .join(" ")
+          .replace(/\s+/g, " ")
+          .trim();
+        if (btnText && /\bsearch\b/i.test(btnText) && !MUTATING_SEARCH_CTX_RE.test(btnText)) {
+          return true;
+        }
+      }
+      curr = curr.parentElement;
+    }
+    return false;
+  };
+
   // Verifies an `<input>` is strictly safe for synthetic `Enter` search/filter triggering (zero POST/un-methoded submits).
   const evaluateSafeSearchTrigger = (el, inputType, roleAttr, shadowHosts, label) => {
     if (inputType !== "search" && inputType !== "text") {
@@ -258,7 +289,10 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
       .filter(Boolean)
       .join(" ");
     const hasSearchIdentity =
-      inputType === "search" || roleAttr === "searchbox" || SEARCH_SIGNAL_RE.test(signalParts);
+      inputType === "search" ||
+      roleAttr === "searchbox" ||
+      SEARCH_SIGNAL_RE.test(signalParts) ||
+      ((roleAttr === "combobox" || inputType === "text") && hasAdjacentSearchButton(el));
     if (!hasSearchIdentity) {
       return {
         ok: false,
@@ -780,9 +814,13 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
       if (shouldTriggerSearch && tag === "INPUT") {
         const check = evaluateSafeSearchTrigger(el, inputType, roleAttr, shadowHosts, label);
         if (check.ok) {
-          dispatchSearchEnterEvents(el, inputType);
-          outcome.search_triggered = true;
-          outcome.trigger_method = "enter_event";
+          if (deferSearchEnter) {
+            outcome.search_deferred = true;
+          } else {
+            dispatchSearchEnterEvents(el, inputType);
+            outcome.search_triggered = true;
+            outcome.trigger_method = "enter_event";
+          }
         } else {
           outcome.search_triggered = false;
           outcome.trigger_status = "blocked";
@@ -998,6 +1036,176 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
   return outcomes;
 }
 
+/**
+ * Self-contained second-phase deferred `Enter` dispatcher injected after a short macrotask
+ * (`~65ms`) so React 18 / Vue / Next.js controlled inputs commit `.value` before `keydown("Enter")`.
+ *
+ * @param {string[]} refIds - Transient `data-nexus-ref` handles approved by `fillFormFieldsInFrame`.
+ * @returns {Object<string, { triggered: boolean, trigger_method?: string, autocomplete_open?: boolean, reason?: string }>}
+ */
+function triggerDeferredSearchEnterInFrame(refIds) {
+  const results = {};
+  if (!Array.isArray(refIds) || refIds.length === 0) {
+    return results;
+  }
+
+  // Inline composed-tree query so Chrome `executeScript` serialization stays 100% self-contained
+  const querySelectorAllDeep = (selector, rootNode = document) => {
+    const out = [];
+    const seen = new Set();
+    const visitScope = (scope) => {
+      if (!scope) return;
+      const hasQsa = typeof scope.querySelectorAll === "function";
+      if (hasQsa) {
+        try {
+          for (const match of scope.querySelectorAll(selector)) {
+            if (match && !seen.has(match)) {
+              seen.add(match);
+              out.push(match);
+            }
+          }
+        } catch (_e) {}
+      }
+      const walkChildren = (node) => {
+        if (!node) return;
+        if (!hasQsa && node !== scope && typeof node.matches === "function") {
+          try {
+            if (node.matches(selector) && !seen.has(node)) {
+              seen.add(node);
+              out.push(node);
+            }
+          } catch (_e) {}
+        }
+        if (node.shadowRoot) visitScope(node.shadowRoot);
+        const kids = node.children || node.childNodes;
+        if (kids && kids.length > 0) {
+          for (const child of kids) {
+            if (child && child.nodeType === 1) walkChildren(child);
+          }
+        } else if (node === document) {
+          if (document.documentElement) walkChildren(document.documentElement);
+          else if (document.body) walkChildren(document.body);
+        }
+      };
+      walkChildren(scope);
+    };
+    visitScope(rootNode);
+    return out;
+  };
+
+  const isVisibleNode = (node) => {
+    if (!node) return false;
+    if (node.hasAttribute && (node.hasAttribute("hidden") || node.getAttribute("aria-hidden") === "true")) {
+      return false;
+    }
+    try {
+      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const st = window.getComputedStyle(node);
+        if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+      }
+    } catch (_e) {}
+    return true;
+  };
+
+  const refElements = new Map();
+  for (const node of querySelectorAllDeep("[data-nexus-ref]", document)) {
+    const refAttr = node && typeof node.getAttribute === "function" ? node.getAttribute("data-nexus-ref") : null;
+    if (refAttr) refElements.set(refAttr, node);
+  }
+
+  for (const refId of refIds) {
+    const el = refElements.get(refId);
+    if (!el) {
+      results[refId] = { triggered: false, reason: "Element ref unmounted before deferred Enter dispatch." };
+      continue;
+    }
+    const tag = (el.tagName || "").toUpperCase();
+    if (
+      tag !== "INPUT" ||
+      Boolean(el.disabled) ||
+      Boolean(el.readOnly) ||
+      (el.hasAttribute && (el.hasAttribute("disabled") || el.hasAttribute("readonly"))) ||
+      (el.getAttribute && el.getAttribute("aria-disabled") === "true")
+    ) {
+      results[refId] = { triggered: false, reason: "Input became disabled, read-only, or ineligible." };
+      continue;
+    }
+
+    const inputType = (el.getAttribute("type") || el.type || "text").toLowerCase();
+    if (typeof el.dispatchEvent === "function") {
+      for (const evtName of ["keydown", "keypress", "keyup"]) {
+        const init = {
+          key: "Enter",
+          code: "Enter",
+          keyCode: 13,
+          which: 13,
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+        };
+        try {
+          const evt =
+            typeof KeyboardEvent === "function"
+              ? new KeyboardEvent(evtName, init)
+              : typeof Event === "function"
+              ? Object.assign(new Event(evtName, { bubbles: true, cancelable: true, composed: true }), {
+                  key: "Enter",
+                  code: "Enter",
+                  keyCode: 13,
+                  which: 13,
+                })
+              : { type: evtName, ...init };
+          el.dispatchEvent(evt);
+        } catch (_e) {}
+      }
+      if (inputType === "search") {
+        try {
+          const sEvt =
+            typeof Event === "function"
+              ? new Event("search", { bubbles: true, composed: true })
+              : { type: "search", bubbles: true, composed: true };
+          el.dispatchEvent(sEvt);
+        } catch (_e) {}
+      }
+    }
+
+    let autocompleteOpen = Boolean(el.getAttribute && el.getAttribute("aria-expanded") === "true");
+    if (!autocompleteOpen && el.getAttribute) {
+      const controlledId = (el.getAttribute("aria-controls") || el.getAttribute("aria-owns") || "").trim();
+      if (controlledId) {
+        const firstId = controlledId.split(/\s+/)[0];
+        let popupEl = null;
+        try {
+          const root = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+          if (root && typeof root.getElementById === "function") popupEl = root.getElementById(firstId);
+          if (!popupEl && typeof document.getElementById === "function") popupEl = document.getElementById(firstId);
+          if (!popupEl && typeof document.querySelector === "function") {
+            const safeId =
+              typeof CSS !== "undefined" && typeof CSS.escape === "function"
+                ? CSS.escape(firstId)
+                : firstId.replace(/["\\]/g, "");
+            popupEl = document.querySelector(`[id="${safeId}"]`);
+          }
+        } catch (_e) {}
+        if (popupEl && isVisibleNode(popupEl)) {
+          const opts = querySelectorAllDeep('[role="option"], button', popupEl);
+          if (opts.some((o) => isVisibleNode(o))) {
+            autocompleteOpen = true;
+          }
+        }
+      }
+    }
+
+    results[refId] = {
+      triggered: true,
+      trigger_method: "deferred_enter_event",
+      autocomplete_open: autocompleteOpen,
+    };
+  }
+
+  return results;
+}
+
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { fillFormFieldsInFrame };
+  module.exports = { fillFormFieldsInFrame, triggerDeferredSearchEnterInFrame };
 }

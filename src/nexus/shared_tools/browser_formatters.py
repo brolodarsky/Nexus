@@ -356,7 +356,17 @@ def format_tab_reads_as_markdown(
             c_lbl = click_out.get("label") or click_out.get("tag") or ""
             lbl_part = f" ({c_lbl})" if c_lbl else ""
             if c_status == "clicked":
-                meta_lines.append(f"- **Click Action:** ✅ Clicked `{c_ref}`{lbl_part}\n")
+                extra_bits: List[str] = []
+                if click_out.get("opened_tab_id"):
+                    o_url = click_out.get("opened_url") or ""
+                    o_url_part = f" ({o_url})" if o_url else ""
+                    extra_bits.append(f"→ 🆕 Opened tab `[tab_id: {click_out['opened_tab_id']}]`{o_url_part}")
+                elif click_out.get("popup_blocked_url"):
+                    extra_bits.append(
+                        f"— ⚠️ Popup blocked by Chrome; captured target URL: {click_out['popup_blocked_url']}"
+                    )
+                extra_suffix = f" {' '.join(extra_bits)}" if extra_bits else ""
+                meta_lines.append(f"- **Click Action:** ✅ Clicked `{c_ref}`{lbl_part}{extra_suffix}\n")
             elif c_status == "blocked":
                 meta_lines.append(f"- **Click Action:** ⛔ BLOCKED `{c_ref}`{lbl_part} — {click_out.get('reason')}\n")
             else:

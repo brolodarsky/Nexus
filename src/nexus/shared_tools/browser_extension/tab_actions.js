@@ -113,6 +113,14 @@ function checkSpaDomReadyInFrame() {
     if (!hasEmptyOrAuthState && !hasFeedContent && bodyLen < 450) {
       return { ready: false, reason: "hiringcafe_hydrating" };
     }
+    // Wait briefly when SSR search-bar placeholder text rendered before React mounted the combobox <input>
+    const hasUnhydratedSearchShell =
+      /\bjob\s+title\s+or\s+keyword\b/i.test(bodyText) &&
+      typeof document.querySelector === "function" &&
+      !document.querySelector('input:not([type="hidden"]), [role="combobox"], [role="searchbox"]');
+    if (hasUnhydratedSearchShell) {
+      return { ready: false, reason: "hiringcafe_hydrating_controls" };
+    }
     return { ready: true, reason: "hiringcafe_hydrated" };
   }
 
@@ -648,13 +656,111 @@ function clickElementByRefInFrame(refId) {
       syncShadowHostToggleState(h, targetBool);
     }
   }
-  return {
+  let targetBlankHref = "";
+  try {
+    const linkEl = tag === "A" ? target : (target.closest && target.closest("a[href]")) || null;
+    if (linkEl) {
+      const linkTarget = ((linkEl.getAttribute && linkEl.getAttribute("target")) || "").trim().toLowerCase();
+      const rawHref = (linkEl.href || (linkEl.getAttribute && linkEl.getAttribute("href")) || "").trim();
+      if (linkTarget === "_blank" && /^https?:\/\//i.test(rawHref)) {
+        targetBlankHref = rawHref;
+      }
+    } else if (target.getAttribute) {
+      const dataHref = (target.getAttribute("data-href") || target.getAttribute("data-url") || "").trim();
+      if (/^https?:\/\//i.test(dataHref)) {
+        targetBlankHref = dataHref;
+      }
+    }
+  } catch (_e) {}
+
+  const clickResult = {
     found: true,
     ref: refId,
     status: "clicked",
     tag: tag.toLowerCase(),
     label: label.slice(0, 80),
   };
+  if (targetBlankHref) {
+    clickResult.target_blank_href = targetBlankHref;
+  }
+  return clickResult;
+}
+
+/**
+ * Self-contained MAIN-world popup tracker installed immediately before a `click_ref` action.
+ * Observes `window.open(url, ...)` calls (including those returning `null` due to Chrome's
+ * popup blocker lacking transient user activation) without changing return semantics.
+ * Includes a self-clearing 1800ms failsafe timer so `window.open` is always restored.
+ */
+function installClickPopupTrackerInMainWorld() {
+  try {
+    if (window.__nexusPopupTracker && window.__nexusPopupTracker.origOpen) {
+      clearTimeout(window.__nexusPopupTracker.timerId);
+    } else {
+      const origOpen = typeof window.open === "function" ? window.open : null;
+      if (!origOpen) return { installed: false };
+      const state = {
+        origOpen,
+        popups: [],
+        timerId: null,
+      };
+      window.__nexusPopupTracker = state;
+      window.open = function nexusTrackedOpen(rawUrl, target, features) {
+        let resolvedUrl = "";
+        try {
+          if (rawUrl !== undefined && rawUrl !== null && String(rawUrl).trim()) {
+            const parsed = new URL(String(rawUrl).trim(), window.location && window.location.href ? window.location.href : undefined);
+            if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+              resolvedUrl = parsed.toString();
+            }
+          }
+        } catch (_e) {}
+        let winRef = null;
+        try {
+          winRef = state.origOpen.apply(this, arguments);
+        } finally {
+          if (resolvedUrl && state.popups.length < 5) {
+            state.popups.push({
+              url: resolvedUrl,
+              blocked_by_browser: !winRef,
+            });
+          }
+        }
+        return winRef;
+      };
+    }
+    window.__nexusPopupTracker.popups = [];
+    window.__nexusPopupTracker.timerId = setTimeout(() => {
+      try {
+        const t = window.__nexusPopupTracker;
+        if (t && t.origOpen) {
+          window.open = t.origOpen;
+          delete window.__nexusPopupTracker;
+        }
+      } catch (_e) {}
+    }, 1800);
+    return { installed: true };
+  } catch (_e) {
+    return { installed: false };
+  }
+}
+
+/**
+ * Self-contained MAIN-world cleanup & drain helper for `installClickPopupTrackerInMainWorld`.
+ * Restores the original `window.open`, cancels the failsafe timer, and returns captured popups.
+ */
+function drainClickPopupTrackerInMainWorld() {
+  try {
+    const tracker = window.__nexusPopupTracker;
+    if (!tracker) return { popups: [] };
+    if (tracker.timerId) clearTimeout(tracker.timerId);
+    if (tracker.origOpen) window.open = tracker.origOpen;
+    const popups = Array.isArray(tracker.popups) ? tracker.popups.slice(0, 5) : [];
+    delete window.__nexusPopupTracker;
+    return { popups };
+  } catch (_e) {
+    return { popups: [] };
+  }
 }
 
 /**
@@ -1305,7 +1411,7 @@ function hoverElementByRefInFrame(refId) {
 }
 
 /**
- * Self-contained Set-of-Mark (SoM) visual badge overlay & 2D spatial layout analyzer (`v1.8.0`).
+ * Self-contained Set-of-Mark (SoM) visual badge overlay & 2D spatial layout analyzer (`v1.8.1`).
  *
  * Paints high-contrast `[ref]` pill badges directly over in-viewport `[data-nexus-ref]` controls
  * (including open Shadow DOM controls) so cheap vision models can map visual layout directly to
@@ -1535,10 +1641,70 @@ async function renderSetOfMarkOverlayInFrame(options = {}) {
     layoutArchetype = "multi-column";
   }
 
+  // Remove any stale overlay BEFORE hit-testing `elementFromPoint` so prior badges never self-occlude
+  try {
+    const stalePre = typeof document.getElementById === "function" ? document.getElementById("__nexus_som_overlay__") : null;
+    if (stalePre && typeof stalePre.remove === "function") stalePre.remove();
+    if (typeof document.querySelectorAll === "function") {
+      for (const oldEl of document.querySelectorAll('[data-nexus-som="true"]')) {
+        if (oldEl && typeof oldEl.remove === "function") oldEl.remove();
+      }
+    }
+  } catch (_e) {}
+
+  // Probes up to 3 viewport-clamped points to skip controls covered by higher-z-index popovers/modals
+  const isRectOccluded = (el, rect) => {
+    if (typeof document.elementFromPoint !== "function") return false;
+    const cx = Math.min(vw - 2, Math.max(1, rect.left + rect.width / 2));
+    const cy = Math.min(vh - 2, Math.max(1, rect.top + rect.height / 2));
+    const inset = Math.min(10, Math.max(2, rect.width * 0.25));
+    const lx = Math.min(vw - 2, Math.max(1, rect.left + inset));
+    const rx = Math.min(vw - 2, Math.max(1, rect.right - inset));
+    const samples = [[cx, cy]];
+    if (Math.abs(lx - cx) >= 4) samples.push([lx, cy]);
+    if (Math.abs(rx - cx) >= 4) samples.push([rx, cy]);
+    const elHost = getShadowHost(el);
+    const maxWrapperArea = Math.max(rect.width * rect.height * 4, 24000);
+
+    for (const [px, py] of samples) {
+      let hit = null;
+      try {
+        hit = document.elementFromPoint(px, py);
+      } catch (_e) {
+        return false;
+      }
+      if (!hit) return false;
+      // Pierce open shadow roots to test actual topmost inner target
+      let pierceGuard = 0;
+      while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && pierceGuard < 8) {
+        pierceGuard += 1;
+        let inner = null;
+        try {
+          inner = hit.shadowRoot.elementFromPoint(px, py);
+        } catch (_e) {
+          break;
+        }
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      if (hit === el) return false;
+      if (typeof el.contains === "function" && el.contains(hit)) return false;
+      if (elHost && (hit === elHost || getShadowHost(hit) === elHost)) return false;
+      if (typeof hit.contains === "function" && hit.contains(el)) {
+        const hTag = (hit.tagName || "").toUpperCase();
+        if (hTag === "LABEL" || hTag === "BUTTON" || hTag === "A" || hTag === "SUMMARY") return false;
+        const hRect = getSafeRect(hit);
+        if (hRect && hRect.width * hRect.height <= maxWrapperArea) return false;
+      }
+    }
+    return true;
+  };
+
   // 2. Collect `[data-nexus-ref]` controls and partition above/in/below viewport fold
   const refNodes = querySelectorAllDeep("[data-nexus-ref]", document);
   let aboveFoldCount = 0;
   let belowFoldCount = 0;
+  let occludedCount = 0;
   const inViewportItems = [];
 
   for (const el of refNodes) {
@@ -1569,6 +1735,11 @@ async function renderSetOfMarkOverlayInFrame(options = {}) {
       continue;
     }
     if (rect.right <= 0 || rect.left >= vw) continue;
+
+    if (isRectOccluded(el, rect)) {
+      occludedCount += 1;
+      continue;
+    }
 
     const tag = (el.tagName || "").toUpperCase();
     const role = ((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
@@ -1673,6 +1844,7 @@ async function renderSetOfMarkOverlayInFrame(options = {}) {
     in_viewport_refs: inViewportItems.length,
     above_fold_refs: aboveFoldCount,
     below_fold_refs: belowFoldCount,
+    occluded_refs: occludedCount,
     viewport_width: Math.round(vw),
     viewport_height: Math.round(vh),
     scroll_height: Math.round(sh),
@@ -1714,6 +1886,8 @@ if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     checkSpaDomReadyInFrame,
     clickElementByRefInFrame,
+    installClickPopupTrackerInMainWorld,
+    drainClickPopupTrackerInMainWorld,
     hoverElementByRefInFrame,
     scrollTabViewportInFrame,
     extractStampedMediaBlobsInFrame,

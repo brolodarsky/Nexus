@@ -107,7 +107,7 @@ def test_dispatch_browser_command_does_not_mask_connected_fastapi_timeout(
         def get(self, url, params=None):
             resp = MagicMock()
             resp.status_code = 200
-            resp.json.return_value = {"connected": True, "metadata": {"bridge_version": "1.8.0"}}
+            resp.json.return_value = {"connected": True, "metadata": {"bridge_version": "1.8.1"}}
             return resp
 
         def post(self, url, json=None):
@@ -142,8 +142,17 @@ def test_browser_audit_redaction_paths_correlation_and_summary() -> None:
                 "title": "Apply",
                 "filled_count": 1,
                 "blocked_count": 1,
+                "search_blocked_count": 1,
                 "results": [
-                    {"ref": "f0_1", "label": "Full Name", "status": "filled", "new_value": "Jane Doe"},
+                    {
+                        "ref": "f0_1",
+                        "label": "Full Name",
+                        "status": "filled",
+                        "new_value": "Jane Doe",
+                        "search_triggered": False,
+                        "trigger_status": "blocked",
+                        "trigger_reason": "not a search box",
+                    },
                     {"ref": "f0_2", "label": "SSN", "status": "blocked", "reason": "sensitive field"},
                 ],
             },
@@ -154,6 +163,8 @@ def test_browser_audit_redaction_paths_correlation_and_summary() -> None:
     )
     outcomes = {o["ref"]: o for o in fill_audit["fill_outcomes"]}
     assert outcomes["f0_1"]["value_preview"] == "Jane Doe"
+    assert outcomes["f0_1"]["trigger_status"] == "blocked"
+    assert fill_audit["search_blocked_count"] == 1
     assert outcomes["f0_2"]["value_preview"] == browser_audit.REDACTED_BLOCKED_VALUE
     assert "123-45-6789" not in str(fill_audit)
 
@@ -175,6 +186,12 @@ def test_browser_audit_redaction_paths_correlation_and_summary() -> None:
                         "url": "https://example.com/apply",
                         "cache_delta": "changed",
                         "char_count": 1200,
+                        "click_outcome": {
+                            "ref": "f0_3",
+                            "status": "clicked",
+                            "label": "Apply directly",
+                            "popup_blocked_url": "https://jobs.ashbyhq.com/daisy/1",
+                        },
                         "screenshot": {
                             "path": "C:/Nexus/logs/browser_media/apply_42/som_1_ab.jpg",
                             "width": 1280,
@@ -205,6 +222,7 @@ def test_browser_audit_redaction_paths_correlation_and_summary() -> None:
         max_relays=3,
     )
     assert read_audit["action_kind"] == "click"
+    assert read_audit["popup_blocked_url"] == "https://jobs.ashbyhq.com/daisy/1"
     assert read_audit["screenshot"]["url"] == "/api/agents/browser-media/apply_42/som_1_ab.jpg"
     assert read_audit["layout"]["below_fold_refs"] == 2
 
@@ -309,7 +327,7 @@ def test_mcp_run_browser_task_persists_run_snapshot_with_zero_stdout(
         "read_tabs",
         lambda **_kw: {
             "ok": True,
-            "bridge_version": "1.8.0",
+            "bridge_version": "1.8.1",
             "data": {
                 "requested_count": 1,
                 "succeeded_count": 1,

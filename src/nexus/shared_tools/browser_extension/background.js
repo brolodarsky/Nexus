@@ -14,7 +14,7 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.8.0";
+const BRIDGE_VERSION = "1.8.1";
 
 // Storage keys persisting stable per-profile identity in `chrome.storage.local`
 const STORAGE_PROFILE_ID_KEY = "nexus_profile_id";
@@ -787,42 +787,122 @@ async function handleReadTabs(params = {}) {
         // Optional Phase B2: Guarded non-destructive click action on a transient ref stamped by `include_refs=True`
         let clickOutcome = null;
         if (clickRef) {
-          let clickInjections = [];
-          try {
-            clickInjections = await chrome.scripting.executeScript({
-              target: { tabId: currentTab.tab_id, allFrames: true },
-              func: clickElementByRefInFrame,
-              args: [clickRef],
-            });
-          } catch (_e) {
-            clickInjections = await chrome.scripting.executeScript({
-              target: { tabId: currentTab.tab_id },
-              func: clickElementByRefInFrame,
-              args: [clickRef],
-            });
-          }
-          const matchedClick = Array.isArray(clickInjections)
-            ? clickInjections.map((r) => r && r.result).find((res) => res && res.found)
-            : null;
-          clickOutcome = matchedClick || {
-            found: false,
-            ref: clickRef,
-            status: "not_found",
-            reason: "Element ref not found in live DOM (re-run read_browser_tabs with include_refs=True).",
-          };
-          if (clickOutcome.status === "clicked") {
-            await new Promise((resolve) => setTimeout(resolve, 600));
-            await waitForTabAndSpaReady(currentTab.tab_id, 2500);
+          let beforeTabIds = new Set();
+          if (chrome.tabs && typeof chrome.tabs.query === "function") {
             try {
-              const refreshed = await chrome.tabs.get(currentTab.tab_id);
-              if (refreshed) {
-                currentTab = {
-                  ...currentTab,
-                  title: refreshed.title || currentTab.title,
-                  url: refreshed.url || currentTab.url,
-                };
+              const allBefore = await chrome.tabs.query({});
+              if (Array.isArray(allBefore)) {
+                beforeTabIds = new Set(allBefore.map((t) => t && t.id).filter((id) => typeof id === "number"));
               }
-            } catch (_e) {}
+            } catch (_btErr) {}
+          }
+
+          let popupTrackerInstalled = false;
+          if (typeof installClickPopupTrackerInMainWorld === "function") {
+            try {
+              await chrome.scripting.executeScript({
+                target: { tabId: currentTab.tab_id },
+                world: "MAIN",
+                func: installClickPopupTrackerInMainWorld,
+              });
+              popupTrackerInstalled = true;
+            } catch (_ptErr) {}
+          }
+
+          let capturedPopups = [];
+          const urlBeforeClick = currentTab.url || "";
+          try {
+            let clickInjections = [];
+            try {
+              clickInjections = await chrome.scripting.executeScript({
+                target: { tabId: currentTab.tab_id, allFrames: true },
+                func: clickElementByRefInFrame,
+                args: [clickRef],
+              });
+            } catch (_e) {
+              clickInjections = await chrome.scripting.executeScript({
+                target: { tabId: currentTab.tab_id },
+                func: clickElementByRefInFrame,
+                args: [clickRef],
+              });
+            }
+            const matchedClick = Array.isArray(clickInjections)
+              ? clickInjections.map((r) => r && r.result).find((res) => res && res.found)
+              : null;
+            clickOutcome = matchedClick || {
+              found: false,
+              ref: clickRef,
+              status: "not_found",
+              reason: "Element ref not found in live DOM (re-run read_browser_tabs with include_refs=True).",
+            };
+            if (clickOutcome.status === "clicked") {
+              await new Promise((resolve) => setTimeout(resolve, 600));
+              await waitForTabAndSpaReady(currentTab.tab_id, 2500);
+              try {
+                const refreshed = await chrome.tabs.get(currentTab.tab_id);
+                if (refreshed) {
+                  currentTab = {
+                    ...currentTab,
+                    title: refreshed.title || currentTab.title,
+                    url: refreshed.url || currentTab.url,
+                  };
+                }
+              } catch (_e) {}
+            }
+          } finally {
+            // Unconditionally restore `window.open` in the tab's MAIN world even if click/settle threw
+            if (popupTrackerInstalled && typeof drainClickPopupTrackerInMainWorld === "function") {
+              try {
+                const drained = await chrome.scripting.executeScript({
+                  target: { tabId: currentTab.tab_id },
+                  world: "MAIN",
+                  func: drainClickPopupTrackerInMainWorld,
+                });
+                const drainRes = Array.isArray(drained) && drained[0] && drained[0].result ? drained[0].result : null;
+                if (drainRes && Array.isArray(drainRes.popups)) {
+                  capturedPopups = drainRes.popups;
+                }
+              } catch (_drErr) {}
+            }
+          }
+
+          if (clickOutcome && clickOutcome.status === "clicked") {
+            let openedTab = null;
+            if (chrome.tabs && typeof chrome.tabs.query === "function") {
+              try {
+                const allAfter = await chrome.tabs.query({});
+                if (Array.isArray(allAfter)) {
+                  const newTabs = allAfter.filter((t) => t && typeof t.id === "number" && !beforeTabIds.has(t.id));
+                  openedTab = newTabs.find((t) => t.openerTabId === currentTab.tab_id) || null;
+                  if (!openedTab && targetTabs.length === 1) {
+                    openedTab =
+                      newTabs.find(
+                        (t) =>
+                          t.windowId === currentTab.window_id &&
+                          /^https?:\/\//i.test(String(t.pendingUrl || t.url || ""))
+                      ) || null;
+                  }
+                }
+              } catch (_atErr) {}
+            }
+
+            if (openedTab) {
+              clickOutcome.opened_tab_id = openedTab.id;
+              clickOutcome.opened_url = openedTab.pendingUrl || openedTab.url || "";
+            } else {
+              const firstPopupUrl = capturedPopups.find((p) => p && /^https?:\/\//i.test(String(p.url || "")));
+              const fallbackBlank =
+                clickOutcome.target_blank_href &&
+                /^https?:\/\//i.test(clickOutcome.target_blank_href) &&
+                clickOutcome.target_blank_href !== currentTab.url &&
+                currentTab.url === urlBeforeClick
+                  ? clickOutcome.target_blank_href
+                  : "";
+              const blockedUrl = (firstPopupUrl && firstPopupUrl.url) || fallbackBlank;
+              if (blockedUrl) {
+                clickOutcome.popup_blocked_url = blockedUrl;
+              }
+            }
           }
         }
 
@@ -869,7 +949,8 @@ async function handleReadTabs(params = {}) {
         // HiringCafe "Loading your feed..." or Ashby "Fetching application form"), run a settle
         // wait (when not already stalled) and, for unfocused unpinned tabs, brief focus-and-restore.
         const initialReadyFlag = initialSpaWaitResult ? Boolean(initialSpaWaitResult.ready) : null;
-        if (isLikelyLoadingShellResult(first, first.url || url, { initialSpaReady: initialReadyFlag })) {
+        const initialSpaReason = initialSpaWaitResult ? initialSpaWaitResult.reason : null;
+        if (isLikelyLoadingShellResult(first, first.url || url, { initialSpaReady: initialReadyFlag, initialSpaReason })) {
           let retried = false;
           let settleResult = initialSpaWaitResult;
           if (!initialSpaWaitRan || initialReadyFlag === true) {
@@ -1290,6 +1371,15 @@ async function handleOpenTabs(params = {}) {
 function isLikelyLoadingShellResult(frameResult, url, options = {}) {
   if (!frameResult || frameResult.selector_error || frameResult.selector_matched === 0) {
     return false;
+  }
+  const safeUrlEarly = typeof url === "string" ? url : "";
+  // Retry even on long SSR HiringCafe pages when header search controls have not hydrated yet
+  if (
+    HIRINGCAFE_URL_RE.test(safeUrlEarly) &&
+    options.initialSpaReady === false &&
+    options.initialSpaReason === "hiringcafe_hydrating_controls"
+  ) {
+    return true;
   }
   const unfilteredLen = Number(frameResult.unfiltered_char_count || 0);
   if (unfilteredLen >= 1500) {
@@ -1868,13 +1958,13 @@ async function handleFillForm(params = {}) {
     injectionResults = await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: fillFormFieldsInFrame,
-      args: [fields, { submit_search: submitSearch }],
+      args: [fields, { submit_search: submitSearch, defer_search_enter: submitSearch }],
     });
   } catch (_allFramesErr) {
     injectionResults = await chrome.scripting.executeScript({
       target: { tabId },
       func: fillFormFieldsInFrame,
-      args: [fields, { submit_search: submitSearch }],
+      args: [fields, { submit_search: submitSearch, defer_search_enter: submitSearch }],
     });
   }
 
@@ -1887,6 +1977,53 @@ async function handleFillForm(params = {}) {
             mergedOutcomes[k] = v;
           }
         }
+      }
+    }
+  }
+
+  // Phase 2: Wait 65ms so React 18 / Vue / Next.js controlled inputs commit `.value` before Enter fires
+  const deferredRefs = fieldKeys.filter((k) => mergedOutcomes[k] && mergedOutcomes[k].search_deferred === true);
+  if (deferredRefs.length > 0 && typeof triggerDeferredSearchEnterInFrame === "function") {
+    await new Promise((resolve) => setTimeout(resolve, 65));
+    let trigInjections = [];
+    try {
+      trigInjections = await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        func: triggerDeferredSearchEnterInFrame,
+        args: [deferredRefs],
+      });
+    } catch (_trigAllErr) {
+      try {
+        trigInjections = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: triggerDeferredSearchEnterInFrame,
+          args: [deferredRefs],
+        });
+      } catch (_trigTopErr) {}
+    }
+    const mergedTriggers = {};
+    if (Array.isArray(trigInjections)) {
+      for (const fr of trigInjections) {
+        if (fr && fr.result && typeof fr.result === "object") {
+          for (const [k, v] of Object.entries(fr.result)) {
+            if (!mergedTriggers[k]) mergedTriggers[k] = v;
+          }
+        }
+      }
+    }
+    for (const refId of deferredRefs) {
+      const entry = mergedOutcomes[refId];
+      if (!entry) continue;
+      delete entry.search_deferred;
+      const trig = mergedTriggers[refId];
+      if (trig && trig.triggered) {
+        entry.search_triggered = true;
+        entry.trigger_method = trig.trigger_method || "deferred_enter_event";
+        entry.autocomplete_open = Boolean(trig.autocomplete_open);
+      } else {
+        entry.search_triggered = false;
+        entry.trigger_status = "skipped";
+        entry.trigger_reason = (trig && trig.reason) || "Deferred Enter trigger did not run.";
       }
     }
   }

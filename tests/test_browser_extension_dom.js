@@ -30,12 +30,14 @@ const { extractTabMarkdownReadOnly } = require(domExtractorPath);
 const {
   checkSpaDomReadyInFrame,
   clickElementByRefInFrame,
+  installClickPopupTrackerInMainWorld,
+  drainClickPopupTrackerInMainWorld,
   hoverElementByRefInFrame,
   scrollTabViewportInFrame,
   renderSetOfMarkOverlayInFrame,
   removeSetOfMarkOverlayInFrame,
 } = require(tabActionsPath);
-const { fillFormFieldsInFrame } = require(formFillerPath);
+const { fillFormFieldsInFrame, triggerDeferredSearchEnterInFrame } = require(formFillerPath);
 const {
   BRIDGE_VERSION,
   MAX_CLOSE_TABS,
@@ -1223,7 +1225,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.8.0" || BRIDGE_VERSION !== "1.8.0" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.8.1" || BRIDGE_VERSION !== "1.8.1" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3458,8 +3460,8 @@ runCloseTabsTests()
           module: { exports: {} },
           require: (p) => {
             if (p.includes("dom_extractor")) return { extractTabMarkdownReadOnly };
-            if (p.includes("tab_actions")) return { checkSpaDomReadyInFrame, clickElementByRefInFrame, hoverElementByRefInFrame, scrollTabViewportInFrame, renderSetOfMarkOverlayInFrame, removeSetOfMarkOverlayInFrame };
-            if (p.includes("form_filler")) return { fillFormFieldsInFrame };
+            if (p.includes("tab_actions")) return { checkSpaDomReadyInFrame, clickElementByRefInFrame, installClickPopupTrackerInMainWorld, drainClickPopupTrackerInMainWorld, hoverElementByRefInFrame, scrollTabViewportInFrame, renderSetOfMarkOverlayInFrame, removeSetOfMarkOverlayInFrame };
+            if (p.includes("form_filler")) return { fillFormFieldsInFrame, triggerDeferredSearchEnterInFrame };
             return {};
           },
           chrome: {
@@ -3530,6 +3532,248 @@ runCloseTabsTests()
 
       global.document = origDoc;
       global.document.body = origDocBody;
+    }
+
+    // ── Test 33: v1.8.1 Combobox Deferred Search, SSR Header Hydration, SoM Occlusion & Popup Capture ──
+    {
+      // 33a. Combobox with placeholder "Job title or keyword" + adjacent "Search jobs" button passes search trigger,
+      // defers Enter in `handleFillForm`, while POST form & mutating controls remain hard-blocked.
+      const cbRoot = new MockNode("html");
+      const cbBody = cbRoot.appendChild(new MockNode("body"));
+      const cbBar = cbBody.appendChild(new MockNode("div", { class: "search-bar" }));
+      const cbInput = cbBar.appendChild(
+        new MockNode("input", {
+          type: "text",
+          role: "combobox",
+          placeholder: "Job title or keyword",
+          "aria-expanded": "true",
+          "aria-controls": "job-suggestions",
+          "data-nexus-ref": "f0_5",
+        })
+      );
+      cbBar.appendChild(new MockNode("button", { "aria-label": "Search jobs" }, "Search jobs"));
+      const cbList = cbBody.appendChild(new MockNode("div", { id: "job-suggestions" }));
+      cbList.appendChild(new MockNode("button", { role: "option" }, "AI Engineer"));
+
+      const postForm = cbBody.appendChild(new MockNode("form", { method: "post" }));
+      postForm.appendChild(
+        new MockNode("input", {
+          type: "text",
+          placeholder: "Job title or keyword",
+          "data-nexus-ref": "f0_post",
+        })
+      );
+      const sendBox = cbBody.appendChild(
+        new MockNode("input", {
+          type: "text",
+          placeholder: "Send message search",
+          "data-nexus-ref": "f0_mut",
+        })
+      );
+      const origDoc33 = global.document;
+      const doc33 = attachDocumentHelpers(cbRoot, "HiringCafe", cbBody);
+      doc33.getElementById = (id) => (id === "job-suggestions" ? cbList : null);
+      global.document = doc33;
+
+      const cbEvents = [];
+      cbInput.dispatchEvent = (evt) => {
+        cbEvents.push(evt.type + (evt.key ? `:${evt.key}` : ""));
+        return true;
+      };
+      sendBox.dispatchEvent = () => true;
+
+      const deferredOut = evalFillFunc({ f0_5: "AI Engineer", f0_post: "x", f0_mut: "y" }, { submit_search: true, defer_search_enter: true });
+      if (
+        deferredOut.f0_5.status !== "filled" ||
+        deferredOut.f0_5.search_deferred !== true ||
+        cbEvents.some((e) => e.endsWith(":Enter")) ||
+        deferredOut.f0_post.trigger_status !== "blocked" ||
+        deferredOut.f0_mut.trigger_status !== "blocked"
+      ) {
+        throw new Error(`Test 33a deferred combobox fill failed: ${JSON.stringify({ deferredOut, cbEvents })}`);
+      }
+
+      // Verify `handleFillForm` invokes phase-2 `triggerDeferredSearchEnterInFrame` after macrotask settle
+      const fillCallOrder = [];
+      const fillSw = {
+        console,
+        setTimeout,
+        clearTimeout,
+        Date,
+        URL,
+        Promise,
+        Map,
+        Set,
+        RegExp,
+        Array,
+        Object,
+        Number,
+        String,
+        Boolean,
+        Math,
+        module: { exports: {} },
+        require: (p) => {
+          if (p.includes("dom_extractor")) return { extractTabMarkdownReadOnly };
+          if (p.includes("tab_actions")) return { checkSpaDomReadyInFrame, clickElementByRefInFrame, installClickPopupTrackerInMainWorld, drainClickPopupTrackerInMainWorld, hoverElementByRefInFrame, scrollTabViewportInFrame, renderSetOfMarkOverlayInFrame, removeSetOfMarkOverlayInFrame };
+          if (p.includes("form_filler")) return { fillFormFieldsInFrame, triggerDeferredSearchEnterInFrame };
+          return {};
+        },
+        chrome: {
+          tabs: { get: async () => ({ id: 55, title: "HiringCafe", url: "https://hiringcafe.com/" }) },
+          scripting: {
+            executeScript: async ({ func, args }) => {
+              const name = func && func.name;
+              fillCallOrder.push(name);
+              if (name === "fillFormFieldsInFrame") {
+                return [{ result: { f0_5: { ref: "f0_5", status: "filled", tag: "INPUT", label: "Job title or keyword", new_value: "AI Engineer", search_deferred: true } } }];
+              }
+              if (name === "triggerDeferredSearchEnterInFrame") {
+                return [{ result: vm.runInContext(`(${triggerDeferredSearchEnterInFrame.toString()})(${JSON.stringify(args[0])})`, vm.createContext({ document: doc33, window: { getComputedStyle: () => ({ display: "block", visibility: "visible" }) }, Event: global.Event, Map, Set, Array, Boolean })) }];
+              }
+              return [{ result: {} }];
+            },
+          },
+        },
+      };
+      vm.runInNewContext(fs.readFileSync(bgPath, "utf8"), fillSw);
+      const swFillRes = await fillSw.handleFillForm({ tab_id: 55, fields: { f0_5: "AI Engineer" }, submit_search: true });
+      if (
+        fillCallOrder.join(",") !== "fillFormFieldsInFrame,triggerDeferredSearchEnterInFrame" ||
+        swFillRes.search_triggered_count !== 1 ||
+        swFillRes.results[0].trigger_method !== "deferred_enter_event" ||
+        swFillRes.results[0].autocomplete_open !== true ||
+        !cbEvents.includes("keydown:Enter")
+      ) {
+        throw new Error(`Test 33a handleFillForm deferred trigger failed: ${JSON.stringify({ fillCallOrder, swFillRes, cbEvents })}`);
+      }
+
+      // 33b. HiringCafe SSR header control hydration check
+      const hcNoInput = new MockNode("body");
+      hcNoInput.appendChild(new MockNode("div", {}, "Job title or keyword Location Search jobs"));
+      hcNoInput.appendChild(new MockNode("a", { href: "https://hiringcafe.com/job/123" }, "Engineer"));
+      const hcNoInputRes = vm.runInContext(
+        `(${checkSpaDomReadyInFrame.toString()})()`,
+        vm.createContext({
+          document: { readyState: "complete", body: hcNoInput, querySelector: (s) => hcNoInput.querySelector(s), querySelectorAll: (s) => hcNoInput.querySelectorAll(s) },
+          window: { location: { href: "https://hiringcafe.com/" }, getComputedStyle: () => ({ display: "block", visibility: "visible" }) },
+        })
+      );
+      if (hcNoInputRes.ready !== false || hcNoInputRes.reason !== "hiringcafe_hydrating_controls") {
+        throw new Error(`Test 33b SSR unhydrated control check failed: ${JSON.stringify(hcNoInputRes)}`);
+      }
+      hcNoInput.appendChild(new MockNode("input", { type: "text", role: "combobox" }));
+      const hcWithInputRes = vm.runInContext(
+        `(${checkSpaDomReadyInFrame.toString()})()`,
+        vm.createContext({
+          document: { readyState: "complete", body: hcNoInput, querySelector: (s) => hcNoInput.querySelector(s), querySelectorAll: (s) => hcNoInput.querySelectorAll(s) },
+          window: { location: { href: "https://hiringcafe.com/" }, getComputedStyle: () => ({ display: "block", visibility: "visible" }) },
+        })
+      );
+      if (hcWithInputRes.ready !== true || hcWithInputRes.reason !== "hiringcafe_hydrated") {
+        throw new Error(`Test 33b hydrated control check failed: ${JSON.stringify(hcWithInputRes)}`);
+      }
+
+      // 33c. SoM z-index occlusion filter skips covered background buttons while keeping popover options & visible header controls
+      const occRoot = new MockNode("html");
+      const occBody = occRoot.appendChild(new MockNode("body"));
+      const bgBtn = occBody.appendChild(new MockNode("button", { "data-nexus-ref": "f0_bg", rect: { left: 100, top: 200, width: 140, height: 36 } }, "Hidden Behind Popover"));
+      const popOpt = occBody.appendChild(new MockNode("button", { role: "option", "data-nexus-ref": "f0_pop", rect: { left: 90, top: 190, width: 240, height: 60 } }, "AI Engineer"));
+      const visBtn = occBody.appendChild(new MockNode("button", { "data-nexus-ref": "f0_vis", rect: { left: 500, top: 20, width: 100, height: 36 } }, "Search jobs"));
+      const occDoc = attachDocumentHelpers(occRoot, "Occlusion", occBody);
+      occDoc.documentElement = occRoot;
+      occDoc.scrollingElement = { scrollHeight: 800 };
+      occDoc.createElement = (tag) => new MockNode(tag);
+      occDoc.getElementById = (id) => occBody.children.find((c) => c.id === id) || null;
+      occDoc.elementFromPoint = (x, y) => {
+        if (x >= 90 && x <= 330 && y >= 190 && y <= 250) return popOpt;
+        if (x >= 500 && x <= 600 && y >= 20 && y <= 56) return visBtn;
+        return occBody;
+      };
+      const occLayout = await vm.runInContext(
+        `(${renderSetOfMarkOverlayInFrame.toString()})({ annotate: true, maxBadges: 90 })`,
+        vm.createContext({
+          document: occDoc,
+          window: { innerWidth: 1280, innerHeight: 800, getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }) },
+          Number, Math, Set, Promise, setTimeout,
+        })
+      );
+      const visRefs = occLayout.visible_refs.map((r) => r.ref).sort().join(",");
+      if (occLayout.occluded_refs !== 1 || occLayout.annotated_count !== 2 || visRefs !== "f0_pop,f0_vis") {
+        throw new Error(`Test 33c SoM occlusion filter failed: ${JSON.stringify(occLayout)}`);
+      }
+      bgBtn.getAttribute("data-nexus-ref"); // lint keep
+
+      // 33d. MAIN-world window.open popup tracker captures blocked popup URL and restores window.open + child-tab detection
+      const mkPopupSwEnv = ({ spawnChildTab }) => {
+        const origOpen = () => null;
+        const mainWin = { open: origOpen, location: { href: "https://hiringcafe.com/job/daisy" } };
+        const mainCtx = vm.createContext({ window: mainWin, URL, setTimeout, clearTimeout, Array, String });
+        let tabsList = [
+          { id: 10, windowId: 1, index: 0, title: "Daisy", url: "https://hiringcafe.com/job/daisy", active: true, pinned: false, status: "complete", groupId: -1 },
+        ];
+        const sw = {
+          console, setTimeout, clearTimeout, Date, URL, Promise, Map, Set, RegExp, Array, Object, Number, String, Boolean, Math,
+          module: { exports: {} },
+          require: (p) => {
+            if (p.includes("dom_extractor")) return { extractTabMarkdownReadOnly };
+            if (p.includes("tab_actions")) return { checkSpaDomReadyInFrame, clickElementByRefInFrame, installClickPopupTrackerInMainWorld, drainClickPopupTrackerInMainWorld, hoverElementByRefInFrame, scrollTabViewportInFrame, renderSetOfMarkOverlayInFrame, removeSetOfMarkOverlayInFrame };
+            if (p.includes("form_filler")) return { fillFormFieldsInFrame, triggerDeferredSearchEnterInFrame };
+            return {};
+          },
+          chrome: {
+            tabs: {
+              query: async () => tabsList.map((t) => ({ ...t })),
+              get: async (id) => tabsList.find((t) => t.id === id),
+            },
+            tabGroups: { query: async () => [] },
+            scripting: {
+              executeScript: async ({ func, world }) => {
+                const fnName = func && func.name;
+                if (world === "MAIN" && fnName === "installClickPopupTrackerInMainWorld") {
+                  return [{ result: vm.runInContext(`(${installClickPopupTrackerInMainWorld.toString()})()`, mainCtx) }];
+                }
+                if (world === "MAIN" && fnName === "drainClickPopupTrackerInMainWorld") {
+                  return [{ result: vm.runInContext(`(${drainClickPopupTrackerInMainWorld.toString()})()`, mainCtx) }];
+                }
+                if (fnName === "clickElementByRefInFrame") {
+                  mainWin.open("https://jobs.ashbyhq.com/daisy/abc", "_blank");
+                  if (spawnChildTab) {
+                    tabsList.push({ id: 99, windowId: 1, index: 1, openerTabId: 10, title: "Ashby", url: "https://jobs.ashbyhq.com/daisy/abc", active: false, pinned: false, status: "complete", groupId: -1 });
+                  }
+                  return [{ frameId: 0, result: { found: true, ref: "f0_2", status: "clicked", tag: "button", label: "Apply directly on employer's site" } }];
+                }
+                if (fnName === "extractTabMarkdownReadOnly") {
+                  return [{ frameId: 0, result: { title: "Daisy", url: "https://hiringcafe.com/job/daisy", markdown: "# Daisy", char_count: 7, truncated: false, is_subframe: false } }];
+                }
+                return [{ result: { ready: true, reason: "dom_ready" } }];
+              },
+            },
+          },
+        };
+        vm.runInNewContext(fs.readFileSync(bgPath, "utf8"), sw);
+        return { sw, mainWin, origOpen };
+      };
+
+      const blockedEnv = mkPopupSwEnv({ spawnChildTab: false });
+      const blockedOut = await blockedEnv.sw.handleReadTabs({ tab_ids: [10], include_refs: true, click_ref: "f0_2" });
+      if (
+        blockedOut.tabs[0].click_outcome.popup_blocked_url !== "https://jobs.ashbyhq.com/daisy/abc" ||
+        blockedEnv.mainWin.open !== blockedEnv.origOpen
+      ) {
+        throw new Error(`Test 33d blocked popup capture/restore failed: ${JSON.stringify(blockedOut.tabs[0].click_outcome)}`);
+      }
+
+      const childEnv = mkPopupSwEnv({ spawnChildTab: true });
+      const childOut = await childEnv.sw.handleReadTabs({ tab_ids: [10], include_refs: true, click_ref: "f0_2" });
+      if (
+        childOut.tabs[0].click_outcome.opened_tab_id !== 99 ||
+        childOut.tabs[0].click_outcome.opened_url !== "https://jobs.ashbyhq.com/daisy/abc" ||
+        childEnv.mainWin.open !== childEnv.origOpen
+      ) {
+        throw new Error(`Test 33d child tab detection failed: ${JSON.stringify(childOut.tabs[0].click_outcome)}`);
+      }
+
+      global.document = origDoc33;
     }
 
     global.window.location.href = origHref;
