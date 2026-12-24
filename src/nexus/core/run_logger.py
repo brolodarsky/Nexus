@@ -29,6 +29,7 @@ from nexus.core.chats_db import (
 )
 from nexus.core.cost import calculate_cache_savings, calculate_token_cost
 from nexus.core.trace import trace_bus
+from nexus.shared_tools.browser_audit import summarize_browser_events
 
 
 # ── Live Incremental SQLite Subscriber ───────────────────────────────────────
@@ -266,6 +267,10 @@ def log_run(
         if total_reasoning_tokens > 0:
             token_usage_summary["reasoning_tokens"] = total_reasoning_tokens
         merged_metadata["token_usage"] = token_usage_summary
+
+    browser_summary = summarize_browser_events(events_list)
+    if browser_summary is not None:
+        merged_metadata["browser_summary"] = browser_summary
 
     effective_source = source or str(
         merged_metadata.get("source")

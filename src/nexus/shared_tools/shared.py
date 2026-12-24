@@ -2567,6 +2567,8 @@ def list_browser_tabs(
 # - hover_ref: Optional `ref` handle from `include_refs=True` to hover (triggering JS flyout submenus/tooltips) before clicking/reading
 # - click_ref: Optional non-destructive or safe `<form method="get">` filter `ref` handle from `include_refs=True` to click before reading
 # - save_media: Set True to save visible thread/modal/primary images and read-only PDF/blob documents locally
+# - capture_screenshot: Set True to capture a downscaled JPEG viewport screenshot (brief focus-and-restore)
+# - annotate_refs: Set True alongside capture_screenshot + include_refs to overlay Set-of-Mark `[ref]` badges
 # - selector: Optional CSS selector scoping DOM extraction to matching elements
 # - text_filter: Optional case-insensitive Markdown heading or text slice filter applied before truncation
 # - profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` or fans out when omitted)
@@ -2584,33 +2586,41 @@ def read_browser_tabs(
     hover_ref: Optional[str] = None,
     click_ref: Optional[str] = None,
     save_media: bool = False,
+    capture_screenshot: bool = False,
+    annotate_refs: bool = True,
     selector: Optional[str] = None,
     text_filter: Optional[str] = None,
     profile: Optional[str] = None,
 ) -> str:
-    """Read live Chrome tabs concurrently to `cache://tab/<slug>` with optional slicing, nav, scroll, hover/click, and media capture.
-
-    Open sibling URLs together via `open_browser_tabs`, then read all `tab_ids` in one call.
+    """Read live Chrome tabs concurrently to `cache://tab/<slug>` with optional slicing, refs, nav, scroll, click, media, or screenshot.
 
     Args:
-        tab_ids: Chrome `tab_id` ints to read concurrently.
-        group_name: Tab Group title filter.
-        query: Title/URL substring filter.
+        tab_ids: Tab IDs to read in parallel.
+        group_name: Tab Group filter.
+        query: Title/URL filter.
         active_only: Focused tab only.
-        max_chars: Max Markdown chars per tab (default: 35000).
-        include_refs: Stamp `ref` handles on form/SPA nav/expand controls & GET filter submits (blocks destructive actions).
-        navigate_url: HTTP(S) URL to open in a single tab first.
-        scroll_direction: `up`, `down`, `top`, or `bottom`.
-        scroll_passes: Scroll passes (`0-10`).
-        hover_ref: `ref` to hover for JS flyouts/tooltips.
-        click_ref: Non-destructive or safe GET `ref` to click first.
-        save_media: Save thread/modal/primary images & PDFs to `logs/browser_media/`.
-        selector: CSS selector to scope DOM extraction.
-        text_filter: Heading/text slice before truncation.
-        profile: Chrome profile label or `profile_id`.
+        max_chars: Max Markdown chars/tab (default 35000).
+        include_refs: Stamp `[ref]` handles (blocks destructive actions).
+        navigate_url: Navigate single tab first.
+        scroll_direction: `up|down|top|bottom`.
+        scroll_passes: Passes (`0-10`).
+        hover_ref: Hover `ref` for JS flyouts.
+        click_ref: Click non-destructive/GET `ref`.
+        save_media: Save images/PDFs to `logs/browser_media/`.
+        capture_screenshot: Capture JPEG viewport screenshot.
+        annotate_refs: Paint `[ref]` Set-of-Mark badges.
+        selector: CSS scope selector.
+        text_filter: Heading/text slice.
+        profile: Chrome profile label/ID.
     """
+    import time
+    from nexus.shared_tools.browser_audit import (
+        build_read_tabs_audit,
+        record_browser_audit_for_output,
+    )
     from nexus.shared_tools.browser_bridge import format_tab_reads_as_markdown, read_tabs
 
+    t0 = time.perf_counter()
     extra_kwargs: Dict[str, Any] = {}
     if navigate_url is not None:
         extra_kwargs["navigate_url"] = navigate_url
@@ -2624,6 +2634,9 @@ def read_browser_tabs(
         extra_kwargs["click_ref"] = click_ref
     if save_media:
         extra_kwargs["save_media"] = True
+    if capture_screenshot:
+        extra_kwargs["capture_screenshot"] = True
+        extra_kwargs["annotate_refs"] = bool(annotate_refs)
     if selector is not None:
         extra_kwargs["selector"] = selector
     if text_filter is not None:
@@ -2640,7 +2653,27 @@ def read_browser_tabs(
         include_refs=include_refs,
         **extra_kwargs,
     )
-    return format_tab_reads_as_markdown(result)
+    formatted = format_tab_reads_as_markdown(result)
+    record_browser_audit_for_output(
+        "read_browser_tabs",
+        formatted,
+        build_read_tabs_audit(
+            result,
+            source="direct_tool",
+            request_args={
+                "tab_ids": tab_ids,
+                "click_ref": click_ref,
+                "hover_ref": hover_ref,
+                "scroll_direction": scroll_direction,
+                "scroll_passes": scroll_passes,
+                "navigate_url": navigate_url,
+                "selector": selector,
+                "text_filter": text_filter,
+            },
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+        ),
+    )
+    return formatted
 
 
 # Signature breakdown for open_browser_tabs:
@@ -2657,19 +2690,23 @@ def open_browser_tabs(
     activate_first: bool = False,
     profile: Optional[str] = None,
 ) -> str:
-    """Open 1–10 `http(s)` URLs in Chrome tabs, optionally grouped into a Chrome Tab Group.
-
-    Batch sibling URLs in one call and pass all returned `tab_id`s together to `read_browser_tabs(tab_ids=[...])` + `close_browser_tabs(tab_ids=[...])` instead of sequential `navigate_url` loops.
+    """Open 1–10 `http(s)` URLs in Chrome tabs (optionally grouped) for batch `read_browser_tabs`/`close_browser_tabs`.
 
     Args:
-        urls: 1–10 `http://` or `https://` URLs.
-        group_name: Optional Chrome Tab Group title.
-        group_color: Group color (`blue`, `grey`, `red`, `yellow`, `green`, `pink`, `purple`, `cyan`, `orange`).
-        activate_first: Focus the first opened tab (default: False).
-        profile: Optional Chrome profile label or `profile_id` to open tabs in.
+        urls: 1–10 `http(s)` URLs.
+        group_name: Optional Tab Group title.
+        group_color: `blue|grey|red|yellow|green|pink|purple|cyan|orange`.
+        activate_first: Focus first opened tab.
+        profile: Chrome profile label/ID.
     """
+    import time
+    from nexus.shared_tools.browser_audit import (
+        build_open_tabs_audit,
+        record_browser_audit_for_output,
+    )
     from nexus.shared_tools.browser_bridge import format_open_tabs_as_markdown, open_tabs
 
+    t0 = time.perf_counter()
     extra_kwargs: Dict[str, Any] = {}
     if isinstance(profile, str) and profile.strip():
         extra_kwargs["profile"] = profile.strip()
@@ -2680,7 +2717,19 @@ def open_browser_tabs(
         activate_first=activate_first,
         **extra_kwargs,
     )
-    return format_open_tabs_as_markdown(result)
+    formatted = format_open_tabs_as_markdown(result)
+    record_browser_audit_for_output(
+        "open_browser_tabs",
+        formatted,
+        build_open_tabs_audit(
+            result,
+            source="direct_tool",
+            urls=urls,
+            group_name=group_name,
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+        ),
+    )
+    return formatted
 
 
 # Signature breakdown for close_browser_tabs:
@@ -2693,22 +2742,37 @@ def close_browser_tabs(
     allow_pinned: bool = False,
     profile: Optional[str] = None,
 ) -> str:
-    """Close 1–20 explicit Chrome tabs by `tab_id` in one batch (skips pinned tabs unless `allow_pinned=True`).
-
-    Clean up temporary multi-tab fan-out batches in a single call after reading.
+    """Close 1–20 explicit Chrome tabs by `tab_id` (skips pinned unless `allow_pinned=True`).
 
     Args:
-        tab_ids: 1–20 integer Chrome `tab_id` handles to close.
-        allow_pinned: Set True to also close pinned tabs (default: False).
-        profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
+        tab_ids: 1–20 integer `tab_id` handles.
+        allow_pinned: Also close pinned tabs.
+        profile: Chrome profile label/ID.
     """
+    import time
+    from nexus.shared_tools.browser_audit import (
+        build_close_tabs_audit,
+        record_browser_audit_for_output,
+    )
     from nexus.shared_tools.browser_bridge import close_tabs, format_close_tabs_as_markdown
 
+    t0 = time.perf_counter()
     extra_kwargs: Dict[str, Any] = {}
     if isinstance(profile, str) and profile.strip():
         extra_kwargs["profile"] = profile.strip()
     result = close_tabs(tab_ids=tab_ids, allow_pinned=allow_pinned, **extra_kwargs)
-    return format_close_tabs_as_markdown(result)
+    formatted = format_close_tabs_as_markdown(result)
+    record_browser_audit_for_output(
+        "close_browser_tabs",
+        formatted,
+        build_close_tabs_audit(
+            result,
+            source="direct_tool",
+            tab_ids=tab_ids,
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+        ),
+    )
+    return formatted
 
 
 # Signature breakdown for fill_browser_form:
@@ -2723,26 +2787,87 @@ def fill_browser_form(
     submit_search: bool = False,
     profile: Optional[str] = None,
 ) -> str:
-    """Draft-fill visible form fields in a Chrome tab using `ref` handles from `read_browser_tabs(..., include_refs=True)`.
-
-    Highlights filled controls for human review; never auto-submits POST/mutating forms or fills passwords/payment/SSN fields.
-    Pass `submit_search=True` only to trigger idempotent client-side search/filter inputs (`type="search"`, `role="searchbox"`, or search/filter placeholder without mutating submit handlers).
+    """Draft-fill form controls by `[ref]` (never submits POST/mutating forms or fills passwords/payment/SSN).
 
     Args:
         tab_id: Target Chrome `tab_id`.
-        fields: Map of element `ref` handles (e.g. `{"f0_1": "Jane Doe"}`) to draft values.
-        submit_search: Opt-in safe client-side Enter trigger for search/filter inputs only (default: False).
-        profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
+        fields: `{ref: value}` map (e.g. `{"f0_1": "Jane"}`).
+        submit_search: Safe Enter trigger for search/filter boxes only.
+        profile: Chrome profile label/ID.
     """
+    import time
+    from nexus.shared_tools.browser_audit import (
+        build_fill_form_audit,
+        record_browser_audit_for_output,
+    )
     from nexus.shared_tools.browser_bridge import fill_form, format_fill_form_as_markdown
 
+    t0 = time.perf_counter()
     extra_kwargs: Dict[str, Any] = {}
     if submit_search:
         extra_kwargs["submit_search"] = True
     if isinstance(profile, str) and profile.strip():
         extra_kwargs["profile"] = profile.strip()
     result = fill_form(tab_id=tab_id, fields=fields, **extra_kwargs)
-    return format_fill_form_as_markdown(result)
+    formatted = format_fill_form_as_markdown(result)
+    record_browser_audit_for_output(
+        "fill_browser_form",
+        formatted,
+        build_fill_form_audit(
+            result,
+            source="direct_tool",
+            requested_fields=fields,
+            submit_search=bool(submit_search),
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+        ),
+    )
+    return formatted
+
+
+# Signature breakdown for run_browser_task:
+# - goal: Self-contained browser objective for the sandboxed cheap-model relay worker.
+# - tab_ids / start_urls / group_name / profile: Explicit sandbox scoping (never touches unrelated background tabs).
+# - model_tier: Clamped strictly to `"low"` (default) or `"ultralow"`.
+# - visual_mode: `"auto"` (SoM screenshot on first visit & ambiguity), `"always"`, or `"off"`.
+# - max_relays / steps_per_relay: Bounded relay rotation caps (defaults 3 × 6).
+@tool
+def run_browser_task(
+    goal: str,
+    tab_ids: Optional[List[int]] = None,
+    start_urls: Optional[List[str]] = None,
+    group_name: Optional[str] = None,
+    profile: Optional[str] = None,
+    model_tier: Literal["low", "ultralow"] = "low",
+    visual_mode: Literal["auto", "always", "off"] = "auto",
+    max_relays: int = 3,
+    steps_per_relay: int = 6,
+) -> str:
+    """Delegate multi-step browsing, layout exploration, or form drafting to a sandboxed cheap-model visual relay worker.
+
+    Args:
+        goal: Clear objective and data/fields to collect or draft.
+        tab_ids: Scoped existing `tab_id`s.
+        start_urls: Optional HTTP(S) URLs to open in a grouped sandbox.
+        group_name: Tab Group filter/name.
+        profile: Chrome profile label/ID.
+        model_tier: `"low"` or `"ultralow"`.
+        visual_mode: `"auto"`, `"always"`, or `"off"`.
+        max_relays: Relay legs (`1-5`, default 3).
+        steps_per_relay: Steps/leg (`2-12`, default 6).
+    """
+    from nexus.agent.browser_worker import execute_browser_task
+
+    return execute_browser_task(
+        goal=goal,
+        tab_ids=tab_ids,
+        start_urls=start_urls,
+        group_name=group_name,
+        profile=profile,
+        model_tier=model_tier,
+        visual_mode=visual_mode,
+        max_relays=max_relays,
+        steps_per_relay=steps_per_relay,
+    )
 
 
 # Signature breakdown for read_webpage:
@@ -3102,16 +3227,16 @@ def spawn_conversation(
     target_section: Optional[str] = None,
     cache_keys: Optional[List[str]] = None,
 ) -> str:
-    """Seed a new isolated conversation thread ("seed & wait") without firing an LLM turn.
+    """Seed a new isolated "seed & wait" thread without firing an LLM turn (attaches `cache_keys` / cited `cache://` keys).
 
-    Stage already-known Vault state updates (CRM, Missions, Tasks) in the current turn rather than deferring them into `context_brief`; attaches only captures passed via `cache_keys` or referenced via `cache://...` in `context_brief`, and validates `[[Wiki-Links]]` / filenames.
+    Stage already-known Vault edits in the current turn instead of deferring them into `context_brief`.
 
     Args:
-        title: Concise conversation title.
-        context_brief: Self-contained Markdown handoff brief (IDs, verified paths, `cache://` keys, goals).
-        nest_under_current: Nest as child branch under current thread (True) or standalone root (False).
-        target_section: Optional Vault folder whose live file tree is appended to the seeded brief.
-        cache_keys: Optional list of `cache://...` keys or cached URLs to attach to this thread.
+        title: Concise thread title.
+        context_brief: Self-contained Markdown handoff brief.
+        nest_under_current: Nest under current thread (True) or root (False).
+        target_section: Optional Vault folder snapshot to append.
+        cache_keys: Optional `cache://...` keys or cached URLs to attach.
     """
     from nexus.core.chat_branching import spawn_seeded_conversation
     from nexus.core.conversation_cache import get_active_conversation_id

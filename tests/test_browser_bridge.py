@@ -45,6 +45,7 @@ def test_browser_tools_registered_in_mcp_server() -> None:
         "open_browser_tabs",
         "close_browser_tabs",
         "fill_browser_form",
+        "run_browser_task",
     } <= mcp_names
 
 
@@ -56,6 +57,7 @@ def test_browser_tools_bound_in_core_tools() -> None:
     assert "open_browser_tabs" in tool_names
     assert "close_browser_tabs" in tool_names
     assert "fill_browser_form" in tool_names
+    assert "run_browser_task" in tool_names
     assert "get_directory_structure" in tool_names
     assert "get_vault_structure" not in tool_names
 
@@ -696,7 +698,7 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
     """Verify v1.4.3 `navigate_url`/`scroll_direction` validation, `save_media` disk staging, and cache state deltas."""
     import base64
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.4"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.0"
 
     # Local parameter validation rejects unsafe navigate_url, invalid scroll_direction, and out-of-range scroll_passes
     bad_nav = browser_bridge.read_tabs(tab_ids=[1], navigate_url="javascript:alert(1)")
@@ -745,8 +747,8 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
             ]
         return {
             "ok": True,
-            "bridge_version": "1.7.4",
-            "data": {"bridge_version": "1.7.4", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_entry]},
+            "bridge_version": "1.8.0",
+            "data": {"bridge_version": "1.8.0", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_entry]},
         }
 
     # 1. Initial read with save_media=True -> stages PNG on disk, strips base64_data, sets cache_delta='initial'
@@ -1904,7 +1906,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import shared
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.4"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.0"
 
     # 1. PDF staging writes `.pdf` under BROWSER_MEDIA_DIR and rejects oversized blobs
     media_root = tmp_path / "browser_media"
@@ -1947,7 +1949,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     assert tab_pdf["saved_media"][0]["kind"] == "document"
 
     md_pdf = browser_bridge.format_tab_reads_as_markdown(
-        {"ok": True, "bridge_version": "1.7.4", "data": {"bridge_version": "1.7.4", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_pdf]}}
+        {"ok": True, "bridge_version": "1.8.0", "data": {"bridge_version": "1.8.0", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_pdf]}}
     )
     assert "Embedded Documents:** 1 viewer/document URL(s) surfaced" in md_pdf
     assert "Media Capture Notes:** `media_2`: CORS blocked" in md_pdf
@@ -1956,9 +1958,9 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     # 2. `fill_form` / `fill_browser_form` omit `submit_search` by default and forward when True
     fake_fill_resp = {
         "ok": True,
-        "bridge_version": "1.7.4",
+        "bridge_version": "1.8.0",
         "data": {
-            "bridge_version": "1.7.4",
+            "bridge_version": "1.8.0",
             "tab_id": 88,
             "title": "Documents",
             "url": "https://www.buildinglink.com/documents-dashboard/resident",
@@ -2004,25 +2006,25 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     assert captured["params"]["submit_search"] is True
 
 
-def test_v174_version_sync_and_hydration_outcome_compat() -> None:
-    """Verify v1.7.4 version alignment across Python, manifest.json, and background.js plus hydration_outcome tolerance."""
+def test_v180_version_sync_and_hydration_outcome_compat() -> None:
+    """Verify v1.8.0 version alignment across Python, manifest.json, and background.js plus hydration_outcome tolerance."""
     import re
     from pathlib import Path
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.7.4"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.0"
     ext_dir = Path(browser_bridge.EXTENSION_DIR)
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.7.4"
+    assert manifest["version"] == "1.8.0"
     bg_src = (ext_dir / "background.js").read_text(encoding="utf-8")
     m_ver = re.search(r'const\s+BRIDGE_VERSION\s*=\s*"([^"]+)"', bg_src)
-    assert m_ver is not None and m_ver.group(1) == "1.7.4"
+    assert m_ver is not None and m_ver.group(1) == "1.8.0"
 
     # Formatter must tolerate optional `hydration_outcome` metadata cleanly without drift banners
     sample = {
         "ok": True,
-        "bridge_version": "1.7.4",
+        "bridge_version": "1.8.0",
         "data": {
-            "bridge_version": "1.7.4",
+            "bridge_version": "1.8.0",
             "requested_count": 1,
             "succeeded_count": 1,
             "tabs": [
@@ -2051,3 +2053,97 @@ def test_v174_version_sync_and_hydration_outcome_compat() -> None:
     md = browser_bridge.format_tab_reads_as_markdown(sample)
     assert "Stale Chrome Extension Detected" not in md
     assert "AI Engineer — Acme" in md
+
+
+def test_v180_som_screenshot_downscaling_layout_formatting_and_api_forwarding(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Pillow downscaling, base64 stripping, API forwarding, and Markdown layout/ref-map formatting."""
+    import base64
+    import io
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from PIL import Image
+
+    from nexus.api.routers import browser as browser_router
+    from nexus.api.security import verify_api_token
+
+    media_root = tmp_path / "browser_media"
+    monkeypatch.setattr(browser_bridge, "BROWSER_MEDIA_DIR", media_root)
+
+    # Create oversized 2400x1600 JPEG -> expect downscale to 1440x960
+    img = Image.new("RGB", (2400, 1600), color="navy")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=85)
+    raw_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    fake_resp = {
+        "ok": True,
+        "bridge_version": "1.8.0",
+        "data": {
+            "bridge_version": "1.8.0",
+            "requested_count": 1,
+            "succeeded_count": 1,
+            "tabs": [
+                {
+                    "tab_id": 55,
+                    "title": "Claims Portal",
+                    "url": "https://portal.example.com/claims",
+                    "ok": True,
+                    "char_count": 120,
+                    "truncated": False,
+                    "markdown": "- **Policy ID:** 98412-A",
+                    "form_stats": {"total": 2, "filled": 1, "empty_required": 0, "collapsed_disclosures": 3},
+                    "layout_info": {
+                        "annotated_count": 5,
+                        "total_refs": 9,
+                        "in_viewport_refs": 5,
+                        "above_fold_refs": 1,
+                        "below_fold_refs": 3,
+                        "viewport_width": 1280,
+                        "viewport_height": 800,
+                        "pages_tall": 2.4,
+                        "layout_archetype": "split-pane (left-sidebar + main)",
+                        "regions": [{"kind": "left-sidebar"}, {"kind": "main"}],
+                    },
+                    "screenshot_base64": raw_b64,
+                    "screenshot_mime": "image/jpeg",
+                }
+            ],
+        },
+    }
+    with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", return_value=fake_resp) as mock_disp:
+        out = browser_bridge.read_tabs(tab_ids=[55], include_refs=True, capture_screenshot=True, annotate_refs=True)
+        assert mock_disp.call_args.kwargs["params"]["capture_screenshot"] is True
+        assert mock_disp.call_args.kwargs["params"]["annotate_refs"] is True
+
+    tab = out["data"]["tabs"][0]
+    assert "screenshot_base64" not in tab
+    assert tab["screenshot"]["width"] == 1440
+    assert tab["screenshot"]["height"] == 960
+    assert tab["screenshot"]["annotated_count"] == 5
+
+    md = browser_bridge.format_tab_reads_as_markdown(out)
+    assert "Collapsed sections: 3" in md
+    assert "**Layout:** split-pane (left-sidebar + main) (1280×800px, ~2.4× viewport tall | regions: left-sidebar, main)" in md
+    assert "**Ref Map:** 5 badged in viewport | 3 below fold | 1 above fold" in md
+    assert "**Annotated Screenshot:**" in md
+
+    # Verify FastAPI POST /api/browser/read forwards capture_screenshot & annotate_refs
+    app = FastAPI()
+    app.include_router(browser_router.router, prefix="/api/browser")
+    app.dependency_overrides[verify_api_token] = lambda: None
+    captured: Dict[str, Any] = {}
+
+    async def fake_send_command(action: str, params: Dict[str, Any], timeout: float = 15.0, profile: Any = None) -> Dict[str, Any]:
+        captured["action"] = action
+        captured["params"] = params
+        return {"requested_count": 1, "succeeded_count": 1, "tabs": []}
+
+    monkeypatch.setattr(browser_router.bridge_manager, "send_command", fake_send_command)
+    client = TestClient(app)
+    resp = client.post("/api/browser/read", json={"tab_ids": [55], "include_refs": True, "capture_screenshot": True, "annotate_refs": False})
+    assert resp.status_code == 200
+    assert captured["action"] == "read_tabs"
+    assert captured["params"]["capture_screenshot"] is True
+    assert captured["params"]["annotate_refs"] is False

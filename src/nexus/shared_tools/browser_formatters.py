@@ -292,10 +292,13 @@ def format_tab_reads_as_markdown(
                 state_parts.append("Page: ⚠️ 404/Error")
             elif page_status == "ok":
                 state_parts.append("Page: OK")
-            if isinstance(form_stats, dict) and form_stats.get("total", 0) > 0:
-                state_parts.append(
-                    f"Forms: {form_stats.get('filled', 0)} filled, {form_stats.get('empty_required', 0)} empty required"
-                )
+            if isinstance(form_stats, dict) and (form_stats.get("total", 0) > 0 or form_stats.get("collapsed_disclosures", 0) > 0):
+                if form_stats.get("total", 0) > 0:
+                    state_parts.append(
+                        f"Forms: {form_stats.get('filled', 0)} filled, {form_stats.get('empty_required', 0)} empty required"
+                    )
+                if form_stats.get("collapsed_disclosures", 0) > 0:
+                    state_parts.append(f"Collapsed sections: {form_stats['collapsed_disclosures']}")
             if state_parts:
                 meta_lines.append(f"- **State:** {' | '.join(state_parts)}\n")
 
@@ -372,6 +375,36 @@ def format_tab_reads_as_markdown(
             meta_lines.append(
                 f"- **Embedded Documents:** {len(embedded_docs)} viewer/document URL(s) surfaced\n"
             )
+
+        # Render 2D spatial layout landmark summary, fold ref counts, and Set-of-Mark screenshot path
+        layout_info = t.get("layout_info")
+        if isinstance(layout_info, dict):
+            raw_regions = layout_info.get("regions") if isinstance(layout_info.get("regions"), list) else []
+            region_kinds = []
+            for reg in raw_regions:
+                if isinstance(reg, dict) and reg.get("kind") and reg["kind"] not in region_kinds:
+                    region_kinds.append(str(reg["kind"]))
+            regions_part = f" | regions: {', '.join(region_kinds)}" if region_kinds else ""
+            meta_lines.append(
+                f"- **Layout:** {layout_info.get('layout_archetype', 'unknown')} "
+                f"({layout_info.get('viewport_width', '?')}×{layout_info.get('viewport_height', '?')}px, "
+                f"~{layout_info.get('pages_tall', 1)}× viewport tall{regions_part})\n"
+            )
+            if layout_info.get("total_refs", 0) > 0:
+                meta_lines.append(
+                    f"- **Ref Map:** {layout_info.get('annotated_count', 0)} badged in viewport | "
+                    f"{layout_info.get('below_fold_refs', 0)} below fold | "
+                    f"{layout_info.get('above_fold_refs', 0)} above fold\n"
+                )
+
+        shot = t.get("screenshot")
+        if isinstance(shot, dict) and shot.get("path"):
+            meta_lines.append(
+                f"- **Annotated Screenshot:** `{shot.get('path')}` "
+                f"({shot.get('width', '?')}×{shot.get('height', '?')}, {shot.get('bytes', 0):,} bytes)\n"
+            )
+        elif t.get("screenshot_error"):
+            meta_lines.append(f"- **Screenshot Note:** ⚠️ {t.get('screenshot_error')}\n")
 
         char_count = t.get("char_count", 0)
         unfiltered = t.get("unfiltered_char_count")

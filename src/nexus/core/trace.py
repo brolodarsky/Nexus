@@ -363,11 +363,18 @@ class AgentTracer:
             payload["call_id"] = call_id
         self._emit("tool_call", f"Calling tool: {tool_name}{args_str}", payload)
 
-    def tool_result(self, tool_name: str, result: str = "", call_id: Optional[str] = None):
+    def tool_result(
+        self,
+        tool_name: str,
+        result: str = "",
+        call_id: Optional[str] = None,
+        metadata: Optional[dict[str, Any]] = None,
+    ):
         """
         Traces the return value from a completed tool execution.
         Preserves the 100% untruncated structured payload in `data["result"]` for the DAG/Graph viewer,
-        while formatting a bounded summary string in `message` and terminal output to prevent multi-megabyte string duplication.
+        optionally attaches extra structured metadata (e.g. `browser_audit`) without clobbering core keys,
+        and formats a bounded summary string in `message` and terminal output to prevent multi-megabyte string duplication.
         """
         # Bounded terminal output prevents multi-hundred-kilobyte file dumps from choking stdout / console buffers
         tok_est = approx_token_count(len(result))
@@ -378,6 +385,11 @@ class AgentTracer:
         payload: dict[str, Any] = {"tool": tool_name, "result": result}
         if call_id:
             payload["call_id"] = call_id
+        if isinstance(metadata, dict):
+            # Never allow extra metadata keys to overwrite canonical `tool`, `result`, or `call_id` fields
+            for key, value in metadata.items():
+                if key not in ("tool", "result", "call_id"):
+                    payload[key] = value
         # Bounded summary message: prevents storing the exact same multi-hundred KB payload twice in the same JSON event
         summary_msg = (
             f"{tool_name} → ({len(result):,} chars output · ~{tok_est:,} tok)"

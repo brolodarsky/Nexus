@@ -59,6 +59,7 @@ from nexus.core.trace import (
     reset_trace_thread_id,
     set_trace_thread_id,
 )
+from nexus.shared_tools.browser_audit import pop_browser_audit_for_output
 from nexus.shared_tools.shared import (
     hydrate_subagent_context_files,
     reset_prehydrated_subagent_digests,
@@ -660,7 +661,13 @@ def spawn_subagent(
                 if getattr(t_msg, "status", None) == "error":
                     local_tracer.tool_error(t_name, t_content, call_id=t_call_id)
                 else:
-                    local_tracer.tool_result(t_name, t_content, call_id=t_call_id)
+                    b_audit = pop_browser_audit_for_output(t_name, t_content)
+                    local_tracer.tool_result(
+                        t_name,
+                        t_content,
+                        call_id=t_call_id,
+                        metadata={"browser_audit": b_audit} if b_audit else None,
+                    )
                 sub_messages.append(t_msg)
 
             # Soft-landing warning: notify once at `max_turns - 2` or 80% uncached budget by appending ONLY to the

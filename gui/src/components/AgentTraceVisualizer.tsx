@@ -6,10 +6,13 @@ import {
   getMessageTrace,
   getTraceBlobContent,
   getTraceBlobsBatch,
+  resolveImageUrl,
   type ContextManifestEntry,
   type ContextSummary,
 } from "@/lib/api/agents";
 import MarkdownMessage from "@/components/MarkdownMessage";
+import { BrowserScreenshotLightbox } from "@/components/BrowserAuditReplay";
+import { extractBrowserAuditStep, getBrowserActionMeta } from "@/lib/browserAudit";
 import { buildToolCallPairMap, type ToolCallPairInfo } from "@/lib/traceToolPairing";
 import { copyTextToClipboard } from "@/lib/clipboard";
 
@@ -618,6 +621,7 @@ function TraceStepCard({
   const [isOpen, setIsOpen] = useState(false);
   // copiedBadge: transient "Copied" state for compact `llm:` and `evt:` step chips
   const [copiedBadge, setCopiedBadge] = useState<"llm" | "event" | null>(null);
+  const [zoomedBrowserImage, setZoomedBrowserImage] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -699,6 +703,11 @@ function TraceStepCard({
       ? data.llm_call_id.trim()
       : null;
   const shortLlmCallId = llmCallId ? llmCallId.replace(/^llm_/i, "") : null;
+  const browserAuditStep = useMemo(
+    () => extractBrowserAuditStep(evt, index, [evt]),
+    [evt, index]
+  );
+  const browserAudit = browserAuditStep?.audit ?? null;
 
   // Extract legacy arguments string from message if structured data.args is missing in older traces
   const legacyArgsStr = useMemo(() => {
@@ -874,6 +883,35 @@ function TraceStepCard({
             </span>
           )}
 
+          {/* Compact visual browser telemetry pills on browser tool_result/info headers */}
+          {browserAudit && (
+            <span className="inline-flex items-center gap-1 shrink-0">
+              {typeof browserAudit.tab_id === "number" && (
+                <span className="px-1.5 py-0.2 rounded bg-bg-tertiary border border-border-subtle text-text-secondary text-[0.6rem] font-mono">
+                  tab:#{browserAudit.tab_id}
+                </span>
+              )}
+              {browserAudit.screenshot?.url && (
+                <span className="px-1.5 py-0.2 rounded bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 text-[0.6rem] font-mono">
+                  📸 SoM
+                </span>
+              )}
+              {browserAudit.action_status === "blocked" ? (
+                <span className="px-1.5 py-0.2 rounded bg-rose-500/15 border border-rose-500/35 text-rose-300 text-[0.6rem] font-mono">
+                  ⛔ Blocked
+                </span>
+              ) : browserAudit.cache_delta === "changed" ? (
+                <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 text-[0.6rem] font-mono">
+                  🟢 Changed
+                </span>
+              ) : browserAudit.cache_delta === "unchanged" ? (
+                <span className="px-1.5 py-0.2 rounded bg-slate-500/20 border border-slate-500/35 text-slate-300 text-[0.6rem] font-mono">
+                  ⚪ No-Op
+                </span>
+              ) : null}
+            </span>
+          )}
+
           {/* Shared LLM round-trip correlation badge (`llm_call` -> tokens -> `llm_thinking` -> `llm_response`) */}
           {llmCallId && shortLlmCallId && (
             <button
@@ -1034,6 +1072,55 @@ function TraceStepCard({
             </div>
           )}
 
+          {/* Inline Visual Browser Preview (Set-of-Mark screenshot + action/layout summary) */}
+          {browserAudit && (browserAudit.screenshot?.url || browserAudit.layout || browserAudit.fill_outcomes?.length) && (
+            <div className="rounded-lg border border-cyan-500/30 bg-bg-secondary/90 p-2.5 space-y-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap text-[0.65rem] font-mono">
+                <div className="flex items-center gap-1.5">
+                  <span className={`px-1.5 py-0.5 rounded border ${getBrowserActionMeta(browserAudit.action_kind).className}`}>
+                    {getBrowserActionMeta(browserAudit.action_kind).icon} {getBrowserActionMeta(browserAudit.action_kind).label}
+                  </span>
+                  {browserAudit.layout && (
+                    <span className="text-text-muted">
+                      {browserAudit.layout.archetype} · {browserAudit.layout.in_viewport_refs} in view / {browserAudit.layout.below_fold_refs} below
+                    </span>
+                  )}
+                </div>
+                {browserAudit.screenshot?.url && (
+                  <button
+                    type="button"
+                    onClick={() => setZoomedBrowserImage(browserAudit.screenshot!.url)}
+                    className="text-accent-cyan hover:underline cursor-pointer"
+                  >
+                    🔍 Zoom Screenshot
+                  </button>
+                )}
+              </div>
+              {browserAudit.screenshot?.url && (
+                <button
+                  type="button"
+                  onClick={() => setZoomedBrowserImage(browserAudit.screenshot!.url)}
+                  className="block max-w-md rounded-lg overflow-hidden border border-border-subtle hover:border-accent-cyan cursor-zoom-in"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={resolveImageUrl(browserAudit.screenshot.url)}
+                    alt={browserAudit.title || "Set-of-Mark screenshot"}
+                    className="w-full h-auto max-h-64 object-contain bg-black"
+                  />
+                </button>
+              )}
+              {browserAudit.fill_outcomes && browserAudit.fill_outcomes.length > 0 && (
+                <div className="text-[0.65rem] font-mono text-text-secondary">
+                  Drafted fields:{" "}
+                  {browserAudit.fill_outcomes
+                    .map((fo) => `${fo.ref}=${fo.status}${fo.status === "blocked" ? " (redacted)" : ""}`)
+                    .join(", ")}
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Tool Result */}
           {toolResult && (
             <div>
@@ -1108,6 +1195,14 @@ function TraceStepCard({
         <div className="mt-1 text-[0.7rem] font-mono text-text-muted whitespace-pre-wrap break-words line-clamp-2">
           {evt.message}
         </div>
+      )}
+
+      {zoomedBrowserImage && (
+        <BrowserScreenshotLightbox
+          imageUrl={zoomedBrowserImage}
+          caption={browserAudit?.title || browserAudit?.target_label || "Browser Viewport"}
+          onClose={() => setZoomedBrowserImage(null)}
+        />
       )}
     </div>
   );

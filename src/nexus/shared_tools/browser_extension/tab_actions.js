@@ -1304,6 +1304,412 @@ function hoverElementByRefInFrame(refId) {
   };
 }
 
+/**
+ * Self-contained Set-of-Mark (SoM) visual badge overlay & 2D spatial layout analyzer (`v1.8.0`).
+ *
+ * Paints high-contrast `[ref]` pill badges directly over in-viewport `[data-nexus-ref]` controls
+ * (including open Shadow DOM controls) so cheap vision models can map visual layout directly to
+ * deterministic Nexus refs without guessing `(x, y)` coordinates or bypassing DOM safety guards.
+ *
+ * Signature & Parameters:
+ * - `options.annotate` (`boolean`, default `true`): When true, injects `#__nexus_som_overlay__` badges.
+ * - `options.maxBadges` (`number`, default `90`): Upper cap preventing badge clutter on massive feeds.
+ * - Returns `Promise<object>`: Layout archetype, detected landmark regions, fold counts, and visible refs.
+ */
+async function renderSetOfMarkOverlayInFrame(options = {}) {
+  const annotate = options.annotate !== false;
+  const maxBadges = Math.min(150, Math.max(1, Number(options.maxBadges) || 90));
+
+  // Self-contained composed-tree query helper (must remain inline for MV3 `.toString()` injection)
+  const querySelectorAllDeep = (selector, rootNode = document) => {
+    const results = [];
+    const seen = new Set();
+    const visitScope = (scope) => {
+      if (!scope) return;
+      const hasQsa = typeof scope.querySelectorAll === "function";
+      if (hasQsa) {
+        try {
+          for (const match of scope.querySelectorAll(selector)) {
+            if (match && !seen.has(match)) {
+              seen.add(match);
+              results.push(match);
+            }
+          }
+        } catch (_e) {}
+      }
+      const walkChildren = (node) => {
+        if (!node) return;
+        if (!hasQsa && node !== scope && typeof node.matches === "function") {
+          try {
+            if (node.matches(selector) && !seen.has(node)) {
+              seen.add(node);
+              results.push(node);
+            }
+          } catch (_e) {}
+        }
+        if (node.shadowRoot) visitScope(node.shadowRoot);
+        const kids = node.children || node.childNodes;
+        if (kids && kids.length > 0) {
+          for (const child of kids) {
+            if (child && child.nodeType === 1) walkChildren(child);
+          }
+        } else if (node === document) {
+          if (document.documentElement) walkChildren(document.documentElement);
+          else if (document.body) walkChildren(document.body);
+        }
+      };
+      walkChildren(scope);
+    };
+    visitScope(rootNode);
+    return results;
+  };
+
+  const getShadowHost = (el) => {
+    if (!el) return null;
+    if (typeof el.getRootNode === "function") {
+      try {
+        const root = el.getRootNode();
+        if (root && root !== el && root.host && root.host !== el) return root.host;
+      } catch (_e) {}
+    }
+    let curr = el;
+    while (curr) {
+      if (curr.host && curr.host !== curr) return curr.host;
+      if (curr.parentElement && curr.parentElement.host && curr.parentElement.host !== curr) {
+        return curr.parentElement.host;
+      }
+      curr = curr.parentElement || curr.parentNode || null;
+    }
+    return null;
+  };
+
+  const isNodeHidden = (el) => {
+    if (!el) return true;
+    if (el.hasAttribute && (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true")) {
+      return true;
+    }
+    try {
+      if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+        const st = window.getComputedStyle(el);
+        if (st && (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity) === 0)) {
+          return true;
+        }
+      }
+    } catch (_e) {}
+    return false;
+  };
+
+  const getSafeRect = (el) => {
+    if (!el || typeof el.getBoundingClientRect !== "function") return null;
+    try {
+      const r = el.getBoundingClientRect();
+      if (r && (Number(r.width) > 0 || Number(r.height) > 0)) {
+        return {
+          left: Number(r.left || 0),
+          top: Number(r.top || 0),
+          right: Number(r.right !== undefined ? r.right : Number(r.left || 0) + Number(r.width || 0)),
+          bottom: Number(r.bottom !== undefined ? r.bottom : Number(r.top || 0) + Number(r.height || 0)),
+          width: Number(r.width || 0),
+          height: Number(r.height || 0),
+        };
+      }
+    } catch (_e) {}
+    return null;
+  };
+
+  const vw =
+    (typeof window !== "undefined" && Number(window.innerWidth)) ||
+    (document.documentElement && Number(document.documentElement.clientWidth)) ||
+    1280;
+  const vh =
+    (typeof window !== "undefined" && Number(window.innerHeight)) ||
+    (document.documentElement && Number(document.documentElement.clientHeight)) ||
+    800;
+  const scrollEl = document.scrollingElement || document.documentElement || document.body;
+  const sh = Math.max(vh, Number((scrollEl && scrollEl.scrollHeight) || vh));
+  const pagesTall = Math.max(1, Number((sh / Math.max(1, vh)).toFixed(1)));
+
+  // 1. Detect 2D spatial layout regions (modals, header, sidebars, drawers, main content)
+  const regions = [];
+  let hasActiveModal = false;
+  let hasLeftSidebar = false;
+  let hasRightDrawer = false;
+  let mainMultiColumn = false;
+
+  const isInsideAncestorRect = (rect, regionList, kind) =>
+    regionList.some(
+      (reg) =>
+        reg.kind === kind &&
+        rect.left + rect.width / 2 >= reg.x &&
+        rect.left + rect.width / 2 <= reg.x + reg.w &&
+        rect.top + rect.height / 2 >= reg.y &&
+        rect.top + rect.height / 2 <= reg.y + reg.h
+    );
+
+  try {
+    const modals = querySelectorAllDeep('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]', document);
+    for (const m of modals) {
+      if (isNodeHidden(m)) continue;
+      const r = getSafeRect(m);
+      if (r && r.width >= 160 && r.height >= 100 && r.bottom > 0 && r.top < vh) {
+        hasActiveModal = true;
+        regions.push({ kind: "modal", x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+        break;
+      }
+    }
+
+    const headers = querySelectorAllDeep('header, [role="banner"]', document);
+    for (const h of headers) {
+      if (isNodeHidden(h)) continue;
+      const r = getSafeRect(h);
+      if (r && r.width >= 200 && r.height >= 24 && r.height <= vh * 0.25 && r.bottom > 0 && r.top < vh) {
+        regions.push({ kind: "top-bar", x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+        break;
+      }
+    }
+
+    const sides = querySelectorAllDeep('nav, aside, [role="navigation"], [role="complementary"]', document);
+    for (const s of sides) {
+      if (isNodeHidden(s)) continue;
+      const r = getSafeRect(s);
+      if (!r || r.width < 60 || r.height < 24 || r.bottom <= 0 || r.top >= vh) continue;
+      const centerX = r.left + r.width / 2;
+      if (centerX < vw * 0.35 && r.height > vh * 0.3) {
+        if (!hasLeftSidebar) {
+          hasLeftSidebar = true;
+          regions.push({ kind: "left-sidebar", x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+        }
+      } else if (centerX > vw * 0.65 && r.height > vh * 0.3) {
+        if (!hasRightDrawer) {
+          hasRightDrawer = true;
+          regions.push({ kind: "right-drawer", x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+        }
+      } else if (r.height <= vh * 0.25 && !regions.some((reg) => reg.kind === "top-nav")) {
+        regions.push({ kind: "top-nav", x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+      }
+    }
+
+    const mains = querySelectorAllDeep('main, [role="main"]', document);
+    for (const mn of mains) {
+      if (isNodeHidden(mn)) continue;
+      const r = getSafeRect(mn);
+      if (r && r.width >= 200 && r.height >= 80) {
+        regions.push({ kind: "main", x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) });
+        // Detect side-by-side multi-column layouts inside `<main>` (2+ wide horizontally non-overlapping children)
+        const wideChildren = [];
+        const mKids = mn.children || [];
+        for (const kid of mKids) {
+          if (isNodeHidden(kid)) continue;
+          const kr = getSafeRect(kid);
+          if (kr && kr.width >= 180 && kr.height >= 120) wideChildren.push(kr);
+        }
+        if (wideChildren.length >= 2) {
+          for (let i = 0; i < wideChildren.length && !mainMultiColumn; i += 1) {
+            for (let j = i + 1; j < wideChildren.length; j += 1) {
+              const a = wideChildren[i];
+              const b = wideChildren[j];
+              const horizGap = Math.max(b.left - a.right, a.left - b.right);
+              const vertOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+              if (horizGap >= -20 && vertOverlap > 80) {
+                mainMultiColumn = true;
+                break;
+              }
+            }
+          }
+        }
+        break;
+      }
+    }
+  } catch (_e) {}
+
+  let layoutArchetype = "single-column";
+  if (hasActiveModal) {
+    layoutArchetype = "modal-over-page";
+  } else if (hasLeftSidebar && hasRightDrawer) {
+    layoutArchetype = "three-pane (left-sidebar + main + right-drawer)";
+  } else if (hasLeftSidebar) {
+    layoutArchetype = "split-pane (left-sidebar + main)";
+  } else if (hasRightDrawer) {
+    layoutArchetype = "split-pane (main + right-drawer)";
+  } else if (mainMultiColumn) {
+    layoutArchetype = "multi-column";
+  }
+
+  // 2. Collect `[data-nexus-ref]` controls and partition above/in/below viewport fold
+  const refNodes = querySelectorAllDeep("[data-nexus-ref]", document);
+  let aboveFoldCount = 0;
+  let belowFoldCount = 0;
+  const inViewportItems = [];
+
+  for (const el of refNodes) {
+    const refId = el.getAttribute ? el.getAttribute("data-nexus-ref") || "" : "";
+    if (!refId || isNodeHidden(el)) continue;
+
+    let rect = getSafeRect(el);
+    if (!rect || rect.width < 4 || rect.height < 4) {
+      // Shadow-host fallback for custom elements whose inner `<input>` reports a collapsed rect
+      let host = getShadowHost(el);
+      while (host) {
+        const hr = getSafeRect(host);
+        if (hr && hr.width >= 4 && hr.height >= 4) {
+          rect = hr;
+          break;
+        }
+        host = getShadowHost(host);
+      }
+    }
+    if (!rect || rect.width < 4 || rect.height < 4) continue;
+
+    if (rect.bottom <= 0) {
+      aboveFoldCount += 1;
+      continue;
+    }
+    if (rect.top >= vh) {
+      belowFoldCount += 1;
+      continue;
+    }
+    if (rect.right <= 0 || rect.left >= vw) continue;
+
+    const tag = (el.tagName || "").toUpperCase();
+    const role = ((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
+    const ceAttr = el.getAttribute ? el.getAttribute("contenteditable") : null;
+    const isInput =
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      role === "combobox" ||
+      role === "listbox" ||
+      role === "searchbox" ||
+      ceAttr === "true" ||
+      ceAttr === "plaintext-only";
+
+    let zone = "main";
+    if (hasActiveModal && isInsideAncestorRect(rect, regions, "modal")) zone = "modal";
+    else if (isInsideAncestorRect(rect, regions, "left-sidebar")) zone = "left-sidebar";
+    else if (isInsideAncestorRect(rect, regions, "right-drawer")) zone = "right-drawer";
+    else if (isInsideAncestorRect(rect, regions, "top-bar") || isInsideAncestorRect(rect, regions, "top-nav")) zone = "top-bar";
+
+    const isOverlay = zone === "modal" || role === "menuitem" || role === "option";
+    const category = isInput ? "input" : isOverlay ? "overlay" : "action";
+    inViewportItems.push({ ref: refId, rect, zone, category });
+  }
+
+  // 3. Inject non-interactive fixed `#__nexus_som_overlay__` badge layer (capped to `maxBadges`)
+  let annotatedCount = 0;
+  if (annotate && document.body && typeof document.createElement === "function") {
+    const stale = typeof document.getElementById === "function" ? document.getElementById("__nexus_som_overlay__") : null;
+    if (stale && typeof stale.remove === "function") stale.remove();
+
+    const overlay = document.createElement("div");
+    overlay.id = "__nexus_som_overlay__";
+    if (typeof overlay.setAttribute === "function") overlay.setAttribute("data-nexus-som", "true");
+    if (overlay.style) {
+      overlay.style.cssText =
+        "position:fixed;left:0;top:0;width:100vw;height:100vh;pointer-events:none;z-index:2147483647;overflow:hidden;margin:0;padding:0;";
+    }
+
+    const COLOR_MAP = {
+      input: { border: "#2563eb", tint: "rgba(37,99,235,0.10)" },
+      overlay: { border: "#d97706", tint: "rgba(217,119,6,0.10)" },
+      action: { border: "#059669", tint: "rgba(5,150,105,0.10)" },
+    };
+    // Track placed badge rectangles so nearby buttons don't stack identical pill coordinates directly over each other
+    const placedPills = [];
+    const badgesToRender = inViewportItems.slice(0, maxBadges);
+
+    for (const item of badgesToRender) {
+      const palette = COLOR_MAP[item.category] || COLOR_MAP.action;
+      const bx = Math.max(0, Math.round(item.rect.left));
+      const by = Math.max(0, Math.round(item.rect.top));
+      const bw = Math.max(8, Math.min(vw - bx, Math.round(item.rect.width)));
+      const bh = Math.max(8, Math.min(vh - by, Math.round(item.rect.height)));
+
+      const outline = document.createElement("div");
+      if (outline.style) {
+        outline.style.cssText = `position:fixed;left:${bx}px;top:${by}px;width:${bw}px;height:${bh}px;border:2px solid ${palette.border};background:${palette.tint};border-radius:3px;box-sizing:border-box;pointer-events:none;`;
+      }
+      overlay.appendChild(outline);
+
+      const pillW = Math.max(32, item.ref.length * 7 + 8);
+      const pillH = 16;
+      let px = bx;
+      let py = Math.max(0, by - pillH + 2);
+      for (const prev of placedPills) {
+        const overlapX = px < prev.x + prev.w && px + pillW > prev.x;
+        const overlapY = py < prev.y + prev.h && py + pillH > prev.y;
+        if (overlapX && overlapY) {
+          py = Math.min(vh - pillH, py + pillH + 1);
+        }
+      }
+      placedPills.push({ x: px, y: py, w: pillW, h: pillH });
+
+      const pill = document.createElement("span");
+      pill.textContent = item.ref;
+      if (pill.style) {
+        pill.style.cssText = `position:fixed;left:${px}px;top:${py}px;background:${palette.border};color:#ffffff;font:bold 11px/1.2 monospace;padding:1px 4px;border-radius:3px;white-space:nowrap;pointer-events:none;box-shadow:0 1px 2px rgba(0,0,0,0.35);`;
+      }
+      overlay.appendChild(pill);
+      annotatedCount += 1;
+    }
+
+    if (typeof document.body.appendChild === "function") {
+      document.body.appendChild(overlay);
+    }
+
+    // Flush synchronous layout on the newly injected overlay and yield with a pure timer.
+    // Avoid `requestAnimationFrame`: Chromium suspends rAF callbacks indefinitely when a window
+    // is occluded behind another app (e.g. an IDE) or minimized, hanging `executeScript`.
+    if (overlay && typeof overlay.getBoundingClientRect === "function") {
+      try {
+        overlay.getBoundingClientRect();
+      } catch (_layoutErr) {}
+    }
+    await new Promise((resolve) => setTimeout(resolve, 45));
+  }
+
+  return {
+    annotated_count: annotatedCount,
+    total_refs: refNodes.length,
+    in_viewport_refs: inViewportItems.length,
+    above_fold_refs: aboveFoldCount,
+    below_fold_refs: belowFoldCount,
+    viewport_width: Math.round(vw),
+    viewport_height: Math.round(vh),
+    scroll_height: Math.round(sh),
+    pages_tall: pagesTall,
+    layout_archetype: layoutArchetype,
+    regions: regions.slice(0, 8),
+    visible_refs: inViewportItems.slice(0, maxBadges).map((item) => ({
+      ref: item.ref,
+      zone: item.zone,
+      category: item.category,
+    })),
+  };
+}
+
+/**
+ * Self-contained cleanup function removing any injected `#__nexus_som_overlay__` Set-of-Mark badges.
+ */
+function removeSetOfMarkOverlayInFrame() {
+  let removed = 0;
+  try {
+    const byId = typeof document.getElementById === "function" ? document.getElementById("__nexus_som_overlay__") : null;
+    if (byId && typeof byId.remove === "function") {
+      byId.remove();
+      removed += 1;
+    }
+    if (typeof document.querySelectorAll === "function") {
+      for (const el of document.querySelectorAll('[data-nexus-som="true"]')) {
+        if (el && typeof el.remove === "function") {
+          el.remove();
+          removed += 1;
+        }
+      }
+    }
+  } catch (_e) {}
+  return { removed };
+}
+
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     checkSpaDomReadyInFrame,
@@ -1311,5 +1717,7 @@ if (typeof module !== "undefined" && module.exports) {
     hoverElementByRefInFrame,
     scrollTabViewportInFrame,
     extractStampedMediaBlobsInFrame,
+    renderSetOfMarkOverlayInFrame,
+    removeSetOfMarkOverlayInFrame,
   };
 }

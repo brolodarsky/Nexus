@@ -61,6 +61,7 @@ from nexus.core.hitl_queue import (
     set_hitl_execution_context,
 )
 from nexus.core.trace import get_trace_run_id
+from nexus.shared_tools.browser_audit import pop_browser_audit_for_output
 
 
 # ── State Schema ─────────────────────────────────────────────────────────────
@@ -270,7 +271,13 @@ def traced_tool_node(state: NexusAgentState) -> dict:
         if getattr(msg, "status", None) == "error":
             nexus_tracer.tool_error(tool_name, content, call_id=call_id)
         else:
-            nexus_tracer.tool_result(tool_name, content, call_id=call_id)
+            b_audit = pop_browser_audit_for_output(tool_name, content)
+            nexus_tracer.tool_result(
+                tool_name,
+                content,
+                call_id=call_id,
+                metadata={"browser_audit": b_audit} if b_audit else None,
+            )
 
     # Post-tool cancellation check
     if is_thread_cancelled(thread_id):

@@ -13,6 +13,7 @@ import asyncio
 import base64
 import hashlib
 import http
+import io
 import json
 import re
 import sys
@@ -39,7 +40,7 @@ FASTAPI_BASE_URL = "http://127.0.0.1:8000/api/browser"
 CLI_WS_HOST = "127.0.0.1"
 CLI_WS_PORT = 8765
 API_WS_PORT = 8000
-EXPECTED_BRIDGE_VERSION = "1.7.4"
+EXPECTED_BRIDGE_VERSION = "1.8.0"
 # Default per-tab Markdown budget (35K chars captures full job-board feeds like HiringCafe in 1 pass without adding cost on short pages)
 DEFAULT_MAX_TAB_CHARS = 35000
 MAX_OPEN_TABS = 10
@@ -646,7 +647,11 @@ def _dispatch_browser_command(
     if clean_profile is not None:
         clean_params["profile"] = clean_profile
 
-    # Phase 1: Probe FastAPI `/api/browser/status` to see if `start.ps1` is active
+    # Phase 1a: Probe FastAPI `/api/browser/status` to detect whether `start.ps1` has a live socket.
+    # Separated from the RPC call below so a connected-FastAPI timeout never gets masked as
+    # "extension disconnected" by falling through to standalone ephemeral WebSocket (`:8765`).
+    status_json: Optional[Dict[str, Any]] = None
+    auth_headers: Dict[str, str] = {}
     try:
         from nexus.api.security import get_or_create_api_token
 
@@ -656,51 +661,61 @@ def _dispatch_browser_command(
         with httpx.Client(timeout=probe_timeout, headers=auth_headers) as probe_client:
             status_resp = probe_client.get(probe_url)
             if status_resp.status_code == 200:
-                status_json = status_resp.json()
-                if status_json.get("connected"):
-                    loaded_version = (status_json.get("metadata") or {}).get("bridge_version")
-                    # FastAPI has one or more active Chrome Extension sockets! Route through REST API.
-                    with httpx.Client(timeout=timeout, headers=auth_headers) as api_client:
-                        if action == "ping":
-                            ping_out: Dict[str, Any] = {
-                                "ok": True,
-                                "transport": "fastapi:8000",
-                                "data": status_json,
-                            }
-                            if loaded_version:
-                                ping_out["bridge_version"] = loaded_version
-                            return ping_out
-                        elif action == "list_tabs":
-                            r = api_client.get(f"{FASTAPI_BASE_URL}/tabs", params=clean_params)
-                        elif action == "read_tabs":
-                            r = api_client.post(f"{FASTAPI_BASE_URL}/read", json=clean_params)
-                        elif action == "open_tabs":
-                            r = api_client.post(f"{FASTAPI_BASE_URL}/open", json=clean_params)
-                        elif action == "close_tabs":
-                            r = api_client.post(f"{FASTAPI_BASE_URL}/close", json=clean_params)
-                        elif action == "fill_form":
-                            r = api_client.post(f"{FASTAPI_BASE_URL}/fill", json=clean_params)
-                        else:
-                            return {"ok": False, "error": f"Unknown action: {action}"}
-
-                        if r.status_code == 200:
-                            resp_data = r.json()
-                            eff_version = (
-                                resp_data.get("bridge_version") if isinstance(resp_data, dict) else None
-                            ) or loaded_version
-                            out: Dict[str, Any] = {
-                                "ok": True,
-                                "transport": "fastapi:8000",
-                                "data": resp_data,
-                            }
-                            if eff_version:
-                                out["bridge_version"] = eff_version
-                            return out
-                        detail = r.json().get("detail") if r.headers.get("content-type", "").startswith("application/json") else r.text
-                        return {"ok": False, "error": f"FastAPI browser bridge error ({r.status_code}): {detail}"}
+                candidate = status_resp.json()
+                if isinstance(candidate, dict) and candidate.get("connected"):
+                    status_json = candidate
     except Exception:
         # FastAPI is not running or not reachable; fall through seamlessly to Phase 2
-        pass
+        status_json = None
+
+    # Phase 1b: FastAPI has one or more active Chrome Extension sockets! Route through REST API
+    # and report timeouts / HTTP failures directly instead of masking them with Phase 2.
+    if status_json is not None:
+        loaded_version = (status_json.get("metadata") or {}).get("bridge_version")
+        try:
+            with httpx.Client(timeout=timeout, headers=auth_headers) as api_client:
+                if action == "ping":
+                    ping_out: Dict[str, Any] = {
+                        "ok": True,
+                        "transport": "fastapi:8000",
+                        "data": status_json,
+                    }
+                    if loaded_version:
+                        ping_out["bridge_version"] = loaded_version
+                    return ping_out
+                elif action == "list_tabs":
+                    r = api_client.get(f"{FASTAPI_BASE_URL}/tabs", params=clean_params)
+                elif action == "read_tabs":
+                    r = api_client.post(f"{FASTAPI_BASE_URL}/read", json=clean_params)
+                elif action == "open_tabs":
+                    r = api_client.post(f"{FASTAPI_BASE_URL}/open", json=clean_params)
+                elif action == "close_tabs":
+                    r = api_client.post(f"{FASTAPI_BASE_URL}/close", json=clean_params)
+                elif action == "fill_form":
+                    r = api_client.post(f"{FASTAPI_BASE_URL}/fill", json=clean_params)
+                else:
+                    return {"ok": False, "error": f"Unknown action: {action}"}
+        except (httpx.TimeoutException, httpx.HTTPError) as exc:
+            return {
+                "ok": False,
+                "error": f"FastAPI browser bridge request failed/timed out ({timeout}s) for '{action}': {exc}",
+            }
+
+        if r.status_code == 200:
+            resp_data = r.json()
+            eff_version = (
+                resp_data.get("bridge_version") if isinstance(resp_data, dict) else None
+            ) or loaded_version
+            out: Dict[str, Any] = {
+                "ok": True,
+                "transport": "fastapi:8000",
+                "data": resp_data,
+            }
+            if eff_version:
+                out["bridge_version"] = eff_version
+            return out
+        detail = r.json().get("detail") if r.headers.get("content-type", "").startswith("application/json") else r.text
+        return {"ok": False, "error": f"FastAPI browser bridge error ({r.status_code}): {detail}"}
 
     # Phase 2: Spin up ephemeral loopback WebSocket listener so CLI works standalone without `start.ps1`
     return _run_coro_sync(
@@ -895,6 +910,67 @@ _MIME_EXT_MAP = {
     "application/pdf": ".pdf",
 }
 _MAX_MEDIA_BYTES = 15 * 1024 * 1024
+_MAX_SCREENSHOT_EDGE = 1440
+_SCREENSHOT_JPEG_QUALITY = 72
+
+
+# Decodes a viewport JPEG screenshot from the Chrome extension, downscales proportionally with Pillow
+# to keep vision token cost predictable, writes it under `BROWSER_MEDIA_DIR`, and strips raw base64 so
+# huge image payloads never enter `conversation_cache` or Markdown tool outputs.
+def _save_tab_screenshot(tab: Dict[str, Any]) -> None:
+    """Persist base64 `screenshot_base64` as a downscaled JPEG under `BROWSER_MEDIA_DIR` and strip raw base64."""
+    raw_b64 = tab.pop("screenshot_base64", None)
+    tab.pop("screenshot_mime", None)
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        return
+
+    try:
+        clean_b64 = re.sub(r"^data:image/[a-z0-9.+-]+;base64,", "", raw_b64.strip(), flags=re.IGNORECASE)
+        raw_bytes = base64.b64decode(clean_b64, validate=True)
+    except Exception:
+        tab["screenshot_error"] = tab.get("screenshot_error") or "Invalid base64 screenshot payload."
+        return
+    if not raw_bytes or len(raw_bytes) > _MAX_MEDIA_BYTES:
+        tab["screenshot_error"] = tab.get("screenshot_error") or "Screenshot byte size outside allowed bounds."
+        return
+
+    media_root = BROWSER_MEDIA_DIR.resolve()
+    title_seed = re.sub(r"[^a-z0-9]+", "-", str(tab.get("title") or "tab").lower()).strip("-")[:36] or "tab"
+    tab_id_part = re.sub(r"[^a-zA-Z0-9_-]+", "", str(tab.get("tab_id") or "0")) or "0"
+    target_dir = (media_root / f"{title_seed}_{tab_id_part}").resolve()
+    if not target_dir.is_relative_to(media_root):
+        return
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    # Re-encode through Pillow so oversized Retina/4K captures shrink cleanly to <= 1440px max edge
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            rgb = img.convert("RGB")
+            if max(rgb.width, rgb.height) > _MAX_SCREENSHOT_EDGE:
+                rgb.thumbnail((_MAX_SCREENSHOT_EDGE, _MAX_SCREENSHOT_EDGE), Image.Resampling.LANCZOS)
+            out_buf = io.BytesIO()
+            rgb.save(out_buf, format="JPEG", quality=_SCREENSHOT_JPEG_QUALITY, optimize=True)
+            out_bytes = out_buf.getvalue()
+            width, height = rgb.size
+    except Exception as exc:
+        tab["screenshot_error"] = tab.get("screenshot_error") or f"Failed to decode screenshot image: {exc}"
+        return
+
+    out_path = (target_dir / f"som_{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}.jpg").resolve()
+    if not out_path.is_relative_to(target_dir):
+        return
+    out_path.write_bytes(out_bytes)
+    layout_info = tab.get("layout_info") if isinstance(tab.get("layout_info"), dict) else {}
+    tab["screenshot"] = {
+        "path": str(out_path).replace("\\", "/"),
+        "width": int(width),
+        "height": int(height),
+        "bytes": len(out_bytes),
+        "mime_type": "image/jpeg",
+        "annotated_count": int(layout_info.get("annotated_count") or 0),
+    }
 
 
 # Decodes base64 media payloads extracted from a Chrome tab into gitignored `logs/browser_media/`
@@ -1075,6 +1151,8 @@ def read_tabs(
     hover_ref: Optional[str] = None,
     click_ref: Optional[str] = None,
     save_media: bool = False,
+    capture_screenshot: bool = False,
+    annotate_refs: bool = True,
     selector: Optional[str] = None,
     text_filter: Optional[str] = None,
     profile: Optional[str] = None,
@@ -1090,13 +1168,15 @@ def read_tabs(
         query: Optional substring filter matching tab title or URL.
         active_only: If True, reads only the currently active tab.
         max_chars: Maximum characters of Markdown to return per tab (default: 35,000).
-        include_refs: If True, stamps transient `data-nexus-ref` IDs onto visible form controls, SPA nav/sidebar/tab/pagination/expand controls, and safe read-only GET filter submits (hard-blocking Save/Submit/Publish/Delete/Relist/Appeal/Payment).
+        include_refs: If True, stamps transient `data-nexus-ref` IDs onto visible form controls, SPA nav/sidebar/tab/pagination/expand/icon controls, and safe read-only GET filter submits (hard-blocking Save/Submit/Publish/Delete/Relist/Appeal/Payment).
         navigate_url: Optional HTTP(S) URL to navigate a single target tab to before reading.
         scroll_direction: Optional viewport/container scroll direction (`up`, `down`, `top`, `bottom`).
         scroll_passes: Number of scroll passes (`0-10`) before extraction.
         hover_ref: Optional `ref` handle from `include_refs=True` to hover (triggering JS flyout submenus/tooltips) before clicking/reading.
         click_ref: Optional non-destructive or safe `<form method="get">` filter `ref` handle from `include_refs=True` to click before reading.
         save_media: If True, saves visible thread/modal/primary images and read-only PDF/blob documents to `logs/browser_media/`.
+        capture_screenshot: If True, captures a downscaled JPEG viewport screenshot (brief focus-and-restore; max 3 tabs/batch).
+        annotate_refs: If True alongside `capture_screenshot` + `include_refs`, paints Set-of-Mark `[ref]` badges onto the screenshot.
         selector: Optional CSS selector scoping extraction to matching DOM elements.
         text_filter: Optional case-insensitive heading/text slice filter applied before truncation.
         profile: Optional Chrome profile label or `profile_id` filter (exact or substring match).
@@ -1148,13 +1228,18 @@ def read_tabs(
         params["click_ref"] = clean_click_ref
     if save_media:
         params["save_media"] = True
+    if capture_screenshot:
+        params["capture_screenshot"] = True
+        params["annotate_refs"] = bool(annotate_refs)
     if clean_selector is not None:
         params["selector"] = clean_selector
     if clean_text_filter is not None:
         params["text_filter"] = clean_text_filter
 
     clean_profile = profile.strip() if isinstance(profile, str) and profile.strip() else None
-    needs_extended_timeout = bool(clean_nav or clean_hover_ref or clean_click_ref or clean_scroll_dir or scroll_passes > 0 or save_media)
+    needs_extended_timeout = bool(
+        clean_nav or clean_hover_ref or clean_click_ref or clean_scroll_dir or scroll_passes > 0 or save_media or capture_screenshot
+    )
     dispatch_kwargs: Dict[str, Any] = {
         "action": "read_tabs",
         "params": params,
@@ -1171,6 +1256,11 @@ def read_tabs(
                     _save_tab_media_items(tab)
                 else:
                     tab.pop("media_items", None)
+                if capture_screenshot and tab.get("ok"):
+                    _save_tab_screenshot(tab)
+                else:
+                    tab.pop("screenshot_base64", None)
+                    tab.pop("screenshot_mime", None)
         _store_read_tabs_in_conversation_cache(
             res,
             selector=clean_selector,
@@ -1427,6 +1517,16 @@ def main() -> None:
         help="Save visible thread/modal/primary images and read-only PDF/blob documents into logs/browser_media/.",
     )
     parser.add_argument(
+        "--screenshot",
+        action="store_true",
+        help="Capture a downscaled JPEG viewport screenshot (with Set-of-Mark [ref] badges when paired with --refs).",
+    )
+    parser.add_argument(
+        "--no-annotate",
+        action="store_true",
+        help="Disable Set-of-Mark [ref] overlay badges when using --screenshot.",
+    )
+    parser.add_argument(
         "--selector",
         type=str,
         default=None,
@@ -1658,6 +1758,8 @@ def main() -> None:
             hover_ref=args.hover_ref,
             click_ref=args.click_ref,
             save_media=args.save_media,
+            capture_screenshot=args.screenshot,
+            annotate_refs=not args.no_annotate,
             selector=args.selector,
             text_filter=args.text_filter,
             profile=args.profile,

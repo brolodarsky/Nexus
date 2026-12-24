@@ -27,7 +27,14 @@ for (const reqFile of [bgPath, domExtractorPath, tabActionsPath, formFillerPath]
 }
 
 const { extractTabMarkdownReadOnly } = require(domExtractorPath);
-const { checkSpaDomReadyInFrame, clickElementByRefInFrame, hoverElementByRefInFrame, scrollTabViewportInFrame } = require(tabActionsPath);
+const {
+  checkSpaDomReadyInFrame,
+  clickElementByRefInFrame,
+  hoverElementByRefInFrame,
+  scrollTabViewportInFrame,
+  renderSetOfMarkOverlayInFrame,
+  removeSetOfMarkOverlayInFrame,
+} = require(tabActionsPath);
 const { fillFormFieldsInFrame } = require(formFillerPath);
 const {
   BRIDGE_VERSION,
@@ -1216,7 +1223,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.7.4" || BRIDGE_VERSION !== "1.7.4" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.8.0" || BRIDGE_VERSION !== "1.8.0" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3313,6 +3320,216 @@ runCloseTabsTests()
           throw new Error(`Test 31f per-window focus serialization failed: ${JSON.stringify({ seq, tabs: multiOut.tabs.map((x) => ({ id: x.tab_id, md: x.markdown, h: x.hydration_outcome })) })}`);
         }
       }
+    }
+
+    // ── Test 32: v1.8.0 Weird-Field Discovery, Set-of-Mark Overlay, 2D Layout Map & Screenshot Lifecycle ──
+    {
+      const origDoc = global.document;
+      const origDocBody = origDoc.body;
+
+      // 32a. Unlabeled icon-only buttons rescue safe hints while trash/delete icons remain strictly blocked
+      const icRoot = new MockNode("html");
+      const icBody = icRoot.appendChild(new MockNode("body"));
+      const icMain = icBody.appendChild(new MockNode("main"));
+      icMain.appendChild(new MockNode("h1", {}, "Claims Portal"));
+      icMain.appendChild(new MockNode("p", {}, "Detailed claim workspace listing pending items, expanders, and policy actions for icon-control verification."));
+      const safeIconBtn = icMain.appendChild(new MockNode("button", { "data-testid": "expand-claim-details" }));
+      safeIconBtn.appendChild(new MockNode("svg"));
+      const blockedDataIcon = icMain.appendChild(new MockNode("button", { "data-icon": "trash" }));
+      blockedDataIcon.appendChild(new MockNode("svg"));
+      const blockedClsIcon = icMain.appendChild(new MockNode("button", { class: "btn icon-delete" }));
+      blockedClsIcon.appendChild(new MockNode("svg"));
+      const bareSvgBtn = icMain.appendChild(new MockNode("button", {}));
+      const bareSvg = bareSvgBtn.appendChild(new MockNode("svg"));
+      bareSvg.appendChild(new MockNode("use", { href: "#icon-delete-row" }));
+      global.document = attachDocumentHelpers(icRoot, "Claims Portal", icBody);
+      global.window.location.href = "https://portal.example.com/claims";
+      const icRes = evalFunc(15000, true);
+      if (!icRes.markdown.includes("[Button (icon): expand claim details, ref=f0_")) {
+        throw new Error(`Test 32a missing rescued safe icon button ref: ${icRes.markdown}`);
+      }
+      if (blockedDataIcon.getAttribute("data-nexus-ref") || blockedClsIcon.getAttribute("data-nexus-ref") || bareSvgBtn.getAttribute("data-nexus-ref")) {
+        throw new Error("Test 32a safety violation: blocked trash/delete icon button received a ref");
+      }
+
+      // 32b. <dl><dt><dd> key-value pairing (direct + wrapped <div>) & collapsed_disclosures counting
+      const dlRoot = new MockNode("html");
+      const dlBody = dlRoot.appendChild(new MockNode("body"));
+      const dlMain = dlBody.appendChild(new MockNode("main"));
+      dlMain.appendChild(new MockNode("h1", {}, "Claim Detail"));
+      dlMain.appendChild(new MockNode("p", {}, "Summary of structured policy fields rendered via definition lists and expandable disclosure panels."));
+      const dlEl = dlMain.appendChild(new MockNode("dl"));
+      dlEl.appendChild(new MockNode("dt", {}, "Claim Status"));
+      dlEl.appendChild(new MockNode("dd", {}, "Pending Review"));
+      const dlWrap = dlEl.appendChild(new MockNode("div", { class: "row" }));
+      dlWrap.appendChild(new MockNode("dt", {}, "Policy ID"));
+      const ddPolicy = dlWrap.appendChild(new MockNode("dd", {}, "98412-A "));
+      ddPolicy.appendChild(new MockNode("button", {}, "Copy ID"));
+      dlMain.appendChild(new MockNode("button", { "aria-expanded": "false" }, "More Details"));
+      dlMain.appendChild(new MockNode("details", {}, ""));
+      global.document = attachDocumentHelpers(dlRoot, "Claim Detail", dlBody);
+      const dlRes = evalFunc(15000, true);
+      if (
+        !dlRes.markdown.includes("- **Claim Status:** Pending Review") ||
+        !dlRes.markdown.includes("- **Policy ID:** 98412-A") ||
+        !dlRes.markdown.includes("[Button: Copy ID, ref=") ||
+        dlRes.form_stats.collapsed_disclosures !== 2
+      ) {
+        throw new Error(`Test 32b <dl> / collapsed_disclosures failed: ${JSON.stringify({ md: dlRes.markdown, stats: dlRes.form_stats })}`);
+      }
+
+      // 32c. Set-of-Mark overlay + 2D layout map (light + Shadow DOM, below-fold partition, clean removal, VM self-containment)
+      const somRoot = new MockNode("html");
+      const somBody = somRoot.appendChild(new MockNode("body"));
+      const somNav = somBody.appendChild(new MockNode("nav", { rect: { left: 0, top: 0, width: 220, height: 760 } }));
+      somNav.appendChild(new MockNode("button", { "data-nexus-ref": "f0_1", rect: { left: 20, top: 40, width: 160, height: 36 } }, "Inbox"));
+      const somMain = somBody.appendChild(new MockNode("main", { rect: { left: 240, top: 0, width: 1000, height: 1600 } }));
+      const host = somMain.appendChild(new MockNode("custom-input", { rect: { left: 260, top: 120, width: 300, height: 40 } }));
+      const sr = host.attachShadow({ mode: "open" });
+      sr.appendChild(new MockNode("input", { "data-nexus-ref": "f0_2", rect: { left: 0, top: 0, width: 0, height: 0 } }));
+      somMain.appendChild(new MockNode("button", { "data-nexus-ref": "f0_3", rect: { left: 260, top: 1200, width: 140, height: 40 } }, "Load More"));
+      const somDoc = attachDocumentHelpers(somRoot, "SoM Test", somBody);
+      somRoot.clientWidth = 1280;
+      somRoot.clientHeight = 800;
+      somRoot.scrollHeight = 1600;
+      somDoc.documentElement = somRoot;
+      somDoc.scrollingElement = { scrollHeight: 1600 };
+      somDoc.createElement = (tag) => new MockNode(tag);
+      somDoc.getElementById = (id) => somBody.children.find((c) => c.id === id) || somRoot.querySelector(`#${id}`);
+      global.document = somDoc;
+      global.window.innerWidth = 1280;
+      global.window.innerHeight = 800;
+      const origRaf = global.requestAnimationFrame;
+      delete global.requestAnimationFrame;
+
+      // Test isolated VM `.toString()` serialization AND occluded-window safety
+      // (a never-firing `requestAnimationFrame` stub must NOT hang `renderSetOfMarkOverlayInFrame`).
+      const isolatedCtx = vm.createContext({
+        document: somDoc,
+        window: { innerWidth: 1280, innerHeight: 800, getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }) },
+        requestAnimationFrame: () => 0,
+        Number,
+        Math,
+        Set,
+        Promise,
+        setTimeout,
+      });
+      const somLayout = await vm.runInContext(`(${renderSetOfMarkOverlayInFrame.toString()})({ annotate: true, maxBadges: 90 })`, isolatedCtx);
+      const hasOverlay = somBody.children.some((c) => c.id === "__nexus_som_overlay__");
+      if (
+        !hasOverlay ||
+        somLayout.annotated_count !== 2 ||
+        somLayout.below_fold_refs !== 1 ||
+        somLayout.layout_archetype !== "split-pane (left-sidebar + main)" ||
+        somLayout.pages_tall !== 2
+      ) {
+        throw new Error(`Test 32c SoM overlay/layout failed: ${JSON.stringify({ hasOverlay, somLayout })}`);
+      }
+      const rmOut = vm.runInContext(`(${removeSetOfMarkOverlayInFrame.toString()})()`, isolatedCtx);
+      if (rmOut.removed < 1 || somBody.children.some((c) => c.id === "__nexus_som_overlay__")) {
+        throw new Error(`Test 32c SoM cleanup failed: ${JSON.stringify(rmOut)}`);
+      }
+      if (origRaf) global.requestAnimationFrame = origRaf;
+
+      // 32d. handleReadTabs capture_screenshot: brief focus-and-restore + unconditional cleanup even when captureVisibleTab throws
+      const mkShotSwEnv = (shouldThrowCapture) => {
+        const tabs = [
+          { id: 1, windowId: 9, index: 0, title: "Active Tab", url: "https://work.example.com", active: true, pinned: false, status: "complete", groupId: -1 },
+          { id: 10, windowId: 9, index: 1, title: "Weird Form", url: "https://portal.example.com/form", active: false, pinned: false, status: "complete", groupId: -1 },
+        ];
+        let removedOverlayCount = 0;
+        const focusOps = [];
+        const sw = {
+          console,
+          setTimeout,
+          clearTimeout,
+          Date,
+          URL,
+          Promise,
+          Map,
+          Set,
+          RegExp,
+          Array,
+          Object,
+          Number,
+          String,
+          Boolean,
+          Math,
+          module: { exports: {} },
+          require: (p) => {
+            if (p.includes("dom_extractor")) return { extractTabMarkdownReadOnly };
+            if (p.includes("tab_actions")) return { checkSpaDomReadyInFrame, clickElementByRefInFrame, hoverElementByRefInFrame, scrollTabViewportInFrame, renderSetOfMarkOverlayInFrame, removeSetOfMarkOverlayInFrame };
+            if (p.includes("form_filler")) return { fillFormFieldsInFrame };
+            return {};
+          },
+          chrome: {
+            tabs: {
+              query: async (q = {}) => tabs.filter((t) => (q.windowId === undefined || t.windowId === q.windowId) && (q.active === undefined || t.active === q.active)),
+              get: async (id) => {
+                const found = tabs.find((t) => t.id === id);
+                if (!found) throw new Error("No tab");
+                return found;
+              },
+              update: async (id, props) => {
+                focusOps.push(id);
+                if (props && props.active) {
+                  for (const t of tabs) if (t.windowId === tabs.find((x) => x.id === id).windowId) t.active = t.id === id;
+                }
+                return tabs.find((t) => t.id === id);
+              },
+              captureVisibleTab: async () => {
+                if (shouldThrowCapture) throw new Error("capture blocked");
+                return "data:image/jpeg;base64,QUJDREVGRw==";
+              },
+            },
+            tabGroups: { query: async () => [] },
+            scripting: {
+              executeScript: async ({ func }) => {
+                const fnName = func && func.name;
+                if (fnName === "extractTabMarkdownReadOnly") {
+                  return [{ frameId: 0, result: { title: "Weird Form", url: "https://portal.example.com/form", markdown: "# Form\n`[Button: Open, ref=f0_1]`", char_count: 35, truncated: false, is_subframe: false } }];
+                }
+                if (fnName === "renderSetOfMarkOverlayInFrame") {
+                  return [{ result: { annotated_count: 1, total_refs: 1, in_viewport_refs: 1, above_fold_refs: 0, below_fold_refs: 0, viewport_width: 1280, viewport_height: 800, scroll_height: 800, pages_tall: 1, layout_archetype: "single-column", regions: [], visible_refs: [] } }];
+                }
+                if (fnName === "removeSetOfMarkOverlayInFrame") {
+                  removedOverlayCount += 1;
+                  return [{ result: { removed: 1 } }];
+                }
+                return [{ result: { ready: true, reason: "dom_ready" } }];
+              },
+            },
+          },
+        };
+        const bgSrc = fs.readFileSync(bgPath, "utf8");
+        vm.runInNewContext(bgSrc, sw);
+        return { sw, tabs, focusOps, getRemoved: () => removedOverlayCount };
+      };
+
+      const okShotEnv = mkShotSwEnv(false);
+      const okShotOut = await okShotEnv.sw.handleReadTabs({ tab_ids: [10], include_refs: true, capture_screenshot: true });
+      if (
+        okShotOut.tabs[0].screenshot_base64 !== "QUJDREVGRw==" ||
+        okShotOut.tabs[0].layout_info.annotated_count !== 1 ||
+        okShotEnv.getRemoved() !== 1 ||
+        okShotEnv.focusOps.join(",") !== "10,1"
+      ) {
+        throw new Error(`Test 32d capture_screenshot happy path failed: ${JSON.stringify({ tab: okShotOut.tabs[0], focusOps: okShotEnv.focusOps, removed: okShotEnv.getRemoved() })}`);
+      }
+
+      const errShotEnv = mkShotSwEnv(true);
+      const errShotOut = await errShotEnv.sw.handleReadTabs({ tab_ids: [10], include_refs: true, capture_screenshot: true });
+      if (
+        errShotOut.tabs[0].screenshot_base64 !== null ||
+        !String(errShotOut.tabs[0].screenshot_error || "").includes("capture blocked") ||
+        errShotEnv.getRemoved() !== 1 ||
+        errShotEnv.focusOps.join(",") !== "10,1"
+      ) {
+        throw new Error(`Test 32d error cleanup failed: ${JSON.stringify({ tab: errShotOut.tabs[0], focusOps: errShotEnv.focusOps, removed: errShotEnv.getRemoved() })}`);
+      }
+
+      global.document = origDoc;
+      global.document.body = origDocBody;
     }
 
     global.window.location.href = origHref;

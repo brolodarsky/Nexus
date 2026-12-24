@@ -102,6 +102,10 @@ class BrowserReadRequest(BaseModel):
     click_ref: Optional[str] = Field(default=None, description="Optional non-destructive element ref from include_refs=True to click before reading.")
     # When True, fetches stamped image/video/audio `blob:`/`http:` payloads inside the page origin
     save_media: bool = Field(default=False, description="Save visible thread image/video/audio attachments to logs/browser_media/.")
+    # When True, captures a viewport JPEG screenshot (with optional Set-of-Mark [ref] badges)
+    capture_screenshot: bool = Field(default=False, description="Capture viewport JPEG screenshot (with optional Set-of-Mark [ref] overlay badges).")
+    # When True alongside capture_screenshot and include_refs, overlays [ref] badges onto interactive controls
+    annotate_refs: bool = Field(default=True, description="Overlay [ref] badges onto viewport screenshot when include_refs=True.")
     # Optional CSS selector scoping DOM extraction before Markdown serialization
     selector: Optional[str] = Field(default=None, description="Optional CSS selector scoping DOM extraction.")
     # Optional case-insensitive heading or text slice filter applied before truncation
@@ -1229,7 +1233,13 @@ async def list_browser_tabs_endpoint(
 async def read_browser_tabs_endpoint(req: BrowserReadRequest) -> Dict[str, Any]:
     """Extract clean Markdown from the live rendered DOM of matching Chrome tabs across connected profiles."""
     needs_extended_timeout = bool(
-        req.navigate_url or req.hover_ref or req.click_ref or req.scroll_direction or req.scroll_passes > 0 or req.save_media
+        req.navigate_url
+        or req.hover_ref
+        or req.click_ref
+        or req.scroll_direction
+        or req.scroll_passes > 0
+        or req.save_media
+        or req.capture_screenshot
     )
     return await bridge_manager.send_command(
         action="read_tabs",
@@ -1246,6 +1256,8 @@ async def read_browser_tabs_endpoint(req: BrowserReadRequest) -> Dict[str, Any]:
             "hover_ref": req.hover_ref,
             "click_ref": req.click_ref,
             "save_media": req.save_media,
+            "capture_screenshot": req.capture_screenshot,
+            "annotate_refs": req.annotate_refs,
             "selector": req.selector,
             "text_filter": req.text_filter,
         },

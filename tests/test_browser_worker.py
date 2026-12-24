@@ -1,0 +1,241 @@
+"""
+test_browser_worker.py — Tests for the Multi-Relay Cheap-Model Visual Browser Worker (`run_browser_task`).
+
+Covers:
+1. Multi-relay handoff preserving append-only findings in `cache://browser_task/...` and
+   single-frame ephemeral multimodal screenshot injection (never piling up old images).
+2. Strict tab & origin sandboxing (blocking unauthorized tabs, loopback/private IPs, and
+   oversized cross-subdomain query-string exfiltration).
+3. 3-strike stuck-loop circuit breaker (warning on Strike 2, clean `BLOCKED` abort on Strike 3).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+from langchain_core.messages import AIMessage, HumanMessage
+from PIL import Image
+import pytest
+
+from nexus.agent import browser_worker as bw
+from nexus.core.conversation_cache import get_capture
+
+
+def _make_fake_jpg(path: Path) -> str:
+    img = Image.new("RGB", (64, 48), color="teal")
+    img.save(path, format="JPEG")
+    return str(path).replace("\\", "/")
+
+
+def test_multi_relay_handoff_preserves_append_only_findings_and_vision_hygiene(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Leg 1 captures a screenshot (injected once ephemerally), records Finding #1, rotates at step cap, and Leg 2 finishes with Finding #2."""
+    shot_path = _make_fake_jpg(tmp_path / "som_step1.jpg")
+    captured_wire_calls: list[list[Any]] = []
+    llm_call_idx = {"n": 0}
+
+    scripted_responses = [
+        # Leg 1, Step 1: inspect tab 101 (captures SoM screenshot)
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "tc1", "name": "browser_step", "args": {"tab_id": 101}}],
+        ),
+        # Leg 1, Step 2: record Finding #1 (hits steps_per_relay=2 -> baton cutoff next)
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "tc2", "name": "record_finding", "args": {"title": "Claim #1", "content": "Approved $420", "source_url": "https://portal.example.com/claims/1"}}],
+        ),
+        # Leg 1 baton summary (unbound base LLM)
+        AIMessage(content="Recorded Claim #1; proceed to Claim #2."),
+        # Leg 2, Step 1: record Finding #2
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "tc3", "name": "record_finding", "args": {"title": "Claim #2", "content": "Pending $180", "source_url": "https://portal.example.com/claims/2"}}],
+        ),
+        # Leg 2, Step 2: complete task
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "tc4", "name": "complete_or_handoff", "args": {"status": "completed", "summary": "Captured both claims."}}],
+        ),
+    ]
+
+    def fake_invoke_llm(*, llm: Any, messages: list[Any], **_kw: Any) -> AIMessage:
+        captured_wire_calls.append(list(messages))
+        idx = llm_call_idx["n"]
+        llm_call_idx["n"] += 1
+        return scripted_responses[idx]
+
+    fake_base_llm = MagicMock()
+    fake_base_llm.bind_tools.return_value = MagicMock()
+    monkeypatch.setattr(bw, "get_chat_model", lambda **_kw: fake_base_llm)
+    monkeypatch.setattr(bw, "_invoke_llm_with_resilience", fake_invoke_llm)
+    monkeypatch.setattr(
+        bw,
+        "list_tabs",
+        lambda **_kw: {
+            "ok": True,
+            "data": {"tabs": [{"tab_id": 101, "title": "Claims", "url": "https://portal.example.com/claims", "active": True}]},
+        },
+    )
+    monkeypatch.setattr(
+        bw,
+        "read_tabs",
+        lambda **_kw: {
+            "ok": True,
+            "bridge_version": "1.8.0",
+            "data": {
+                "bridge_version": "1.8.0",
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "tabs": [
+                    {
+                        "tab_id": 101,
+                        "title": "Claims",
+                        "url": "https://portal.example.com/claims",
+                        "ok": True,
+                        "char_count": 800,
+                        "cache_delta": "initial",
+                        "markdown": "# Claims\n- **Policy ID:** 98412-A",
+                        "screenshot": {"path": shot_path, "width": 64, "height": 48, "bytes": 400, "annotated_count": 2},
+                        "layout_info": {"layout_archetype": "single-column", "viewport_width": 1280, "viewport_height": 800, "pages_tall": 1, "in_viewport_refs": 2, "below_fold_refs": 0},
+                    }
+                ],
+            },
+        },
+    )
+
+    receipt = bw.execute_browser_task(
+        "Collect Claim #1 and Claim #2",
+        tab_ids=[101],
+        visual_mode="always",
+        max_relays=2,
+        steps_per_relay=2,
+    )
+
+    assert "Browser Task COMPLETED" in receipt
+    assert "Relays:** 2/2" in receipt
+    assert "Claim #1" in receipt and "Approved $420" in receipt
+    assert "Claim #2" in receipt and "Pending $180" in receipt
+    assert shot_path in receipt
+
+    # Call 1 (Leg 1 Step 1): no image yet
+    def _count_image_msgs(msgs: list[Any]) -> int:
+        return sum(
+            1
+            for m in msgs
+            if isinstance(m, HumanMessage)
+            and isinstance(m.content, list)
+            and any(isinstance(b, dict) and b.get("type") == "image_url" for b in m.content)
+        )
+
+    assert _count_image_msgs(captured_wire_calls[0]) == 0
+    # Call 2 (Leg 1 Step 2): EXACTLY 1 ephemeral SoM screenshot injected
+    assert _count_image_msgs(captured_wire_calls[1]) == 1
+    # Call 3 (baton cutoff) & Call 4 (Leg 2 Step 1): image was NOT retained in leg history!
+    assert _count_image_msgs(captured_wire_calls[2]) == 0
+    assert _count_image_msgs(captured_wire_calls[3]) == 0
+
+    # Leg 2 boot prompt must include Finding #1 and Baton from Leg 1
+    leg2_boot_text = str(captured_wire_calls[3][1].content)
+    assert "Claim #1" in leg2_boot_text
+    assert "Recorded Claim #1; proceed to Claim #2." in leg2_boot_text
+
+    # Cache handle persists both findings losslessly
+    import re
+
+    m_key = re.search(r"(cache://browser_task/[a-z0-9-]+)", receipt)
+    assert m_key is not None
+    cached = get_capture("nexus_primary", m_key.group(1))
+    assert cached is not None
+    assert "Approved $420" in cached["content"]
+    assert "Pending $180" in cached["content"]
+
+
+def test_sandbox_blocks_unauthorized_tabs_and_cross_origin_exfiltration() -> None:
+    """Worker cannot touch un-scoped tabs or navigate to unapproved hosts, loopback IPs, or long cross-subdomain queries."""
+    sandbox = bw.BrowserTaskSandbox(allowed_tab_ids={101})
+    sandbox.allow_url_origin("https://jobs.ashbyhq.com/acme/123")
+    state = bw.BrowserRelayState(
+        task_id="sbtest",
+        goal="Test sandbox",
+        cache_key="cache://browser_task/sbtest",
+        allowed_tab_ids=[101],
+        allowed_domains=sorted(sandbox.allowed_domains),
+    )
+    tools = {t.name: t for t in bw._build_worker_tools(sandbox, state, visual_mode="off", conversation_id="nexus_primary")}
+
+    # Unauthorized background Gmail tab rejected on both step and fill
+    bad_step = tools["browser_step"].invoke({"tab_id": 999})
+    assert "outside this worker's allowed sandbox tabs" in bad_step
+    bad_fill = tools["browser_fill"].invoke({"tab_id": 999, "fields": {"f0_1": "hi"}})
+    assert "outside this worker's allowed sandbox tabs" in bad_fill
+
+    # Unapproved origin, loopback IP, and long cross-subdomain query blocked
+    assert sandbox.is_navigation_allowed("https://evil.example.org/steal")[0] is False
+    assert sandbox.is_navigation_allowed("http://127.0.0.1:8000/api/health")[0] is False
+    assert sandbox.is_navigation_allowed("http://localhost:3000/chat")[0] is False
+    long_q = "a" * 350
+    assert sandbox.is_navigation_allowed(f"https://other.ashbyhq.com/log?d={long_q}")[0] is False
+    # Same-site short navigation permitted
+    assert sandbox.is_navigation_allowed("https://jobs.ashbyhq.com/acme/456")[0] is True
+
+
+def test_three_strike_stuck_detector_aborts_infinite_loop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Repeated failed/unchanged clicks warn on Strike 2 and abort cleanly on Strike 3."""
+    llm_call_idx = {"n": 0}
+    fake_base_llm = MagicMock()
+    fake_base_llm.bind_tools.return_value = MagicMock()
+    monkeypatch.setattr(bw, "get_chat_model", lambda **_kw: fake_base_llm)
+
+    def fake_invoke_llm(**_kw: Any) -> AIMessage:
+        llm_call_idx["n"] += 1
+        return AIMessage(
+            content="",
+            tool_calls=[{"id": f"s{llm_call_idx['n']}", "name": "browser_step", "args": {"tab_id": 101, "click_ref": "f0_99"}}],
+        )
+
+    monkeypatch.setattr(bw, "_invoke_llm_with_resilience", fake_invoke_llm)
+    monkeypatch.setattr(
+        bw,
+        "list_tabs",
+        lambda **_kw: {"ok": True, "data": {"tabs": [{"tab_id": 101, "title": "Stuck", "url": "https://portal.example.com/", "active": True}]}},
+    )
+    monkeypatch.setattr(
+        bw,
+        "read_tabs",
+        lambda **_kw: {
+            "ok": True,
+            "bridge_version": "1.8.0",
+            "data": {
+                "bridge_version": "1.8.0",
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "tabs": [
+                    {
+                        "tab_id": 101,
+                        "title": "Stuck",
+                        "url": "https://portal.example.com/",
+                        "ok": True,
+                        "char_count": 500,
+                        "cache_delta": "unchanged",
+                        "click_outcome": {"found": False, "ref": "f0_99", "status": "not_found", "reason": "Missing"},
+                        "markdown": "# Static Page",
+                    }
+                ],
+            },
+        },
+    )
+
+    receipt = bw.execute_browser_task(
+        "Click missing button",
+        tab_ids=[101],
+        visual_mode="off",
+        max_relays=2,
+        steps_per_relay=6,
+    )
+    assert "Browser Task BLOCKED" in receipt
+    assert "Stuck-loop circuit breaker aborted" in receipt
+    assert llm_call_idx["n"] == 3

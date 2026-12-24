@@ -4,13 +4,15 @@ import { useEffect, useState, useMemo, useDeferredValue, useRef, useCallback } f
 import MarkdownMessage from "@/components/MarkdownMessage";
 import ColumnResizeHandle, { useResizableColumn } from "@/components/ColumnResizeHandle";
 import { AgentGraphView, AGENT_THEME, formatHeaderArgValue, formatCharsAndTokens } from "@/components/AgentTraceVisualizer";
+import BrowserAuditReplay from "@/components/BrowserAuditReplay";
+import { extractBrowserAuditTimeline } from "@/lib/browserAudit";
 import { copyTextToClipboard, formatShortId } from "@/components/chat";
 import { formatShortCallId } from "@/lib/traceToolPairing";
 import { getAgentRuns, getAgentRun } from "@/lib/api";
 import type { RunSummary, RunSnapshot } from "@/lib/api";
 
 // ── Tab Navigation Keys ──────────────────────────────────────────────────────
-type AuditTab = "graph" | "subagents" | "steps" | "io" | "json";
+type AuditTab = "graph" | "browser" | "subagents" | "steps" | "io" | "json";
 
 // Helper rendering a compact status badge for non-standard run outcomes ("interrupted", "running", "error")
 function renderRunStatusBadge(status?: string | null) {
@@ -184,6 +186,12 @@ export default function AuditPage() {
     );
   }, [runs, deferredSearchQuery]);
 
+  // Structured browser action timeline & screenshot frames extracted once per snapshot
+  const browserTimeline = useMemo(
+    () => extractBrowserAuditTimeline(activeSnapshot?.trace_events || []),
+    [activeSnapshot]
+  );
+
   // Token metrics parsed from run metadata
   const tokenMetrics = useMemo(() => {
     if (!activeSnapshot) return null;
@@ -332,6 +340,15 @@ export default function AuditPage() {
                         💰 ${r.cost_usd < 0.01 ? r.cost_usd.toFixed(4) : r.cost_usd.toFixed(3)}
                       </span>
                     )}
+                    {(() => {
+                      const bSum = r.metadata?.browser_summary as { steps?: number; screenshots?: number } | undefined;
+                      if (!bSum || !bSum.steps) return null;
+                      return (
+                        <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300">
+                          🌐 {bSum.steps}{bSum.screenshots ? ` · 📸${bSum.screenshots}` : ""}
+                        </span>
+                      );
+                    })()}
                     {r.subagents_count !== undefined && r.subagents_count > 0 && (
                       <span className="px-1.5 py-0.2 rounded bg-fuchsia-500/20 text-fuchsia-300">
                         ⚡ {r.subagents_count} subagent{r.subagents_count === 1 ? "" : "s"}
@@ -496,6 +513,26 @@ export default function AuditPage() {
 
                 <button
                   type="button"
+                  onClick={() => setActiveTab("browser")}
+                  className={`px-3 py-1.5 rounded-lg font-medium transition-colors flex items-center gap-1.5 shrink-0 ${
+                    activeTab === "browser"
+                      ? "bg-emerald-500/20 text-emerald-300 border border-emerald-400/45"
+                      : browserTimeline.steps.length > 0
+                        ? "text-emerald-300/90 hover:text-emerald-200 hover:bg-emerald-500/10"
+                        : "text-text-secondary hover:text-text-primary hover:bg-bg-tertiary"
+                  }`}
+                >
+                  <span>🌐</span>
+                  <span>Browser Replay ({browserTimeline.steps.length})</span>
+                  {browserTimeline.screenshotCount > 0 && (
+                    <span className="text-[0.6rem] font-mono px-1.5 py-0.2 rounded-full bg-cyan-500/20 text-cyan-200">
+                      📸 {browserTimeline.screenshotCount}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
                   onClick={() => setActiveTab("subagents")}
                   className={`px-3 py-1.5 rounded-lg font-medium transition-colors flex items-center gap-1.5 shrink-0 ${
                     activeTab === "subagents"
@@ -559,12 +596,36 @@ export default function AuditPage() {
             >
               {/* Tab 1: Visual Execution Graph (DAG) */}
               {activeTab === "graph" && (
-                <div className="max-w-6xl mx-auto">
+                <div className="max-w-6xl mx-auto space-y-4">
+                  {browserTimeline.steps.length > 0 && (
+                    <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/10 px-4 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+                      <div className="text-xs font-mono text-emerald-200">
+                        🌐 Recorded <strong>{browserTimeline.steps.length}</strong> browser action
+                        {browserTimeline.steps.length === 1 ? "" : "s"}
+                        {browserTimeline.screenshotCount > 0
+                          ? ` and ${browserTimeline.screenshotCount} Set-of-Mark screenshot${browserTimeline.screenshotCount === 1 ? "" : "s"}`
+                          : ""}
+                        {browserTimeline.relayCount > 0 ? ` across ${browserTimeline.groups.length} relay legs` : ""}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("browser")}
+                        className="px-3 py-1 rounded-lg bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 hover:bg-emerald-500/30 text-xs font-semibold transition-colors cursor-pointer"
+                      >
+                        Watch Visual Browser Replay →
+                      </button>
+                    </div>
+                  )}
                   <AgentGraphView
                     events={activeSnapshot.trace_events || []}
                     isLive={false}
                   />
                 </div>
+              )}
+
+              {/* Tab 1b: Interactive Visual Browser Replay & Action Sequence Cockpit */}
+              {activeTab === "browser" && (
+                <BrowserAuditReplay timeline={browserTimeline} />
               )}
 
               {/* Tab 2: Dedicated Subagent Swarm Breakdown */}

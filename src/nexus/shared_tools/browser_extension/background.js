@@ -14,7 +14,7 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.7.4";
+const BRIDGE_VERSION = "1.8.0";
 
 // Storage keys persisting stable per-profile identity in `chrome.storage.local`
 const STORAGE_PROFILE_ID_KEY = "nexus_profile_id";
@@ -151,11 +151,12 @@ if (typeof importScripts === "function") {
   );
 }
 
-// Hard bounds preventing runaway tab opening, mass tab closing, scrolling, or massive form-fill payloads
+// Hard bounds preventing runaway tab opening, mass tab closing, scrolling, screenshots, or massive form-fill payloads
 const MAX_OPEN_TABS = 10;
 const MAX_CLOSE_TABS = 20;
 const MAX_FILL_FIELDS = 50;
 const MAX_SCROLL_PASSES = 10;
+const MAX_SCREENSHOT_TABS = 3;
 const VALID_SCROLL_DIRECTIONS = new Set(["up", "down", "top", "bottom"]);
 // Chrome Tab Group color enum accepted by `chrome.tabGroups.update`
 const VALID_GROUP_COLORS = new Set(["grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"]);
@@ -618,6 +619,8 @@ async function handleReadTabs(params = {}) {
   }
   const effectiveScrollPasses = scrollDirection ? Math.max(1, scrollPasses || 1) : 0;
   const saveMedia = Boolean(params.save_media);
+  const captureScreenshot = Boolean(params.capture_screenshot);
+  const annotateRefs = params.annotate_refs !== false;
 
   const requestedIds = Array.isArray(params.tab_ids)
     ? params.tab_ids.map((id) => Number(id)).filter((id) => !Number.isNaN(id))
@@ -684,7 +687,7 @@ async function handleReadTabs(params = {}) {
 
   // Extract content from each target tab in parallel
   const results = await Promise.all(
-    targetTabs.map(async (tab) => {
+    targetTabs.map(async (tab, idx) => {
       let currentTab = tab;
       let url = currentTab.url || "";
       let initialSpaWaitRan = false;
@@ -1086,6 +1089,29 @@ async function handleReadTabs(params = {}) {
           }
         }
 
+        // Optional Phase E: Capture viewport JPEG screenshot with Set-of-Mark `[ref]` overlay badges & 2D layout map
+        let screenshotBase64 = null;
+        let screenshotMime = null;
+        let screenshotError = null;
+        let layoutInfo = null;
+        if (captureScreenshot) {
+          if (idx >= MAX_SCREENSHOT_TABS) {
+            screenshotError = `Batch screenshot cap (${MAX_SCREENSHOT_TABS} tabs) exceeded; target fewer tabs.`;
+          } else {
+            const shotRes = await captureTabScreenshotWithSoM(currentTab.tab_id, currentTab.window_id, {
+              annotate: annotateRefs && includeRefs,
+              maxBadges: 90,
+            });
+            layoutInfo = shotRes.layout_info || null;
+            if (shotRes.ok && shotRes.screenshot_base64) {
+              screenshotBase64 = shotRes.screenshot_base64;
+              screenshotMime = shotRes.screenshot_mime || "image/jpeg";
+            } else if (shotRes.screenshot_error) {
+              screenshotError = shotRes.screenshot_error;
+            }
+          }
+        }
+
         return {
           ...currentTab,
           title: first.title || currentTab.title,
@@ -1104,6 +1130,10 @@ async function handleReadTabs(params = {}) {
           click_outcome: clickOutcome,
           scroll_outcome: scrollOutcome,
           hydration_outcome: hydrationOutcome,
+          layout_info: layoutInfo,
+          screenshot_base64: screenshotBase64,
+          screenshot_mime: screenshotMime,
+          screenshot_error: screenshotError,
           embedded_documents: mergedEmbeddedDocs,
           media_items: mediaItems,
           media_errors: mediaErrors,
@@ -1545,6 +1575,140 @@ async function hydrateTabWithBriefFocus(
 }
 
 /**
+ * Captures a JPEG viewport screenshot of `tabId` with optional Set-of-Mark `[ref]` overlay badges
+ * and 2D spatial layout telemetry. Serialized per Chrome window via `withWindowFocusLock`, never
+ * calls `chrome.windows.update`, and unconditionally removes overlay badges + restores the window's
+ * prior active tab inside `finally` even if `captureVisibleTab` throws.
+ */
+async function captureTabScreenshotWithSoM(tabId, windowId, options = {}) {
+  // Bounds extension/compositor calls so occluded or minimized OS windows fail fast
+  // while preserving DOM Markdown and 2D layout telemetry instead of hanging the RPC.
+  const withBoundedTimeout = (promise, ms, label) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`${label}_timeout_${ms}ms`)), ms);
+      Promise.resolve(promise).then(
+        (val) => {
+          clearTimeout(timer);
+          resolve(val);
+        },
+        (err) => {
+          clearTimeout(timer);
+          reject(err);
+        }
+      );
+    });
+
+  return withWindowFocusLock(windowId, async () => {
+    let liveTab;
+    try {
+      liveTab = await chrome.tabs.get(tabId);
+    } catch (_e) {
+      return { ok: false, screenshot_base64: null, screenshot_mime: "image/jpeg", screenshot_error: "tab_unavailable", layout_info: null, focus_restored: false };
+    }
+    if (!liveTab) {
+      return { ok: false, screenshot_base64: null, screenshot_mime: "image/jpeg", screenshot_error: "tab_unavailable", layout_info: null, focus_restored: false };
+    }
+
+    const targetWinId = typeof liveTab.windowId === "number" ? liveTab.windowId : windowId;
+    let priorActiveTabId = null;
+    if (!liveTab.active && chrome.tabs && typeof chrome.tabs.query === "function") {
+      try {
+        const queryOpts = typeof targetWinId === "number" ? { windowId: targetWinId, active: true } : { active: true };
+        const activeTabs = await chrome.tabs.query(queryOpts);
+        if (Array.isArray(activeTabs) && activeTabs[0] && typeof activeTabs[0].id === "number" && activeTabs[0].id !== tabId) {
+          priorActiveTabId = activeTabs[0].id;
+        }
+      } catch (_qErr) {}
+    }
+
+    let focusApplied = false;
+    let restored = false;
+    let layoutInfo = null;
+    let screenshotBase64 = null;
+    let errMsg = null;
+
+    try {
+      if (!liveTab.active && chrome.tabs && typeof chrome.tabs.update === "function") {
+        await chrome.tabs.update(tabId, { active: true });
+        focusApplied = true;
+        // Brief settle delay lets Chromium paint the newly activated tab before grabbing its frame buffer
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+
+      if (chrome.scripting && typeof chrome.scripting.executeScript === "function") {
+        try {
+          const overlayRes = await withBoundedTimeout(
+            chrome.scripting.executeScript({
+              target: { tabId },
+              func: renderSetOfMarkOverlayInFrame,
+              args: [{ annotate: options.annotate !== false, maxBadges: Number(options.maxBadges) || 90 }],
+            }),
+            4000,
+            "overlay"
+          );
+          if (Array.isArray(overlayRes) && overlayRes[0] && overlayRes[0].result) {
+            layoutInfo = overlayRes[0].result;
+          }
+        } catch (ovErr) {
+          errMsg = `overlay_error: ${ovErr && ovErr.message ? ovErr.message : String(ovErr)}`;
+        }
+      }
+
+      if (!chrome.tabs || typeof chrome.tabs.captureVisibleTab !== "function") {
+        errMsg = errMsg || "captureVisibleTab_unavailable";
+      } else {
+        const dataUrl = await withBoundedTimeout(
+          chrome.tabs.captureVisibleTab(targetWinId, { format: "jpeg", quality: 72 }),
+          5000,
+          "captureVisibleTab"
+        );
+        if (typeof dataUrl === "string" && dataUrl.length > 0) {
+          screenshotBase64 = dataUrl.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "");
+        } else {
+          errMsg = errMsg || "captureVisibleTab_empty";
+        }
+      }
+    } catch (capErr) {
+      errMsg = capErr && capErr.message ? capErr.message : String(capErr);
+    } finally {
+      // Unconditionally remove injected SoM badges before releasing focus so the user never sees stuck overlays
+      if (chrome.scripting && typeof chrome.scripting.executeScript === "function") {
+        try {
+          await withBoundedTimeout(
+            chrome.scripting.executeScript({
+              target: { tabId },
+              func: removeSetOfMarkOverlayInFrame,
+            }),
+            2000,
+            "overlay_cleanup"
+          );
+        } catch (_rmErr) {}
+      }
+      if (focusApplied && priorActiveTabId !== null && chrome.tabs && typeof chrome.tabs.update === "function") {
+        try {
+          const priorStillOpen = await chrome.tabs.get(priorActiveTabId);
+          if (priorStillOpen) {
+            await chrome.tabs.update(priorActiveTabId, { active: true });
+            restored = true;
+          }
+        } catch (_restErr) {
+          restored = false;
+        }
+      }
+    }
+
+    return {
+      ok: Boolean(screenshotBase64),
+      screenshot_base64: screenshotBase64,
+      screenshot_mime: "image/jpeg",
+      screenshot_error: screenshotBase64 ? null : errMsg,
+      layout_info: layoutInfo,
+      focus_restored: restored,
+    };
+  });
+}
+
+/**
  * Closes 1-20 explicit Chrome tabs by integer `tab_id` while protecting pinned tabs by default.
  *
  * Signature & Parameters:
@@ -1866,5 +2030,6 @@ if (typeof module !== "undefined" && module.exports) {
     handleOpenTabs,
     handleCloseTabs,
     handleFillForm,
+    captureTabScreenshotWithSoM,
   };
 }

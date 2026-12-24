@@ -10,6 +10,7 @@ import math
 import mimetypes
 from pathlib import Path
 import queue
+import re
 import sys
 import threading
 import time
@@ -58,6 +59,11 @@ from nexus.agent.runtime import (
 # Upload storage directory for chat image attachments
 UPLOADS_DIR = PROJECT_ROOT / "logs" / "uploads"
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Ephemeral browser media & Set-of-Mark screenshot directory (14-day TTL managed by `cache_gc.py`)
+BROWSER_MEDIA_DIR = PROJECT_ROOT / "logs" / "browser_media"
+_SAFE_MEDIA_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_ALLOWED_BROWSER_MEDIA_EXTS = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif"})
 
 # 20MB maximum allowed upload file size
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
@@ -407,6 +413,47 @@ async def get_uploaded_image(filename: str):
 
     mime, _ = mimetypes.guess_type(str(file_path))
     return FileResponse(file_path, media_type=mime or "application/octet-stream")
+
+
+# Serves read-only Set-of-Mark screenshots and captured browser images to `/audit` and Thinking Panel.
+# Mounted under `/api/agents/browser-media/` (not `/api/browser/*`) so token-authenticated `<img>` tags
+# work across localhost, LAN Wi-Fi, and Tailscale mobile PWA without weakening loopback RPC guards.
+@router.get("/browser-media/{folder}/{filename}")
+async def get_browser_media_image(folder: str, filename: str):
+    """Serve a strictly contained image from `logs/browser_media/{folder}/{filename}`."""
+    if (
+        not _SAFE_MEDIA_SEGMENT_RE.match(folder)
+        or not _SAFE_MEDIA_SEGMENT_RE.match(filename)
+        or folder.startswith(".")
+        or filename.startswith(".")
+        or ".." in folder
+        or ".." in filename
+    ):
+        raise HTTPException(status_code=400, detail="Invalid browser media path segment.")
+
+    ext = Path(filename).suffix.lower()
+    if ext not in _ALLOWED_BROWSER_MEDIA_EXTS:
+        raise HTTPException(status_code=403, detail="Disallowed browser media file extension.")
+
+    media_root = BROWSER_MEDIA_DIR.resolve()
+    folder_path = BROWSER_MEDIA_DIR / folder
+    file_path = folder_path / filename
+
+    if folder_path.is_symlink() or file_path.is_symlink():
+        raise HTTPException(status_code=403, detail="Symlink browser media access is forbidden.")
+
+    resolved_file = file_path.resolve()
+    if not resolved_file.is_relative_to(media_root):
+        raise HTTPException(status_code=403, detail="Browser media path escapes allowed root.")
+    if not resolved_file.is_file():
+        raise HTTPException(status_code=404, detail="Browser media image not found (may have expired from cache).")
+
+    mime, _ = mimetypes.guess_type(str(resolved_file))
+    return FileResponse(
+        resolved_file,
+        media_type=mime or "image/jpeg",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 # ── Routes ────────────────────────────────────────────────────

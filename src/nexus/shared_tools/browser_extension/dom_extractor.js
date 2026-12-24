@@ -68,6 +68,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   const framePrefix = isSubframe ? `s${computeShortHash(currentUrl || "sub")}` : "f0";
   let refCounter = 0;
   let mediaCounter = 0;
+  // Cap icon-only fallback refs per frame so decorative icon grids never flood tool output or SoM badges
+  let iconFallbackCounter = 0;
+  const MAX_ICON_FALLBACK_REFS = 30;
   // Shared element & URL registries prevent double-stamping media or duplicating embedded PDFs/downloads across passes
   const seenMediaEls = new Set();
   const embeddedDocuments = [];
@@ -339,12 +342,37 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     }
     if (el.hasAttribute && el.hasAttribute("data-e2e-send-text-button")) return true;
 
+    // Include semantic icon hints (`data-icon`, child `<svg data-icon>` / `<use href>`) so icon-only delete/save/pay
+    // buttons never bypass non-destructive safety checks even when visible text and aria-label are empty.
+    let iconHintParts = "";
+    try {
+      const elDataIcon = el.getAttribute ? el.getAttribute("data-icon") || "" : "";
+      const elDataAction = el.getAttribute ? el.getAttribute("data-action") || "" : "";
+      const childHints = [];
+      if (typeof el.querySelector === "function") {
+        const iconNode = el.querySelector("svg, i, [data-icon]");
+        if (iconNode) {
+          childHints.push(
+            (iconNode.getAttribute && iconNode.getAttribute("data-icon")) || "",
+            (iconNode.getAttribute && iconNode.getAttribute("aria-label")) || "",
+            iconNode.className ? String(iconNode.className.baseVal || iconNode.className) : ""
+          );
+        }
+        const useNode = el.querySelector("use");
+        if (useNode && useNode.getAttribute) {
+          childHints.push(useNode.getAttribute("href") || useNode.getAttribute("xlink:href") || "");
+        }
+      }
+      iconHintParts = [elDataIcon, elDataAction, ...childHints].filter(Boolean).join(" ").toLowerCase();
+    } catch (_e) {}
+
     const attrBundle = [
       el.className ? el.className.toString() : "",
       el.id || "",
       el.getAttribute ? el.getAttribute("name") || "" : "",
       el.getAttribute ? el.getAttribute("data-testid") || "" : "",
       el.getAttribute ? el.getAttribute("data-e2e") || "" : "",
+      iconHintParts,
     ]
       .join(" ")
       .toLowerCase();
@@ -361,6 +389,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       (el.getAttribute && el.getAttribute("title")) || "",
       labelledByText,
       shadowHostLabel,
+      iconHintParts,
     ]
       .join(" ")
       .replace(/\s+/g, " ")
@@ -876,6 +905,90 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return states.length > 0 ? `, ${states.join(", ")}` : "";
   };
 
+  // Rescues unlabeled icon-only buttons/toggles via semantic attributes (`data-testid`, `data-icon`,
+  // `<svg aria-label>`, `<use href>`, icon library classes) while keeping safety-blocked icons unstamped.
+  const extractIconFallbackLabel = (el) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return "";
+    const ICON_CLASS_RE = /(?:^|\s)(?:fa|bi|lucide|icon|mdi|ri)-([a-z0-9-]{2,32})/i;
+    const cleanToken = (raw) => {
+      if (!raw || typeof raw !== "string") return "";
+      let s = raw.trim();
+      if (!s) return "";
+      // Strip SVG fragment prefixes (`#icon-chevron-right` -> `chevron-right`) and trailing random hashes
+      if (s.includes("#")) s = s.split("#").pop() || s;
+      s = s.replace(/^icon[-_]/i, "").replace(/[-_][a-f0-9]{6,}$/i, "");
+      s = s.replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim().toLowerCase();
+      if (!s || s.length < 2 || /^(?:svg|img|btn|button|icon|fa|bi|mdi|ri)$/i.test(s)) return "";
+      return s.slice(0, 40);
+    };
+
+    const rawCandidates = [];
+    if (el.getAttribute) {
+      for (const attr of ["data-testid", "data-test", "data-qa", "data-icon", "data-action", "name"]) {
+        const val = el.getAttribute(attr);
+        if (val) rawCandidates.push(val);
+      }
+    }
+
+    let hasVisualIconChild = false;
+    const iconChild =
+      typeof el.querySelector === "function" ? el.querySelector("svg, i, img, span[class*='icon'], [data-icon]") : null;
+    if (iconChild) {
+      hasVisualIconChild = true;
+      if (iconChild.getAttribute) {
+        const svgAria = iconChild.getAttribute("aria-label") || "";
+        const childDataIcon = iconChild.getAttribute("data-icon") || "";
+        if (svgAria) rawCandidates.push(svgAria);
+        if (childDataIcon) rawCandidates.push(childDataIcon);
+      }
+      const clsStr = iconChild.className ? String(iconChild.className.baseVal || iconChild.className) : "";
+      const clsMatch = clsStr.match(ICON_CLASS_RE);
+      if (clsMatch && clsMatch[1]) rawCandidates.push(clsMatch[1]);
+    }
+
+    if (typeof el.querySelector === "function") {
+      const useEl = el.querySelector("use");
+      if (useEl && useEl.getAttribute) {
+        const useHref = useEl.getAttribute("href") || useEl.getAttribute("xlink:href") || "";
+        if (useHref) {
+          hasVisualIconChild = true;
+          rawCandidates.push(useHref);
+        }
+      }
+    }
+
+    const selfCls = el.className ? String(el.className.baseVal || el.className) : "";
+    const selfClsMatch = selfCls.match(ICON_CLASS_RE);
+    if (selfClsMatch && selfClsMatch[1]) rawCandidates.push(selfClsMatch[1]);
+
+    // Safety guard: reject if ANY extracted hint token matches mutating/destructive blocklists
+    const hintHaystack = [selfCls, ...rawCandidates].join(" ").toLowerCase();
+    if (hintHaystack && (BLOCKED_CLICK_RE.test(hintHaystack) || BLOCKED_ATTR_RE.test(hintHaystack))) {
+      return "";
+    }
+
+    for (const cand of rawCandidates) {
+      const cleaned = cleanToken(cand);
+      if (cleaned) {
+        // Double-check normalized multi-word text (e.g. `deleteRow` -> `delete row`) against safety regex
+        if (BLOCKED_CLICK_RE.test(cleaned)) return "";
+        return cleaned;
+      }
+    }
+
+    // Last-resort generic label strictly for explicit icon-bearing controls without any text or hint token
+    if (hasVisualIconChild) {
+      const tag = (el.tagName || "").toUpperCase();
+      const role = ((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
+      const isExplicitBtn =
+        tag === "BUTTON" ||
+        role === "button" ||
+        Boolean(el.hasAttribute && (el.hasAttribute("aria-expanded") || el.hasAttribute("aria-haspopup")));
+      if (isExplicitBtn) return "icon-button";
+    }
+    return "";
+  };
+
   // Classifies non-input clickable controls (ARIA roles, `<summary>`, disclosure triggers, and compact `cursor: pointer` SPA items)
   const classifyInteractiveElement = (el, navCtx = null) => {
     if (!stampRefs || !el || el.nodeType !== Node.ELEMENT_NODE) return null;
@@ -887,7 +1000,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     // 1. Native <button>
     if (tag === "BUTTON") {
       if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
-      return { kind: "Button", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+      return { kind: "Button", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: true };
     }
 
     // 2. Explicit ARIA interactive roles (skip form-control roles handled earlier in nodeToMarkdown)
@@ -903,7 +1016,8 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     };
     if (Object.prototype.hasOwnProperty.call(ROLE_KIND_MAP, role)) {
       if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
-      return { kind: ROLE_KIND_MAP[role], stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+      const allowIcon = role === "button" || role === "tab" || role === "menuitem" || role === "treeitem";
+      return { kind: ROLE_KIND_MAP[role], stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: allowIcon };
     }
 
     // 3. Native disclosure/accordion header <summary>
@@ -915,7 +1029,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     // 4. Disclosure / dropdown / flyout triggers (`aria-expanded` or non-listbox `aria-haspopup`)
     if (hasExpandedAttr || (hasPopup && hasPopup !== "listbox" && hasPopup !== "false")) {
       if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
-      return { kind: "Toggle", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
+      return { kind: "Toggle", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: true };
     }
 
     // 5. Non-semantic clickable SPA elements (`<div>`, `<span>`, `<li>`) with pointer cursor / tabindex / onclick / nav context
@@ -2050,7 +2164,76 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           if (refId) {
             return `\n\`[${interactiveSpec.kind}: ${ctrlLabel}${interactiveSpec.stateSuffix}, ref=${refId}]\`\n`;
           }
+        } else if (!ctrlLabel && interactiveSpec.allowEmptyIcon && iconFallbackCounter < MAX_ICON_FALLBACK_REFS) {
+          // Rescue unlabeled icon-only buttons/toggles (bounded cap) so cheap models & SoM badges can address them
+          const fallbackLbl = extractIconFallbackLabel(el);
+          if (fallbackLbl) {
+            iconFallbackCounter += 1;
+            const refId = assignFormRef(el);
+            if (refId) {
+              return `\n\`[${interactiveSpec.kind} (icon): ${fallbackLbl}${interactiveSpec.stateSuffix}, ref=${refId}]\`\n`;
+            }
+          }
         }
+      }
+    }
+
+    // Structured definition lists (`<dl><dt><dd>`, including single-level grouping `<div>` wrappers)
+    // emit paired `- **Term:** Value` lines while keeping inner links and `[ref=...]` controls intact.
+    if (tag === "DL") {
+      const pairs = [];
+      let pendingTerms = [];
+      const pushTerm = (dtNode) => {
+        const termTxt = (nodeToMarkdown(dtNode, listDepth, skipBoilerplate) || "")
+          .replace(/\s+/g, " ")
+          .replace(/^\*\*|\*\*$/g, "")
+          .trim();
+        if (termTxt) pendingTerms.push(termTxt);
+      };
+      const pushDef = (ddNode) => {
+        const defMd = (nodeToMarkdown(ddNode, listDepth + 1, skipBoilerplate) || "")
+          .replace(/[ \t]*\n+[ \t]*/g, " ")
+          .replace(/\s{2,}/g, " ")
+          .trim();
+        if (!defMd) return;
+        if (pendingTerms.length > 0) {
+          pairs.push(`- **${pendingTerms.join(" / ")}:** ${defMd}`);
+          pendingTerms = [];
+        } else {
+          pairs.push(`- ${defMd}`);
+        }
+      };
+      const walkDlLevel = (container, allowWrapperDiv) => {
+        const kids = container && container.childNodes ? Array.from(container.childNodes) : [];
+        for (const k of kids) {
+          if (!k || k.nodeType !== Node.ELEMENT_NODE || isElementHidden(k, skipBoilerplate)) continue;
+          const kTag = (k.tagName || "").toUpperCase();
+          if (kTag === "DL") continue; // Preserve nested `<dl>` isolation inside `<dd>` serialization
+          if (kTag === "DT") {
+            pushTerm(k);
+          } else if (kTag === "DD") {
+            pushDef(k);
+          } else if (allowWrapperDiv && (kTag === "DIV" || kTag === "SECTION")) {
+            walkDlLevel(k, false);
+          }
+        }
+      };
+      walkDlLevel(el, true);
+      if (pendingTerms.length > 0) {
+        pairs.push(`- **${pendingTerms.join(" / ")}:** (empty)`);
+      }
+      if (pairs.length > 0) {
+        return `\n\n${pairs.join("\n")}\n\n`;
+      }
+    }
+
+    // Standalone ARIA term/definition pairing outside native `<dl>` (common in React/MUI detail panels)
+    if (tag !== "DT" && elRole === "term") {
+      const termTxt = renderChildren().replace(/\s+/g, " ").trim();
+      if (termTxt) {
+        const nextEl = el.nextElementSibling || null;
+        const nextRole = nextEl && nextEl.getAttribute ? (nextEl.getAttribute("role") || "").toLowerCase() : "";
+        return nextRole === "definition" ? `\n- **${termTxt}:** ` : `\n**${termTxt}:** `;
       }
     }
 
@@ -2632,7 +2815,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         selectedContentRoots.length = 0;
         selectedContentRoots.push(document.body);
       }
-      if (bodyMarkdown.length < 200 && document.body) {
+      // Preserve rendered Markdown whenever `[ref=...]` controls were stamped so compact <200-char
+      // forms, modals, or icon toolbars never lose their actionable ref handles to raw `innerText`.
+      if (bodyMarkdown.length < 200 && !(stampRefs && refCounter > 0) && document.body) {
         bodyMarkdown = (document.body.innerText || document.body.textContent || "").trim();
         if (selectedContentRoots.length === 0) {
           selectedContentRoots.push(document.body);
@@ -3802,6 +3987,18 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     };
   };
 
+  // Count visible collapsed disclosures (`aria-expanded="false"` and closed `<details>`) so agents
+  // immediately spot expandable sections hiding additional fields or detail rows.
+  let collapsedDisclosuresCount = 0;
+  try {
+    const collapsedNodes = querySelectorAllDeep('[aria-expanded="false"], details:not([open])', document);
+    for (const cNode of collapsedNodes) {
+      if (!isElementHidden(cNode, false)) {
+        collapsedDisclosuresCount += 1;
+      }
+    }
+  } catch (_e) {}
+
   return {
     title: document.title || "",
     url: currentUrl,
@@ -3822,6 +4019,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       total: visibleControls.length,
       filled: filledControlsCount,
       empty_required: emptyRequiredCount,
+      collapsed_disclosures: collapsedDisclosuresCount,
     },
     page_status: pageStatus,
     media_count: mediaCounter,
