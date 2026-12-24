@@ -239,3 +239,253 @@ def test_three_strike_stuck_detector_aborts_infinite_loop(monkeypatch: pytest.Mo
     assert "Browser Task BLOCKED" in receipt
     assert "Stuck-loop circuit breaker aborted" in receipt
     assert llm_call_idx["n"] == 3
+
+
+def test_url_in_text_punctuation_stripping_and_malformed_host_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Trailing prose punctuation in `goal` URLs is stripped and malformed hostnames are rejected."""
+    monkeypatch.setattr(
+        bw,
+        "list_tabs",
+        lambda **_kw: {"ok": True, "data": {"tabs": [{"tab_id": 202, "title": "Jobs", "url": "https://hiring.cafe/", "active": True}]}},
+    )
+    sandbox, err = bw._initialize_sandbox(
+        goal="On https://hiring.cafe, search for AI Engineer! Then check https://example.org/docs.",
+        tab_ids=[202],
+        start_urls=None,
+        group_name=None,
+        profile=None,
+    )
+    assert err is None and sandbox is not None
+    assert "hiring.cafe" in sandbox.allowed_domains
+    assert "hiring.cafe," not in sandbox.allowed_domains
+    assert "example.org" in sandbox.allowed_domains
+
+    # Direct call with malformed host containing comma/semicolon must be ignored
+    sandbox.allow_url_origin("https://bad,host.com/path")
+    assert "bad,host.com" not in sandbox.allowed_hosts
+    assert not any("," in d for d in sandbox.allowed_domains)
+
+
+def test_start_urls_prehydration_and_redirect_origin_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`start_urls` pre-hydrates tab 1, admits redirected `hiringcafe.com`, and keeps SSRF/unapproved blocks intact."""
+    shot_path = _make_fake_jpg(tmp_path / "hc_pre.jpg")
+    captured_wire_calls: list[list[Any]] = []
+    emitted_events: list[dict[str, Any]] = []
+    llm_idx = {"n": 0}
+
+    unsub = bw.trace_bus.subscribe(lambda evt: emitted_events.append(evt)) if hasattr(bw, "trace_bus") else None
+    from nexus.core.trace import trace_bus as real_trace_bus
+
+    if unsub is None:
+        unsub = real_trace_bus.subscribe(lambda evt: emitted_events.append(evt))
+
+    responses = [
+        # Leg 1 Step 1: navigate directly to post-redirect URL `/job/ai-1` (must succeed!)
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "n1", "name": "browser_step", "args": {"tab_id": 303, "navigate_url": "https://hiringcafe.com/job/ai-1"}}],
+        ),
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "f1", "name": "complete_or_handoff", "args": {"status": "completed", "summary": "Read redirected job posting."}}],
+        ),
+    ]
+
+    def fake_invoke(*, messages: list[Any], **_kw: Any) -> AIMessage:
+        captured_wire_calls.append(list(messages))
+        idx = llm_idx["n"]
+        llm_idx["n"] += 1
+        return responses[idx]
+
+    fake_base = MagicMock()
+    fake_base.bind_tools.return_value = MagicMock()
+    monkeypatch.setattr(bw, "get_chat_model", lambda **_kw: fake_base)
+    monkeypatch.setattr(bw, "_invoke_llm_with_resilience", fake_invoke)
+    monkeypatch.setattr(
+        bw,
+        "open_tabs",
+        lambda **_kw: {"ok": True, "data": {"tabs": [{"tab_id": 303, "url": "https://hiring.cafe/"}]}},
+    )
+
+    read_urls: list[str] = []
+
+    def fake_read_tabs(**kw: Any) -> dict[str, Any]:
+        nav = kw.get("navigate_url")
+        landed = nav or "https://hiringcafe.com/"
+        read_urls.append(landed)
+        return {
+            "ok": True,
+            "bridge_version": "1.8.0",
+            "data": {
+                "bridge_version": "1.8.0",
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "tabs": [
+                    {
+                        "tab_id": 303,
+                        "title": "HiringCafe",
+                        "url": landed,
+                        "ok": True,
+                        "char_count": 900,
+                        "cache_delta": "initial" if nav is None else "changed",
+                        "markdown": (
+                            "## Navigation & Sidebar Controls\n- [Search](https://hiringcafe.com/) `[ref=f0_99]`\n\n"
+                            "`[Input (combobox): ref=f0_5, placeholder=\"Job title\"]`\n"
+                            "[Job Posting](https://hiringcafe.com/job/ai-1)\n"
+                        ),
+                        "screenshot": {"path": shot_path, "width": 64, "height": 48, "bytes": 400, "annotated_count": 2},
+                        "layout_info": {"layout_archetype": "split-pane (left-sidebar + main)", "viewport_width": 1280, "viewport_height": 800, "pages_tall": 2, "in_viewport_refs": 2, "below_fold_refs": 0},
+                    }
+                ],
+            },
+        }
+
+    monkeypatch.setattr(bw, "read_tabs", fake_read_tabs)
+    try:
+        receipt = bw.execute_browser_task(
+            "On https://hiring.cafe, open an AI job.",
+            start_urls=["https://hiring.cafe"],
+            visual_mode="always",
+            max_relays=2,
+            steps_per_relay=3,
+        )
+    finally:
+        unsub()
+
+    assert "Browser Task COMPLETED" in receipt
+    # Pre-hydration loaded https://hiringcafe.com/ before Leg 1 Turn 1 AND admitted `hiringcafe.com`
+    assert read_urls[0] == "https://hiringcafe.com/"
+    assert read_urls[1] == "https://hiringcafe.com/job/ai-1"
+    boot_prompt = str(captured_wire_calls[0][1].content)
+    assert "Pre-Hydrated Opening Tab" in boot_prompt
+    assert "hiringcafe.com" in boot_prompt
+    assert "https://hiringcafe.com/job/ai-1" in boot_prompt
+    assert any(
+        (e.get("data") or {}).get("browser_audit", {}).get("step_in_leg") == 0
+        for e in emitted_events
+    )
+
+    # Confirm loopback / private IP / unapproved external redirects stay hard-blocked
+    sb = bw.BrowserTaskSandbox(allowed_tab_ids={1}, allowed_domains={"hiring.cafe"})
+    assert sb.admit_redirect_origin("http://127.0.0.1:8000/secret") is False
+    assert sb.admit_redirect_origin("http://192.168.1.5/admin") is False
+    assert sb.admit_redirect_origin("https://hiringcafe.com/") is True
+    assert sb.is_navigation_allowed("https://evil.example.org/phish")[0] is False
+
+
+def test_blocked_fill_diagnostics_submit_search_baton_dedup_and_handoff_no_crash(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocked fills return `ok=False` + exact reasons, skip verify screenshot, label clicks, dedup batons, and handle explicit handoff."""
+    verify_calls = {"n": 0}
+    sandbox = bw.BrowserTaskSandbox(allowed_tab_ids={55})
+    sandbox.allow_url_origin("https://hiringcafe.com/")
+    state = bw.BrowserRelayState(
+        task_id="diag55",
+        goal="Search AI",
+        cache_key="cache://browser_task/diag55",
+        allowed_tab_ids=[55],
+        allowed_domains=["hiringcafe.com"],
+    )
+    tools = {t.name: t for t in bw._build_worker_tools(sandbox, state, visual_mode="always", conversation_id="nexus_primary")}
+
+    monkeypatch.setattr(
+        bw,
+        "fill_form",
+        lambda **kw: {
+            "ok": True,
+            "data": {
+                "tab_id": 55,
+                "url": "https://hiringcafe.com/",
+                "title": "HiringCafe",
+                "filled_count": 0,
+                "blocked_count": 1,
+                "skipped_count": 0,
+                "not_found_count": 0,
+                "search_triggered_count": 0,
+                "results": [
+                    {
+                        "ref": "f0_32",
+                        "tag": "BUTTON",
+                        "label": "Industry",
+                        "status": "blocked",
+                        "reason": "Navigation, button, menu, tab, and submit controls cannot be filled.",
+                    }
+                ],
+            },
+        },
+    )
+    monkeypatch.setattr(
+        bw,
+        "read_tabs",
+        lambda **kw: (
+            verify_calls.__setitem__("n", verify_calls["n"] + 1)
+            or {
+                "ok": True,
+                "bridge_version": "1.8.0",
+                "data": {
+                    "requested_count": 1,
+                    "succeeded_count": 1,
+                    "tabs": [
+                        {
+                            "tab_id": 55,
+                            "title": "HiringCafe",
+                            "url": "https://hiringcafe.com/classic",
+                            "ok": True,
+                            "char_count": 500,
+                            "cache_delta": "changed",
+                            "click_outcome": {"ref": "f0_37", "status": "clicked", "label": "Sort by: Relevance", "tag": "BUTTON"},
+                            "markdown": "# Classic\n[Job Posting](https://hiringcafe.com/job/99)",
+                        }
+                    ],
+                },
+            }
+        ),
+    )
+
+    tools["browser_fill"].invoke({"tab_id": 55, "fields": {"f0_32": "AI Engineer"}, "submit_search": True})
+    assert verify_calls["n"] == 0  # skipped redundant screenshot when filled_count == 0
+    assert state.draft_fills[0]["ok"] is False
+    assert state.draft_fills[0]["submit_search"] is True
+    assert "f0_32" in state.action_log[-1] and "ok=False" in state.action_log[-1]
+    assert "submit_search=True" in state.action_log[-1]
+    assert "cannot be filled" in state.action_log[-1]
+    audit_fill = state.consume_last_tool_audit()
+    assert audit_fill is not None and audit_fill["ok"] is False
+    assert "f0_32 (Industry)" in (audit_fill["reason"] or "")
+
+    tools["browser_step"].invoke({"tab_id": 55, "click_ref": "f0_37"})
+    assert 'click=f0_37("Sort by: Relevance" BUTTON -> clicked)' in state.action_log[-1]
+    assert "url=https://hiringcafe.com/classic" in state.action_log[-1]
+
+    # Baton parser & explicit complete_or_handoff never duplicate summary verbatim into remaining
+    s1, r1 = bw._parse_structured_baton("PROGRESS: Opened feed.\nNEXT: Click Job Posting link.", has_more_relays=True)
+    assert s1 == "Opened feed." and r1 == "Click Job Posting link."
+    s2, r2 = bw._parse_structured_baton("Only wrote one sentence.", has_more_relays=True)
+    assert s2 != r2 and r2 != ""
+    tools["complete_or_handoff"].invoke({"status": "handoff", "summary": "Same text", "remaining_steps": "Same text"})
+    assert state.leg_remaining != state.leg_summary
+
+    # Full loop explicit `handoff` regression test (previously threw UnboundLocalError on `reason`)
+    fake_base = MagicMock()
+    fake_base.bind_tools.return_value = MagicMock()
+    monkeypatch.setattr(bw, "get_chat_model", lambda **_kw: fake_base)
+    monkeypatch.setattr(
+        bw,
+        "list_tabs",
+        lambda **_kw: {"ok": True, "data": {"tabs": [{"tab_id": 55, "title": "HC", "url": "https://hiringcafe.com/", "active": True}]}},
+    )
+    seq = [
+        AIMessage(content="", tool_calls=[{"id": "h1", "name": "complete_or_handoff", "args": {"status": "handoff", "summary": "Leg 1 done", "remaining_steps": "Leg 1 done"}}]),
+        AIMessage(content="", tool_calls=[{"id": "c1", "name": "complete_or_handoff", "args": {"status": "completed", "summary": "Finished."}}]),
+    ]
+    ptr = {"i": 0}
+    monkeypatch.setattr(
+        bw,
+        "_invoke_llm_with_resilience",
+        lambda **_kw: seq[ptr.__setitem__("i", ptr["i"] + 1) or ptr["i"] - 1],
+    )
+    receipt = bw.execute_browser_task("Handoff test", tab_ids=[55], visual_mode="off", max_relays=2, steps_per_relay=3)
+    assert "Browser Task COMPLETED" in receipt

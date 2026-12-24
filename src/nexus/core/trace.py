@@ -210,6 +210,7 @@ class AgentTracer:
         agent_id: Optional[str] = None,
         parent_id: Optional[str] = None,
         thread_id: Optional[str] = None,
+        quiet: bool = False,
     ):
         self.agent_name = agent_name
         self.color = color
@@ -219,6 +220,8 @@ class AgentTracer:
         self.parent_id = parent_id
         # Explicit conversation thread UUID if bound to a specific thread lifecycle
         self.thread_id = thread_id
+        # Suppresses terminal ANSI output when True (used by MCP audit wrappers to keep stdio pure)
+        self.quiet = bool(quiet)
         # Resolves color code string; defaults to white if color is not in lookup table
         self.color_code = COLORS.get(color, COLORS["white"])
         # Monotonically increasing step counter within this agent's lifecycle
@@ -230,6 +233,8 @@ class AgentTracer:
 
     def _print(self, icon: str, message: str):
         """Prints formatted message immediately with flush=True, routing to stderr under stdio MCP."""
+        if self.quiet:
+            return
         # Route trace logs directly to `sys.stderr` whenever running inside stdio MCP so concurrent
         # tool/subagent calls never write ANSI lines onto the JSON-RPC `stdout` pipe.
         out_stream = sys.stderr if os.environ.get("NEXUS_STDIO_MCP") == "1" else sys.stdout

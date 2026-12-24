@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Coroutine, Dict, List, Optional, Set
@@ -1037,11 +1038,33 @@ def _save_tab_media_items(tab: Dict[str, Any]) -> None:
         tab["markdown"] = f"{existing_md}\n\n{media_section}".strip() if existing_md else media_section
 
 
+# Bounded per-(conversation_id, tab_id) full-page content hashes so `text_filter`/`selector`
+# slices never reset a tab's full-page diff baseline and SPA `pushState` URL changes report
+# `changed`/`unchanged` instead of falsely resetting to `initial`.
+_MAX_TAB_FULL_BASELINES = 256
+_TAB_FULL_BASELINE_LOCK = threading.Lock()
+_TAB_FULL_BASELINE_HASHES: "OrderedDict[tuple[str, int], str]" = OrderedDict()
+
+
+def reset_tab_full_baselines(conversation_id: Optional[str] = None) -> None:
+    """Clear stored full-page tab delta baselines globally (`None`) or for a specific `conversation_id`."""
+    with _TAB_FULL_BASELINE_LOCK:
+        if conversation_id is None:
+            _TAB_FULL_BASELINE_HASHES.clear()
+            return
+        prefix = conversation_id.strip()
+        if not prefix:
+            return
+        stale_keys = [k for k in _TAB_FULL_BASELINE_HASHES if k[0] == prefix or k[0].startswith(f"{prefix}:")]
+        for k in stale_keys:
+            _TAB_FULL_BASELINE_HASHES.pop(k, None)
+
+
 # Extracts valid DOM reads from `read_tabs()` output, compares against prior captures for state-delta
-# flagging (`initial` / `unchanged` / `changed`), stores in SQLite WAL (`conversation_cache`),
+# flagging (`initial` / `unchanged` / `changed` / `sliced`), stores in SQLite WAL (`conversation_cache`),
 # and attaches each tab's assigned `cache://tab/<slug>` handle.
 # Sliced reads (`selector` or `text_filter`) cache under a dedicated slice key (`source_url=None`)
-# so partial slices never overwrite full-page captures keyed by `(conversation_id, source_url)`.
+# and NEVER overwrite the per-tab full-page baseline hash used by subsequent full-page reads.
 def _store_read_tabs_in_conversation_cache(
     result: Dict[str, Any],
     conversation_id: Optional[str] = None,
@@ -1110,18 +1133,48 @@ def _store_read_tabs_in_conversation_cache(
                 store_url = raw_url
                 store_title = f"{title} [Profile: {prof_label}]" if prof_label else title
 
-            # Compute deterministic content delta against any earlier capture of the same URL/slice in this conversation
+            # Compute deterministic content delta against any earlier capture of the same URL/slice
+            # or the tab's last full-page baseline hash (preserving continuity across slices & SPA URL changes).
+            curr_hash = hashlib.sha256(
+                md_text.replace("\r\n", "\n").strip().encode("utf-8")
+            ).hexdigest()
+            raw_tid = tab.get("tab_id")
+            has_valid_tid = isinstance(raw_tid, int) and not isinstance(raw_tid, bool)
+            baseline_key = (convo_id, int(raw_tid)) if has_valid_tid else None
+
+            with _TAB_FULL_BASELINE_LOCK:
+                tab_baseline_hash = _TAB_FULL_BASELINE_HASHES.get(baseline_key) if baseline_key is not None else None
+
             delta_status = "initial"
-            if lookup_ref:
-                prior = get_capture(convo_id, lookup_ref)
+            prior = get_capture(convo_id, lookup_ref) if lookup_ref else None
+            if is_sliced:
                 if prior is not None:
                     prior_hash = hashlib.sha256(
                         str(prior.get("content") or "").replace("\r\n", "\n").strip().encode("utf-8")
                     ).hexdigest()
-                    curr_hash = hashlib.sha256(
-                        md_text.replace("\r\n", "\n").strip().encode("utf-8")
+                    delta_status = "unchanged" if prior_hash == curr_hash else "changed"
+                elif tab_baseline_hash is not None:
+                    delta_status = "sliced"
+                else:
+                    delta_status = "initial"
+            else:
+                if prior is not None:
+                    prior_hash = hashlib.sha256(
+                        str(prior.get("content") or "").replace("\r\n", "\n").strip().encode("utf-8")
                     ).hexdigest()
                     delta_status = "unchanged" if prior_hash == curr_hash else "changed"
+                elif tab_baseline_hash is not None:
+                    delta_status = "unchanged" if tab_baseline_hash == curr_hash else "changed"
+                else:
+                    delta_status = "initial"
+
+                if baseline_key is not None:
+                    with _TAB_FULL_BASELINE_LOCK:
+                        _TAB_FULL_BASELINE_HASHES[baseline_key] = curr_hash
+                        _TAB_FULL_BASELINE_HASHES.move_to_end(baseline_key)
+                        while len(_TAB_FULL_BASELINE_HASHES) > _MAX_TAB_FULL_BASELINES:
+                            _TAB_FULL_BASELINE_HASHES.popitem(last=False)
+
             tab["cache_delta"] = delta_status
 
             cache_key = put_capture(

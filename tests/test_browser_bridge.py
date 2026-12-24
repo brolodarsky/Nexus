@@ -885,6 +885,7 @@ def test_read_tabs_slice_forwarding_formatting_and_cache_isolation() -> None:
         )
 
     # 2. Full-page capture is preserved when a sliced read targets the same URL
+    browser_bridge.reset_tab_full_baselines("conv-slice-test")
     tok = set_hitl_execution_context(conversation_id="conv-slice-test", thread_id="conv-slice-test")
     try:
         full_reply = {
@@ -939,11 +940,12 @@ def test_read_tabs_slice_forwarding_formatting_and_cache_isolation() -> None:
             r_slice_1 = browser_bridge.read_tabs(tab_ids=[501], text_filter="Tue - 12/15")
             slice_tab_1 = r_slice_1["data"]["tabs"][0]
             assert slice_tab_1["cache_key"] != full_key
-            assert slice_tab_1["cache_delta"] == "initial"
+            assert slice_tab_1["cache_delta"] == "sliced"
 
             md_slice = browser_bridge.format_tab_reads_as_markdown(r_slice_1)
             assert '**Slice Filter:** `text_filter="Tue - 12/15"`' in md_slice
             assert "30 chars (filtered from 1,200 chars)" in md_slice
+            assert "Sliced view" in md_slice
 
         # Repeating the exact same slice returns 'unchanged', while full capture at raw URL stays intact
         with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", return_value=json.loads(json.dumps(sliced_reply))):
@@ -955,6 +957,58 @@ def test_read_tabs_slice_forwarding_formatting_and_cache_isolation() -> None:
         assert "### Mon - 12/14" in full_stored["content"]
     finally:
         reset_hitl_execution_context(tok)
+        browser_bridge.reset_tab_full_baselines("conv-slice-test")
+
+
+def test_cache_delta_preserves_full_page_baseline_across_slices_and_spa_url_changes() -> None:
+    """Verify slices return `sliced` without resetting baseline, and SPA pushState URL changes return `changed`."""
+    from nexus.core.hitl_queue import reset_hitl_execution_context, set_hitl_execution_context
+
+    convo = "conv-spa-delta-test"
+    browser_bridge.reset_tab_full_baselines(convo)
+    tok = set_hitl_execution_context(conversation_id=convo, thread_id=convo)
+    try:
+        def _mk_reply(url: str, md: str, text_filter: str | None = None) -> dict[str, Any]:
+            tab: dict[str, Any] = {
+                "tab_id": 777,
+                "title": "HiringCafe",
+                "url": url,
+                "ok": True,
+                "char_count": len(md),
+                "truncated": False,
+                "markdown": md,
+            }
+            if text_filter:
+                tab["slice_filter"] = {"selector": None, "text_filter": text_filter}
+                tab["unfiltered_char_count"] = 42000
+            return {
+                "ok": True,
+                "bridge_version": browser_bridge.EXPECTED_BRIDGE_VERSION,
+                "data": {"bridge_version": browser_bridge.EXPECTED_BRIDGE_VERSION, "requested_count": 1, "succeeded_count": 1, "tabs": [tab]},
+            }
+
+        # Step 1: initial full read
+        with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", return_value=_mk_reply("https://hiringcafe.com/", "# Homepage\n4M jobs")):
+            r1 = browser_bridge.read_tabs(tab_ids=[777])
+            assert r1["data"]["tabs"][0]["cache_delta"] == "initial"
+
+        # Step 2: text_filter slice on same tab -> `sliced` (does not clobber full-page baseline)
+        with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", return_value=_mk_reply("https://hiringcafe.com/", "AI Engineer card", "AI Engineer")):
+            r2 = browser_bridge.read_tabs(tab_ids=[777], text_filter="AI Engineer")
+            assert r2["data"]["tabs"][0]["cache_delta"] == "sliced"
+
+        # Step 3: SPA pushState changed URL to `/classic?searchState=...` -> `changed` (NOT `initial`)
+        with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", return_value=_mk_reply("https://hiringcafe.com/classic?searchState=AI", "# Classic\n24k AI jobs")):
+            r3 = browser_bridge.read_tabs(tab_ids=[777])
+            assert r3["data"]["tabs"][0]["cache_delta"] == "changed"
+
+        # Step 4: identical content at a different SPA URL still reports `unchanged` against tab baseline
+        with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", return_value=_mk_reply("https://hiringcafe.com/classic?searchState=AI&p=0", "# Classic\n24k AI jobs")):
+            r4 = browser_bridge.read_tabs(tab_ids=[777])
+            assert r4["data"]["tabs"][0]["cache_delta"] == "unchanged"
+    finally:
+        reset_hitl_execution_context(tok)
+        browser_bridge.reset_tab_full_baselines(convo)
 
 
 def test_version_drift_callout_deduplicated_per_conversation() -> None:

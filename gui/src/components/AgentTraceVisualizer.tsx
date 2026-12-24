@@ -908,6 +908,10 @@ function TraceStepCard({
                 <span className="px-1.5 py-0.2 rounded bg-slate-500/20 border border-slate-500/35 text-slate-300 text-[0.6rem] font-mono">
                   ⚪ No-Op
                 </span>
+              ) : browserAudit.cache_delta === "sliced" ? (
+                <span className="px-1.5 py-0.2 rounded bg-purple-500/15 border border-purple-500/35 text-purple-300 text-[0.6rem] font-mono">
+                  ✂️ Sliced
+                </span>
               ) : null}
             </span>
           )}

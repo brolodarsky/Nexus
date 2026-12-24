@@ -388,25 +388,45 @@ def build_fill_form_audit(
 
     blocked_count = int(data.get("blocked_count") or 0)
     filled_count = int(data.get("filled_count") or 0)
-    action_status = "blocked" if (blocked_count > 0 and filled_count == 0) else ("ok" if ok else "error")
+    skipped_count = int(data.get("skipped_count") or 0)
+    not_found_count = int(data.get("not_found_count") or 0)
+    effective_ok = bool(ok) and not (
+        filled_count == 0 and (blocked_count > 0 or not_found_count > 0 or skipped_count > 0)
+    )
+    action_status = (
+        "blocked"
+        if (filled_count == 0 and blocked_count > 0)
+        else ("ok" if effective_ok else "error")
+    )
+
+    reason_text: Optional[str] = None if ok else _truncate(res.get("error") or "", 200)
+    if not reason_text and not effective_ok:
+        first_fail = next(
+            (o for o in fill_outcomes if o.get("status") in ("blocked", "not_found", "skipped")),
+            None,
+        )
+        if first_fail:
+            lbl = f" ({first_fail['label']})" if first_fail.get("label") else ""
+            why = first_fail.get("reason") or first_fail.get("status")
+            reason_text = _truncate(f"{first_fail['ref']}{lbl}: {why}", 220)
 
     return {
         "schema_version": BROWSER_AUDIT_SCHEMA_VERSION,
         "source": source,
         "action_kind": "fill_form",
         "action_status": action_status,
-        "ok": ok,
+        "ok": effective_ok,
         "tab_id": data.get("tab_id") or (verify_tab or {}).get("tab_id"),
         "profile_label": data.get("profile_label"),
         "url": str(data.get("url") or (verify_tab or {}).get("url") or ""),
         "title": _truncate(data.get("title") or (verify_tab or {}).get("title") or "", 120),
         "target_label": f"{filled_count} filled, {blocked_count} blocked"
         + (" (+search)" if submit_search else ""),
-        "reason": None if ok else _truncate(res.get("error") or "", 200),
+        "reason": reason_text,
         "filled_count": filled_count,
         "blocked_count": blocked_count,
-        "skipped_count": int(data.get("skipped_count") or 0),
-        "not_found_count": int(data.get("not_found_count") or 0),
+        "skipped_count": skipped_count,
+        "not_found_count": not_found_count,
         "submit_search": bool(submit_search),
         "fill_outcomes": fill_outcomes,
         "screenshot": _extract_screenshot_payload(verify_tab),

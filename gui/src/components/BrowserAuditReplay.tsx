@@ -100,6 +100,13 @@ function DeltaBadge({ delta, status, stuckStrike }: { delta?: string | null; sta
       </span>
     );
   }
+  if (delta === "sliced") {
+    return (
+      <span className="px-1.5 py-0.5 rounded text-[0.6rem] font-mono border bg-purple-500/15 border-purple-500/35 text-purple-300">
+        ✂️ Sliced
+      </span>
+    );
+  }
   if (delta === "initial") {
     return (
       <span className="px-1.5 py-0.5 rounded text-[0.6rem] font-mono border bg-sky-500/15 border-sky-500/35 text-sky-300">

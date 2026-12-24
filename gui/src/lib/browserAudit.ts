@@ -286,9 +286,11 @@ function parseLegacyBrowserMarkdown(
     ? "unchanged"
     : stateText.includes("changed")
       ? "changed"
-      : stateText.includes("initial")
-        ? "initial"
-        : null;
+      : stateText.includes("sliced")
+        ? "sliced"
+        : stateText.includes("initial")
+          ? "initial"
+          : null;
 
   let actionKind: BrowserActionKind = "read";
   let targetRef: string | null = null;

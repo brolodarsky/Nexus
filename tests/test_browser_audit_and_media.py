@@ -273,3 +273,102 @@ def test_agent_tracer_tool_result_merges_metadata_without_clobbering_core_keys()
     assert data["result"] == "ok-output"
     assert data["call_id"] == "call_1"
     assert data["browser_audit"] == {"action_kind": "click"}
+
+
+def test_mcp_run_browser_task_persists_run_snapshot_with_zero_stdout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Standalone MCP `run_browser_task` persists a `source='mcp'` run + `browser_summary` to temp `chats.db` with 0 stdout."""
+    import asyncio
+    import sys
+
+    from langchain_core.messages import AIMessage
+
+    from nexus.agent import browser_worker as bw
+    from nexus.core import chats_db
+    from nexus.mcp.server import mcp
+
+    test_db = tmp_path / "test_chats.db"
+    monkeypatch.setattr(chats_db, "DB_PATH", test_db)
+    chats_db.init_db()
+
+    shot_file = tmp_path / "logs" / "browser_media" / "demo_77" / "som_1_ab.jpg"
+    shot_file.parent.mkdir(parents=True, exist_ok=True)
+    shot_file.write_bytes(_make_jpeg_bytes())
+
+    fake_base = MagicMock()
+    fake_base.bind_tools.return_value = MagicMock()
+    monkeypatch.setattr(bw, "get_chat_model", lambda **_kw: fake_base)
+    monkeypatch.setattr(
+        bw,
+        "list_tabs",
+        lambda **_kw: {"ok": True, "data": {"tabs": [{"tab_id": 77, "title": "Demo", "url": "https://demo.example.com/", "active": True}]}},
+    )
+    monkeypatch.setattr(
+        bw,
+        "read_tabs",
+        lambda **_kw: {
+            "ok": True,
+            "bridge_version": "1.8.0",
+            "data": {
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "tabs": [
+                    {
+                        "tab_id": 77,
+                        "title": "Demo",
+                        "url": "https://demo.example.com/",
+                        "ok": True,
+                        "char_count": 300,
+                        "cache_delta": "initial",
+                        "markdown": "# Demo\nValue: 42",
+                        "screenshot": {
+                            "path": str(shot_file).replace("\\", "/"),
+                            "width": 64,
+                            "height": 48,
+                            "bytes": 500,
+                            "annotated_count": 1,
+                        },
+                        "layout_info": {
+                            "layout_archetype": "single-column",
+                            "viewport_width": 1280,
+                            "viewport_height": 800,
+                            "pages_tall": 1,
+                            "in_viewport_refs": 1,
+                            "below_fold_refs": 0,
+                        },
+                    }
+                ],
+            },
+        },
+    )
+    seq = [
+        AIMessage(content="", tool_calls=[{"id": "t1", "name": "browser_step", "args": {"tab_id": 77}}]),
+        AIMessage(content="", tool_calls=[{"id": "t2", "name": "complete_or_handoff", "args": {"status": "completed", "summary": "Done"}}]),
+    ]
+    ptr = {"i": 0}
+    monkeypatch.setattr(bw, "_invoke_llm_with_resilience", lambda **_kw: seq[ptr.__setitem__("i", ptr["i"] + 1) or ptr["i"] - 1])
+
+    buf_stdout = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", buf_stdout)
+    monkeypatch.setenv("NEXUS_CONVERSATION_ID", "mcp-audit-test-conv")
+    try:
+        asyncio.run(mcp.call_tool("run_browser_task", {"goal": "Read demo tab", "tab_ids": [77], "visual_mode": "always"}))
+    finally:
+        monkeypatch.delenv("NEXUS_CONVERSATION_ID", raising=False)
+
+    assert buf_stdout.getvalue() == ""
+    runs = chats_db.list_run_records(limit=10)
+    assert len(runs) == 1
+    run_id = runs[0]["run_id"]
+    rec = chats_db.get_run_record(run_id)
+    assert rec is not None
+    assert rec["source"] == "mcp"
+    b_sum = (rec.get("metadata") or {}).get("browser_summary") or {}
+    assert b_sum.get("steps", 0) >= 1
+    assert b_sum.get("screenshots", 0) >= 1
+    assert any(
+        ((e.get("data") or {}).get("browser_audit") or {}).get("screenshot", {}).get("url")
+        == "/api/agents/browser-media/demo_77/som_1_ab.jpg"
+        for e in rec["trace_events"]
+    )

@@ -46,6 +46,12 @@ def reset_version_drift_warnings(conversation_id: Optional[str] = None) -> None:
         matching = [k for k in _SEEN_VERSION_DRIFT if k == prefix or k.startswith(child_prefix)]
         for k in matching:
             del _SEEN_VERSION_DRIFT[k]
+    try:
+        from nexus.shared_tools.browser_bridge import reset_tab_full_baselines
+
+        reset_tab_full_baselines(conversation_id)
+    except Exception:
+        pass
 
 
 def _format_profile_summary_line(profiles: Any) -> Optional[str]:
@@ -288,6 +294,8 @@ def format_tab_reads_as_markdown(
                 state_parts.append("Unchanged since last read")
             elif delta == "changed":
                 state_parts.append("Changed since last read")
+            elif delta == "sliced":
+                state_parts.append("Sliced view")
             if page_status == "404_or_error":
                 state_parts.append("Page: ⚠️ 404/Error")
             elif page_status == "ok":
