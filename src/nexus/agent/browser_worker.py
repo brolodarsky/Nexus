@@ -85,10 +85,12 @@ from nexus.shared_tools.browser_bridge import (
 
 # Hard per-leg context cap keeping cheap models under pricing cliffs (e.g. Haiku 5.5 100k 5x step-up)
 # and preventing attention rot across multi-step browser exploration.
-MAX_LEG_INPUT_TOKENS: int = 28_000
+MAX_LEG_INPUT_TOKENS: int = 65_000
 MAX_CROSS_ORIGIN_QUERY_LEN: int = 300
 STUCK_STRIKE_WARNING: int = 2
 STUCK_STRIKE_ABORT: int = 3
+# Pure bookkeeping tools never touch Chrome and should not consume browser step budget
+_BOOKKEEPING_TOOLS = frozenset({"record_finding", "complete_or_handoff"})
 VisualMode = Literal["auto", "always", "off"]
 
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s)\]>\"'`]+", flags=re.IGNORECASE)
@@ -903,11 +905,41 @@ def _build_worker_tools(
             elif blocked_popup:
                 if sandbox.admit_click_popup_target(blocked_popup):
                     state.allowed_domains = sorted(sandbox.allowed_domains)
-                    popup_note = (
-                        f"\n\n[POPUP URL CAPTURED & ADMITTED: Chrome blocked window.open() without user gesture; "
-                        f"target={blocked_popup} — call `browser_step(tab_id={tab_id}, navigate_url=\"{blocked_popup}\")` "
-                        "to open it in-tab.]"
-                    )
+                    if blocked_popup != url:
+                        follow_res = read_tabs(
+                            tab_ids=[tab_id],
+                            max_chars=clamped_chars,
+                            include_refs=True,
+                            navigate_url=blocked_popup,
+                            capture_screenshot=want_shot,
+                            annotate_refs=True,
+                            selector=selector,
+                            text_filter=text_filter,
+                            profile=sandbox.profile,
+                        )
+                        follow_tabs = (follow_res.get("data") or {}).get("tabs") or [] if follow_res.get("ok") else []
+                        if follow_tabs and isinstance(follow_tabs[0], dict) and follow_tabs[0].get("ok", True):
+                            res = follow_res
+                            tab = follow_tabs[0]
+                            url = str(tab.get("url") or blocked_popup)
+                            click_out["auto_followed_popup"] = True
+                            tab["click_outcome"] = click_out
+                            popup_note = (
+                                f"\n\n[POPUP AUTO-FOLLOWED IN-TAB: Chrome blocked new-tab popup; "
+                                f"navigated tab {tab_id} directly to `{url}`.]"
+                            )
+                        else:
+                            popup_note = (
+                                f"\n\n[POPUP URL CAPTURED & ADMITTED: Chrome blocked window.open() without user gesture; "
+                                f"target={blocked_popup} — call `browser_step(tab_id={tab_id}, navigate_url=\"{blocked_popup}\")` "
+                                "to open it in-tab.]"
+                            )
+                    else:
+                        popup_note = (
+                            f"\n\n[POPUP URL CAPTURED & ADMITTED: Chrome blocked window.open() without user gesture; "
+                            f"target={blocked_popup} — call `browser_step(tab_id={tab_id}, navigate_url=\"{blocked_popup}\")` "
+                            "to open it in-tab.]"
+                        )
                 else:
                     popup_note = (
                         f"\n\n[POPUP URL CAPTURED (OUTSIDE SANDBOX): Chrome blocked window.open(); "
@@ -950,7 +982,12 @@ def _build_worker_tools(
             state.set_pending_screenshot(str(shot_info["path"]), layout_summary=layout_summary)
         elif layout_summary:
             state.latest_layout_summary = layout_summary
-        state.update_tab_snapshot(tab_id, tab)
+        is_sliced_read = bool(
+            (isinstance(selector, str) and selector.strip())
+            or (isinstance(text_filter, str) and text_filter.strip())
+        )
+        if not is_sliced_read or tab_id not in state.tab_snapshots:
+            state.update_tab_snapshot(tab_id, tab)
 
         action_bits = []
         if clean_nav:
@@ -1367,8 +1404,8 @@ def execute_browser_task(
     profile: Optional[str] = None,
     model_tier: Literal["low", "ultralow"] = "low",
     visual_mode: VisualMode = "auto",
-    max_relays: int = 3,
-    steps_per_relay: int = 6,
+    max_relays: int = 4,
+    steps_per_relay: int = 15,
 ) -> str:
     """Run a sandboxed, multi-relay cheap-model browser worker and return a compact review receipt."""
     clean_goal = str(goal or "").strip()
@@ -1377,8 +1414,8 @@ def execute_browser_task(
 
     eff_tier: Literal["low", "ultralow"] = "ultralow" if model_tier == "ultralow" else "low"
     eff_visual: VisualMode = visual_mode if visual_mode in ("auto", "always", "off") else "auto"
-    eff_max_relays = max(1, min(5, int(max_relays or 3)))
-    eff_steps_per_relay = max(2, min(12, int(steps_per_relay or 6)))
+    eff_max_relays = max(1, min(8, int(max_relays or 4)))
+    eff_steps_per_relay = max(2, min(30, int(steps_per_relay or 15)))
 
     parent_ctx = get_hitl_execution_context()
     parent_convo = parent_ctx.get("conversation_id") or get_active_conversation_id() or "nexus_primary"
@@ -1529,12 +1566,17 @@ def execute_browser_task(
                 HumanMessage(content=state.build_leg_prompt(leg_idx, eff_max_relays)),
             ]
 
-            for step_idx in range(1, eff_steps_per_relay + 1):
+            browser_steps_in_leg = 0
+            llm_turns_in_leg = 0
+            max_llm_turns_in_leg = eff_steps_per_relay + 8
+
+            while browser_steps_in_leg < eff_steps_per_relay and llm_turns_in_leg < max_llm_turns_in_leg:
                 if is_thread_cancelled(parent_convo) or is_thread_cancelled(parent_thread):
                     raise InterruptedError("Browser worker cancelled by user via Stop & Revert.")
 
-                total_steps += 1
-                state.current_step_in_leg = step_idx
+                llm_turns_in_leg += 1
+                prospective_step = browser_steps_in_leg + 1
+                state.current_step_in_leg = prospective_step
                 # Build ephemeral wire list: attach ONLY the latest single SoM screenshot on this call
                 # (never retained inside `leg_messages`, preventing multi-image bloat and ToolMessage 400s).
                 wire_messages: list[BaseMessage] = list(leg_messages)
@@ -1561,14 +1603,13 @@ def execute_browser_task(
                         pass
 
                 # Ephemeral final-step wrap-up nudge so relays preserve partial verified findings
-                if step_idx == eff_steps_per_relay and state.visited_tabs and (leg_idx == eff_max_relays or not state.findings):
+                if prospective_step == eff_steps_per_relay and state.visited_tabs and (leg_idx == eff_max_relays or not state.findings):
                     wire_messages.append(
                         HumanMessage(
                             content=(
-                                f"[STEP BUDGET NOTICE: This is step {step_idx}/{eff_steps_per_relay} of relay "
-                                f"{leg_idx}/{eff_max_relays}. If any verified target info, cards, or URLs are already "
-                                "visible in the page, call `record_finding(...)` right now (you may pair it with another "
-                                "tool call in the same turn) so findings are saved before the relay rotates.]"
+                                f"[STEP BUDGET NOTICE: This is browser step {prospective_step}/{eff_steps_per_relay} of relay "
+                                f"{leg_idx}/{eff_max_relays}. Calling `record_finding(...)` does NOT cost a browser step — "
+                                "save any verified target info, cards, or URLs right now before the relay rotates.]"
                             )
                         )
                     )
@@ -1581,7 +1622,7 @@ def execute_browser_task(
                 local_tracer.llm_call(
                     metadata={
                         "llm_call_id": llm_call_id,
-                        "turn": step_idx,
+                        "turn": llm_turns_in_leg,
                         "leg": leg_idx,
                         "model_tier": eff_tier,
                         "model_name": model_name,
@@ -1618,8 +1659,17 @@ def execute_browser_task(
                         {"leg": leg_idx, "status": "completed", "summary": state.leg_summary, "remaining_steps": ""}
                     )
                     state.persist_to_cache(parent_convo)
-                    local_tracer.agent_end(f"Completed in {step_idx} step(s)")
+                    local_tracer.agent_end(f"Completed in {browser_steps_in_leg} step(s)")
                     break
+
+                # Bookkeeping-only turns (`record_finding` / `complete_or_handoff`) do not burn browser steps
+                used_browser_action = any(
+                    str(tc.get("name") or "") not in _BOOKKEEPING_TOOLS for tc in tool_calls
+                )
+                if used_browser_action:
+                    browser_steps_in_leg += 1
+                    total_steps += 1
+                    state.current_step_in_leg = browser_steps_in_leg
 
                 for tc in tool_calls:
                     tc_name = str(tc.get("name") or "unknown")
@@ -1677,7 +1727,7 @@ def execute_browser_task(
                                 cache_key=state.cache_key,
                                 leg=leg_idx,
                                 max_relays=eff_max_relays,
-                                step_in_leg=step_idx,
+                                step_in_leg=browser_steps_in_leg,
                                 stuck_strike=state.stuck_counter,
                             )
                         },
@@ -1697,7 +1747,7 @@ def execute_browser_task(
                         }
                     )
                     state.persist_to_cache(parent_convo)
-                    local_tracer.agent_end(f"Finished ({final_status}) in {step_idx} step(s)")
+                    local_tracer.agent_end(f"Finished ({final_status}) in {browser_steps_in_leg} step(s)")
                     break
 
                 if state.leg_signal == "handoff":
@@ -1722,20 +1772,21 @@ def execute_browser_task(
                                 cache_key=state.cache_key,
                                 leg=leg_idx,
                                 max_relays=eff_max_relays,
-                                step_in_leg=step_idx,
+                                step_in_leg=browser_steps_in_leg,
                             )
                         },
                     )
                     state.persist_to_cache(parent_convo)
-                    local_tracer.agent_end(f"Handed off after {step_idx} step(s)")
+                    local_tracer.agent_end(f"Handed off after {browser_steps_in_leg} step(s)")
                     break
 
                 # Relay boundary check: if step count or token window ceiling hit, request 1 concise baton summary
-                hit_window = step_idx >= eff_steps_per_relay or turn_in >= MAX_LEG_INPUT_TOKENS
+                hit_step_cap = browser_steps_in_leg >= eff_steps_per_relay or llm_turns_in_leg >= max_llm_turns_in_leg
+                hit_window = hit_step_cap or turn_in >= MAX_LEG_INPUT_TOKENS
                 if hit_window:
                     reason = (
-                        f"step cap ({step_idx}/{eff_steps_per_relay})"
-                        if step_idx >= eff_steps_per_relay
+                        f"step cap ({browser_steps_in_leg}/{eff_steps_per_relay})"
+                        if hit_step_cap
                         else f"token window ({turn_in:,}/{MAX_LEG_INPUT_TOKENS:,})"
                     )
                     zero_findings_note = (
@@ -1788,7 +1839,7 @@ def execute_browser_task(
                                 cache_key=state.cache_key,
                                 leg=leg_idx,
                                 max_relays=eff_max_relays,
-                                step_in_leg=step_idx,
+                                step_in_leg=browser_steps_in_leg,
                             )
                         },
                     )

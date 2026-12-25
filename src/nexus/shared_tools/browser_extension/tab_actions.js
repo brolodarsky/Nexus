@@ -117,7 +117,7 @@ function checkSpaDomReadyInFrame() {
     const hasUnhydratedSearchShell =
       /\bjob\s+title\s+or\s+keyword\b/i.test(bodyText) &&
       typeof document.querySelector === "function" &&
-      !document.querySelector('input:not([type="hidden"]), [role="combobox"], [role="searchbox"]');
+      !document.querySelector('input[type="text"], input[type="search"], input:not([type]), [role="combobox"], [role="searchbox"]');
     if (hasUnhydratedSearchShell) {
       return { ready: false, reason: "hiringcafe_hydrating_controls" };
     }
@@ -1411,7 +1411,7 @@ function hoverElementByRefInFrame(refId) {
 }
 
 /**
- * Self-contained Set-of-Mark (SoM) visual badge overlay & 2D spatial layout analyzer (`v1.8.1`).
+ * Self-contained Set-of-Mark (SoM) visual badge overlay & 2D spatial layout analyzer (`v1.8.2`).
  *
  * Paints high-contrast `[ref]` pill badges directly over in-viewport `[data-nexus-ref]` controls
  * (including open Shadow DOM controls) so cheap vision models can map visual layout directly to

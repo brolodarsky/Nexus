@@ -71,6 +71,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   // Cap icon-only fallback refs per frame so decorative icon grids never flood tool output or SoM badges
   let iconFallbackCounter = 0;
   const MAX_ICON_FALLBACK_REFS = 30;
+  // Cap standalone primary-body card/action `<a href>` refs so dense directories never flood SoM badges
+  let bodyLinkRefCounter = 0;
+  const MAX_BODY_LINK_REFS = 80;
   // Shared element & URL registries prevent double-stamping media or duplicating embedded PDFs/downloads across passes
   const seenMediaEls = new Set();
   const embeddedDocuments = [];
@@ -1651,10 +1654,45 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       if (!rawText && !downloadAttr) return "";
       const displayLabel = rawText || downloadAttr || "Download";
       const navCtx = stampRefs ? inspectNavContext(el) : null;
+      const isInlineProseAnchor = (anchorEl, labelLen) => {
+        let curr = getParentOrHost(anchorEl);
+        for (let d = 0; curr && d < 2; d += 1) {
+          const pTag = (curr.tagName || "").toUpperCase();
+          if (pTag === "P" || pTag === "BLOCKQUOTE") {
+            const pLen = (curr.textContent || "").replace(/\s+/g, " ").trim().length;
+            return pLen > labelLen + 45;
+          }
+          curr = getParentOrHost(curr);
+        }
+        return false;
+      };
+      const isOpacityZeroLink = (anchorEl) => {
+        try {
+          const st = window.getComputedStyle(anchorEl);
+          return Boolean(st && st.opacity !== undefined && st.opacity !== "" && parseFloat(st.opacity) === 0);
+        } catch (_e) {
+          return false;
+        }
+      };
       if (resolvedHref) {
         let refId = "";
-        if (stampRefs && (isDownloadOrDoc || (navCtx && navCtx.inChrome)) && !isControlDisabled(el) && !isBlockedClickElement(el)) {
+        const eligibleChromeOrDoc = isDownloadOrDoc || Boolean(navCtx && navCtx.inChrome);
+        const eligibleBodyActionLink =
+          !eligibleChromeOrDoc &&
+          bodyLinkRefCounter < MAX_BODY_LINK_REFS &&
+          displayLabel.length <= 100 &&
+          !isOpacityZeroLink(el) &&
+          !isInlineProseAnchor(el, displayLabel.length);
+        if (
+          stampRefs &&
+          (eligibleChromeOrDoc || eligibleBodyActionLink) &&
+          !isControlDisabled(el) &&
+          !isBlockedClickElement(el)
+        ) {
           refId = assignFormRef(el);
+          if (refId && eligibleBodyActionLink) {
+            bodyLinkRefCounter += 1;
+          }
         }
         if (isDownloadOrDoc) {
           recordDownloadLink(resolvedHref, displayLabel, downloadAttr || "", refId);

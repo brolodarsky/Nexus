@@ -38,24 +38,29 @@ def test_multi_relay_handoff_preserves_append_only_findings_and_vision_hygiene(
     llm_call_idx = {"n": 0}
 
     scripted_responses = [
-        # Leg 1, Step 1: inspect tab 101 (captures SoM screenshot)
+        # Leg 1, Turn 1 (browser step 1/2): inspect tab 101 (captures SoM screenshot)
         AIMessage(
             content="",
             tool_calls=[{"id": "tc1", "name": "browser_step", "args": {"tab_id": 101}}],
         ),
-        # Leg 1, Step 2: record Finding #1 (hits steps_per_relay=2 -> baton cutoff next)
+        # Leg 1, Turn 2 (bookkeeping only -> 0 browser steps!): record Finding #1
         AIMessage(
             content="",
             tool_calls=[{"id": "tc2", "name": "record_finding", "args": {"title": "Claim #1", "content": "Approved $420", "source_url": "https://portal.example.com/claims/1"}}],
         ),
+        # Leg 1, Turn 3 (browser step 2/2 -> hits steps_per_relay=2!): second inspect
+        AIMessage(
+            content="",
+            tool_calls=[{"id": "tc2b", "name": "browser_step", "args": {"tab_id": 101}}],
+        ),
         # Leg 1 baton summary (unbound base LLM)
         AIMessage(content="Recorded Claim #1; proceed to Claim #2."),
-        # Leg 2, Step 1: record Finding #2
+        # Leg 2, Turn 1: record Finding #2
         AIMessage(
             content="",
             tool_calls=[{"id": "tc3", "name": "record_finding", "args": {"title": "Claim #2", "content": "Pending $180", "source_url": "https://portal.example.com/claims/2"}}],
         ),
-        # Leg 2, Step 2: complete task
+        # Leg 2, Turn 2: complete task
         AIMessage(
             content="",
             tool_calls=[{"id": "tc4", "name": "complete_or_handoff", "args": {"status": "completed", "summary": "Captured both claims."}}],
@@ -85,9 +90,9 @@ def test_multi_relay_handoff_preserves_append_only_findings_and_vision_hygiene(
         "read_tabs",
         lambda **_kw: {
             "ok": True,
-            "bridge_version": "1.8.1",
+            "bridge_version": "1.8.2",
             "data": {
-                "bridge_version": "1.8.1",
+                "bridge_version": "1.8.2",
                 "requested_count": 1,
                 "succeeded_count": 1,
                 "tabs": [
@@ -117,6 +122,8 @@ def test_multi_relay_handoff_preserves_append_only_findings_and_vision_hygiene(
 
     assert "Browser Task COMPLETED" in receipt
     assert "Relays:** 2/2" in receipt
+    # Pure bookkeeping turns (`record_finding` / `complete_or_handoff`) cost 0 browser steps
+    assert "Steps:** 2" in receipt
     assert "Claim #1" in receipt and "Approved $420" in receipt
     assert "Claim #2" in receipt and "Pending $180" in receipt
     assert shot_path in receipt
@@ -132,14 +139,15 @@ def test_multi_relay_handoff_preserves_append_only_findings_and_vision_hygiene(
         )
 
     assert _count_image_msgs(captured_wire_calls[0]) == 0
-    # Call 2 (Leg 1 Step 2): EXACTLY 1 ephemeral SoM screenshot injected
+    # Call 2 (Leg 1 Turn 2, record_finding): EXACTLY 1 ephemeral SoM screenshot injected
     assert _count_image_msgs(captured_wire_calls[1]) == 1
-    # Call 3 (baton cutoff) & Call 4 (Leg 2 Step 1): image was NOT retained in leg history!
+    # Call 3 (Leg 1 Turn 3): image was NOT retained in leg history!
     assert _count_image_msgs(captured_wire_calls[2]) == 0
+    # Call 4 (baton cutoff): 0 images
     assert _count_image_msgs(captured_wire_calls[3]) == 0
 
-    # Leg 2 boot prompt must include Finding #1 and Baton from Leg 1
-    leg2_boot_text = str(captured_wire_calls[3][1].content)
+    # Leg 2 boot prompt (Call 5) must include Finding #1 and Baton from Leg 1
+    leg2_boot_text = str(captured_wire_calls[4][1].content)
     assert "Claim #1" in leg2_boot_text
     assert "Recorded Claim #1; proceed to Claim #2." in leg2_boot_text
 
@@ -208,9 +216,9 @@ def test_three_strike_stuck_detector_aborts_infinite_loop(monkeypatch: pytest.Mo
         "read_tabs",
         lambda **_kw: {
             "ok": True,
-            "bridge_version": "1.8.1",
+            "bridge_version": "1.8.2",
             "data": {
-                "bridge_version": "1.8.1",
+                "bridge_version": "1.8.2",
                 "requested_count": 1,
                 "succeeded_count": 1,
                 "tabs": [
@@ -317,9 +325,9 @@ def test_start_urls_prehydration_and_redirect_origin_admission(
         read_urls.append(landed)
         return {
             "ok": True,
-            "bridge_version": "1.8.1",
+            "bridge_version": "1.8.2",
             "data": {
-                "bridge_version": "1.8.1",
+                "bridge_version": "1.8.2",
                 "requested_count": 1,
                 "succeeded_count": 1,
                 "tabs": [
@@ -424,7 +432,7 @@ def test_blocked_fill_diagnostics_submit_search_baton_dedup_and_handoff_no_crash
             verify_calls.__setitem__("n", verify_calls["n"] + 1)
             or {
                 "ok": True,
-                "bridge_version": "1.8.1",
+                "bridge_version": "1.8.2",
                 "data": {
                     "requested_count": 1,
                     "succeeded_count": 1,
@@ -513,7 +521,7 @@ def test_v181_worker_search_block_post_fill_digest_and_ats_popups(monkeypatch: p
         "fill_form",
         lambda **_kw: {
             "ok": True,
-            "bridge_version": "1.8.1",
+            "bridge_version": "1.8.2",
             "data": {
                 "tab_id": 55,
                 "url": "https://hiringcafe.com/",
@@ -549,12 +557,16 @@ def test_v181_worker_search_block_post_fill_digest_and_ats_popups(monkeypatch: p
         "`[Button: Search jobs, ref=f0_29]`\n"
         "---\n## Active Menus & Popovers\n\n- `[Button: AI Engineer, ref=f0_7]`\n- `[Button: Forward Deployed Engineer, ref=f0_8]`\n"
     )
-    monkeypatch.setattr(
-        bw,
-        "read_tabs",
-        lambda **kw: {
+    read_urls_seen: list[str] = []
+
+    def _fake_read_181(**kw: Any) -> dict[str, Any]:
+        nav = kw.get("navigate_url")
+        if nav:
+            read_urls_seen.append(str(nav))
+        landed = str(nav or "https://hiringcafe.com/")
+        return {
             "ok": True,
-            "bridge_version": "1.8.1",
+            "bridge_version": "1.8.2",
             "data": {
                 "requested_count": 1,
                 "succeeded_count": 1,
@@ -562,7 +574,7 @@ def test_v181_worker_search_block_post_fill_digest_and_ats_popups(monkeypatch: p
                     {
                         "tab_id": 55,
                         "title": "HiringCafe",
-                        "url": "https://hiringcafe.com/",
+                        "url": landed,
                         "ok": True,
                         "char_count": len(hc_verify_md),
                         "cache_delta": "changed",
@@ -581,8 +593,9 @@ def test_v181_worker_search_block_post_fill_digest_and_ats_popups(monkeypatch: p
                     }
                 ],
             },
-        },
-    )
+        }
+
+    monkeypatch.setattr(bw, "read_tabs", _fake_read_181)
 
     fill_out = tools["browser_fill"].invoke({"tab_id": 55, "fields": {"f0_5": "AI Engineer"}, "submit_search": True})
     assert "search_trigger=BLOCKED" in state.action_log[-1]
@@ -601,6 +614,103 @@ def test_v181_worker_search_block_post_fill_digest_and_ats_popups(monkeypatch: p
     assert sandbox.admit_click_popup_target("https://jobs.ashbyhq.com/daisy/abc?exfil=" + "x" * 350) is False
 
     step_out = tools["browser_step"].invoke({"tab_id": 55, "click_ref": "f0_2"})
-    assert "POPUP URL CAPTURED & ADMITTED" in step_out
+    assert "POPUP AUTO-FOLLOWED IN-TAB" in step_out
+    assert "https://jobs.ashbyhq.com/daisy/abc" in read_urls_seen
     assert "ashbyhq.com" in sandbox.allowed_domains
     assert "popup_url=https://jobs.ashbyhq.com/daisy/abc" in state.action_log[-1]
+
+
+def test_v182_budget_defaults_slice_snapshot_guard_and_untrusted_popup_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify raised defaults (15x4, 65k tokens), slice snapshot preservation, and unapproved popup non-follow."""
+    import inspect
+
+    from nexus.shared_tools import shared
+
+    assert bw.MAX_LEG_INPUT_TOKENS == 65_000
+    sig_exec = inspect.signature(bw.execute_browser_task)
+    assert sig_exec.parameters["max_relays"].default == 4
+    assert sig_exec.parameters["steps_per_relay"].default == 15
+    assert shared.run_browser_task.args_schema.model_fields["max_relays"].default == 4
+    assert shared.run_browser_task.args_schema.model_fields["steps_per_relay"].default == 15
+
+    sandbox = bw.BrowserTaskSandbox(allowed_tab_ids={77})
+    sandbox.allow_url_origin("https://hiringcafe.com/")
+    state = bw.BrowserRelayState(
+        task_id="t182",
+        goal="Guard test",
+        cache_key="cache://browser_task/t182",
+        allowed_tab_ids=[77],
+        allowed_domains=["hiringcafe.com"],
+    )
+    tools = {t.name: t for t in bw._build_worker_tools(sandbox, state, visual_mode="off", conversation_id="conv_182")}
+    nav_calls: list[str] = []
+
+    def _fake_read_182(**kw: Any) -> dict[str, Any]:
+        if kw.get("navigate_url"):
+            nav_calls.append(str(kw["navigate_url"]))
+        if kw.get("text_filter"):
+            return {
+                "ok": True,
+                "bridge_version": "1.8.2",
+                "data": {
+                    "requested_count": 1,
+                    "succeeded_count": 1,
+                    "tabs": [
+                        {
+                            "tab_id": 77,
+                            "title": "HC",
+                            "url": "https://hiringcafe.com/classic",
+                            "ok": True,
+                            "char_count": 40,
+                            "cache_delta": "sliced",
+                            "markdown": "*(No sections matched)*",
+                        }
+                    ],
+                },
+            }
+        return {
+            "ok": True,
+            "bridge_version": "1.8.2",
+            "data": {
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "tabs": [
+                    {
+                        "tab_id": 77,
+                        "title": "HC",
+                        "url": "https://hiringcafe.com/classic",
+                        "ok": True,
+                        "char_count": 500,
+                        "cache_delta": "initial",
+                        "click_outcome": (
+                            {
+                                "ref": "f0_ext",
+                                "status": "clicked",
+                                "label": "External Unknown",
+                                "tag": "BUTTON",
+                                "popup_blocked_url": "https://unknown-corp.example/apply",
+                            }
+                            if kw.get("click_ref") == "f0_ext"
+                            else None
+                        ),
+                        "markdown": "[Job Posting](https://hiringcafe.com/job/1) `[ref=f0_1]`\n`[Button: Search jobs, ref=f0_8]`",
+                    }
+                ],
+            },
+        }
+
+    monkeypatch.setattr(bw, "read_tabs", _fake_read_182)
+    tools["browser_step"].invoke({"tab_id": 77})
+    orig_controls = list(state.tab_snapshots[77]["controls"])
+    assert len(orig_controls) >= 2
+
+    # Sliced miss must NOT overwrite full-page tab snapshot
+    tools["browser_step"].invoke({"tab_id": 77, "text_filter": "NO_MATCH"})
+    assert state.tab_snapshots[77]["controls"] == orig_controls
+
+    # Unapproved external popup URL must NOT be auto-followed
+    ext_out = tools["browser_step"].invoke({"tab_id": 77, "click_ref": "f0_ext"})
+    assert "OUTSIDE SANDBOX" in ext_out
+    assert nav_calls == []

@@ -2829,7 +2829,7 @@ def fill_browser_form(
 # - tab_ids / start_urls / group_name / profile: Explicit sandbox scoping (never touches unrelated background tabs).
 # - model_tier: Clamped strictly to `"low"` (default) or `"ultralow"`.
 # - visual_mode: `"auto"` (SoM screenshot on first visit & ambiguity), `"always"`, or `"off"`.
-# - max_relays / steps_per_relay: Bounded relay rotation caps (defaults 3 × 6).
+# - max_relays / steps_per_relay: Bounded relay rotation caps (defaults 4 × 15).
 @tool
 def run_browser_task(
     goal: str,
@@ -2839,8 +2839,8 @@ def run_browser_task(
     profile: Optional[str] = None,
     model_tier: Literal["low", "ultralow"] = "low",
     visual_mode: Literal["auto", "always", "off"] = "auto",
-    max_relays: int = 3,
-    steps_per_relay: int = 6,
+    max_relays: int = 4,
+    steps_per_relay: int = 15,
 ) -> str:
     """Delegate multi-step browsing, layout exploration, or form drafting to a sandboxed cheap-model visual relay worker.
 
@@ -2852,8 +2852,8 @@ def run_browser_task(
         profile: Chrome profile label/ID.
         model_tier: `"low"` or `"ultralow"`.
         visual_mode: `"auto"`, `"always"`, or `"off"`.
-        max_relays: Relay legs (`1-5`, default 3).
-        steps_per_relay: Steps/leg (`2-12`, default 6).
+        max_relays: Relay legs (`1-8`, default 4).
+        steps_per_relay: Steps/leg (`2-30`, default 15).
     """
     from nexus.agent.browser_worker import execute_browser_task
 

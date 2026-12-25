@@ -107,7 +107,7 @@ def test_dispatch_browser_command_does_not_mask_connected_fastapi_timeout(
         def get(self, url, params=None):
             resp = MagicMock()
             resp.status_code = 200
-            resp.json.return_value = {"connected": True, "metadata": {"bridge_version": "1.8.1"}}
+            resp.json.return_value = {"connected": True, "metadata": {"bridge_version": "1.8.2"}}
             return resp
 
         def post(self, url, json=None):
@@ -327,7 +327,7 @@ def test_mcp_run_browser_task_persists_run_snapshot_with_zero_stdout(
         "read_tabs",
         lambda **_kw: {
             "ok": True,
-            "bridge_version": "1.8.1",
+            "bridge_version": "1.8.2",
             "data": {
                 "requested_count": 1,
                 "succeeded_count": 1,

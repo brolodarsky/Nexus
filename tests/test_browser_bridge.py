@@ -698,7 +698,7 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
     """Verify v1.4.3 `navigate_url`/`scroll_direction` validation, `save_media` disk staging, and cache state deltas."""
     import base64
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.1"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.2"
 
     # Local parameter validation rejects unsafe navigate_url, invalid scroll_direction, and out-of-range scroll_passes
     bad_nav = browser_bridge.read_tabs(tab_ids=[1], navigate_url="javascript:alert(1)")
@@ -747,8 +747,8 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
             ]
         return {
             "ok": True,
-            "bridge_version": "1.8.1",
-            "data": {"bridge_version": "1.8.1", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_entry]},
+            "bridge_version": "1.8.2",
+            "data": {"bridge_version": "1.8.2", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_entry]},
         }
 
     # 1. Initial read with save_media=True -> stages PNG on disk, strips base64_data, sets cache_delta='initial'
@@ -1960,7 +1960,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import shared
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.1"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.2"
 
     # 1. PDF staging writes `.pdf` under BROWSER_MEDIA_DIR and rejects oversized blobs
     media_root = tmp_path / "browser_media"
@@ -2003,7 +2003,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     assert tab_pdf["saved_media"][0]["kind"] == "document"
 
     md_pdf = browser_bridge.format_tab_reads_as_markdown(
-        {"ok": True, "bridge_version": "1.8.1", "data": {"bridge_version": "1.8.1", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_pdf]}}
+        {"ok": True, "bridge_version": "1.8.2", "data": {"bridge_version": "1.8.2", "requested_count": 1, "succeeded_count": 1, "tabs": [tab_pdf]}}
     )
     assert "Embedded Documents:** 1 viewer/document URL(s) surfaced" in md_pdf
     assert "Media Capture Notes:** `media_2`: CORS blocked" in md_pdf
@@ -2012,9 +2012,9 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     # 2. `fill_form` / `fill_browser_form` omit `submit_search` by default and forward when True
     fake_fill_resp = {
         "ok": True,
-        "bridge_version": "1.8.1",
+        "bridge_version": "1.8.2",
         "data": {
-            "bridge_version": "1.8.1",
+            "bridge_version": "1.8.2",
             "tab_id": 88,
             "title": "Documents",
             "url": "https://www.buildinglink.com/documents-dashboard/resident",
@@ -2061,24 +2061,24 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
 
 
 def test_v180_version_sync_and_hydration_outcome_compat() -> None:
-    """Verify v1.8.1 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
+    """Verify v1.8.2 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
     import re
     from pathlib import Path
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.1"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.2"
     ext_dir = Path(browser_bridge.EXTENSION_DIR)
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.8.1"
+    assert manifest["version"] == "1.8.2"
     bg_src = (ext_dir / "background.js").read_text(encoding="utf-8")
     m_ver = re.search(r'const\s+BRIDGE_VERSION\s*=\s*"([^"]+)"', bg_src)
-    assert m_ver is not None and m_ver.group(1) == "1.8.1"
+    assert m_ver is not None and m_ver.group(1) == "1.8.2"
 
     # Formatter must tolerate optional `hydration_outcome` metadata cleanly without drift banners
     sample = {
         "ok": True,
-        "bridge_version": "1.8.1",
+        "bridge_version": "1.8.2",
         "data": {
-            "bridge_version": "1.8.1",
+            "bridge_version": "1.8.2",
             "requested_count": 1,
             "succeeded_count": 1,
             "tabs": [
@@ -2152,9 +2152,9 @@ def test_v180_som_screenshot_downscaling_layout_formatting_and_api_forwarding(
 
     fake_resp = {
         "ok": True,
-        "bridge_version": "1.8.1",
+        "bridge_version": "1.8.2",
         "data": {
-            "bridge_version": "1.8.1",
+            "bridge_version": "1.8.2",
             "requested_count": 1,
             "succeeded_count": 1,
             "tabs": [

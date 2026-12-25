@@ -1225,7 +1225,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.8.1" || BRIDGE_VERSION !== "1.8.1" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.8.2" || BRIDGE_VERSION !== "1.8.2" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3774,6 +3774,65 @@ runCloseTabsTests()
       }
 
       global.document = origDoc33;
+    }
+
+    // ── Test 34: v1.8.2 Checkbox Hydration False-Positive Guard & Card Action Link `[ref]` Stamping ──
+    {
+      // 34a. HiringCafe saved-search checkbox must NOT satisfy SSR text/combobox input hydration check
+      const hcChkBody = new MockNode("body");
+      hcChkBody.appendChild(new MockNode("div", {}, "Job title or keyword Location Search jobs"));
+      hcChkBody.appendChild(new MockNode("input", { type: "checkbox" }));
+      hcChkBody.appendChild(new MockNode("a", { href: "https://hiringcafe.com/job/123" }, "Engineer"));
+      const hcChkRes = vm.runInContext(
+        `(${checkSpaDomReadyInFrame.toString()})()`,
+        vm.createContext({
+          document: { readyState: "complete", body: hcChkBody, querySelector: (s) => hcChkBody.querySelector(s), querySelectorAll: (s) => hcChkBody.querySelectorAll(s) },
+          window: { location: { href: "https://hiringcafe.com/" }, getComputedStyle: () => ({ display: "block", visibility: "visible" }) },
+        })
+      );
+      if (hcChkRes.ready !== false || hcChkRes.reason !== "hiringcafe_hydrating_controls") {
+        throw new Error(`Test 34a checkbox falsely satisfied control hydration: ${JSON.stringify(hcChkRes)}`);
+      }
+      hcChkBody.appendChild(new MockNode("input", { type: "text", role: "combobox" }));
+      const hcTextRes = vm.runInContext(
+        `(${checkSpaDomReadyInFrame.toString()})()`,
+        vm.createContext({
+          document: { readyState: "complete", body: hcChkBody, querySelector: (s) => hcChkBody.querySelector(s), querySelectorAll: (s) => hcChkBody.querySelectorAll(s) },
+          window: { location: { href: "https://hiringcafe.com/" }, getComputedStyle: () => ({ display: "block", visibility: "visible" }) },
+        })
+      );
+      if (hcTextRes.ready !== true || hcTextRes.reason !== "hiringcafe_hydrated") {
+        throw new Error(`Test 34a text combobox failed to satisfy hydration: ${JSON.stringify(hcTextRes)}`);
+      }
+
+      // 34b. Standalone card link gets `[ref=f0_...]`; mid-sentence prose link & opacity-0 hover link stay unstamped
+      const origDoc34 = global.document;
+      const clRoot = new MockNode("html");
+      const clBody = clRoot.appendChild(new MockNode("body"));
+      const clMain = clBody.appendChild(new MockNode("main"));
+      const cardDiv = clMain.appendChild(new MockNode("div", { class: "job-card" }));
+      cardDiv.appendChild(new MockNode("h2", {}, "AI Engineer"));
+      const cardLink = cardDiv.appendChild(new MockNode("a", { href: "https://hiringcafe.com/job/ai-1" }, "Job Posting"));
+      const proseP = clMain.appendChild(new MockNode("p", {}, "Learn more about modern engineering culture and benefits inside our "));
+      const proseLink = proseP.appendChild(new MockNode("a", { href: "https://hiringcafe.com/about" }, "about page"));
+      proseP.appendChild(new MockTextNode(" which explains our mission in complete detail."));
+      const hoverHiddenLink = cardDiv.appendChild(
+        new MockNode("a", { href: "https://jobs.lever.co/acme/99", style: { opacity: "0" } }, "Apply Directly")
+      );
+      global.window.location.href = "https://hiringcafe.com/classic";
+      global.document = attachDocumentHelpers(clRoot, "HiringCafe", clBody);
+      const clOut = evalFunc(15000, true);
+      const cardRef = cardLink.getAttribute("data-nexus-ref");
+      if (!cardRef || !clOut.markdown.includes(`[Job Posting](https://hiringcafe.com/job/ai-1) \`[ref=${cardRef}]\``)) {
+        throw new Error(`Test 34b standalone card link missing ref: ${clOut.markdown}`);
+      }
+      if (proseLink.getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 34b inline mid-sentence prose link should NOT get a SoM ref");
+      }
+      if (hoverHiddenLink.getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 34b opacity-0 hover-hidden link should NOT get a SoM ref");
+      }
+      global.document = origDoc34;
     }
 
     global.window.location.href = origHref;
