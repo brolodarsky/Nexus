@@ -130,6 +130,7 @@ def read_vault_file_with_hitl_overlay(
     end_page: Optional[int] = None,
     record_seen: bool = True,
     apply_default_cap: bool = True,
+    inject_section_instructions: bool = True,
 ) -> str:
     """Resolve and read a Vault note (with HITL overlays) or per-conversation `cache://` capture."""
     from nexus.core.config import EngineSettings
@@ -141,7 +142,10 @@ def read_vault_file_with_hitl_overlay(
         is_cache_ref,
     )
     from nexus.core.hitl_queue import get_pending_for_file
-    from nexus.core.instruction_guard import record_read_instructions
+    from nexus.core.instruction_guard import (
+        collect_on_read_section_instructions,
+        record_read_instructions,
+    )
     from nexus.shared_tools.vault_reader import (
         compute_unbounded_read_end_idx,
         extract_frontmatter_description,
@@ -150,6 +154,15 @@ def read_vault_file_with_hitl_overlay(
         read_note_content,
         resolve_vault_note_path,
     )
+
+    # Appends unread ancestor `Section Instructions.md` once per scope/hash after recording the target read.
+    def _append_section_instructions(body: str, rel_vault_path: str) -> str:
+        if not (record_seen and inject_section_instructions) or not rel_vault_path:
+            return body
+        sec_block = collect_on_read_section_instructions(rel_vault_path, vault_path=VAULT_PATH)
+        if not sec_block:
+            return body
+        return f"{body}\n\n{sec_block}"
 
     cleaned_ref = (file_path or "").strip()
     # 0. Support per-conversation external capture & chat-draft lookups (`cache://`, `cache://chat`, `cache://<key>`, or cached URLs)
@@ -255,9 +268,18 @@ def read_vault_file_with_hitl_overlay(
                 header_line = f"--- {target_name} → {dest_name} (Lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
                 footer = _format_staged_truncation_footer(len(sliced))
                 if ctx_banner:
-                    return f"{banner}{header_line}\n{desc_banner}{ctx_banner}\n\n{sliced}{footer}"
-                return f"{banner}{header_line}\n{desc_banner}{sliced}{footer}"
-            return f"{banner}--- {target_name} → {dest_name} ---\n{desc_banner}{staged_text}"
+                    return _append_section_instructions(
+                        f"{banner}{header_line}\n{desc_banner}{ctx_banner}\n\n{sliced}{footer}",
+                        norm_target_rel,
+                    )
+                return _append_section_instructions(
+                    f"{banner}{header_line}\n{desc_banner}{sliced}{footer}",
+                    norm_target_rel,
+                )
+            return _append_section_instructions(
+                f"{banner}--- {target_name} → {dest_name} ---\n{desc_banner}{staged_text}",
+                norm_target_rel,
+            )
 
         banner = (
             f"[STAGED IN HITL QUEUE (Tx #{tx_id} on `{target_name}`) — "
@@ -269,9 +291,18 @@ def read_vault_file_with_hitl_overlay(
             header_line = f"--- {target_name} (Lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
             footer = _format_staged_truncation_footer(len(sliced))
             if ctx_banner:
-                return f"{banner}{header_line}\n{desc_banner}{ctx_banner}\n\n{sliced}{footer}"
-            return f"{banner}{header_line}\n{desc_banner}{sliced}{footer}"
-        return f"{banner}--- {target_name} ---\n{desc_banner}{staged_text}"
+                return _append_section_instructions(
+                    f"{banner}{header_line}\n{desc_banner}{ctx_banner}\n\n{sliced}{footer}",
+                    norm_target_rel,
+                )
+            return _append_section_instructions(
+                f"{banner}{header_line}\n{desc_banner}{sliced}{footer}",
+                norm_target_rel,
+            )
+        return _append_section_instructions(
+            f"{banner}--- {target_name} ---\n{desc_banner}{staged_text}",
+            norm_target_rel,
+        )
 
     # 2. Otherwise read directly from disk
     disk_result = read_note_content(
@@ -284,38 +315,39 @@ def read_vault_file_with_hitl_overlay(
         apply_default_cap=apply_default_cap,
     )
     if (
-        record_seen
-        and resolved_path is not None
-        and resolved_path.suffix.lower() != ".pdf"
+        resolved_path is not None
         and not disk_result.startswith(("Error", "File not found", "Multiple files found"))
     ):
-        try:
-            rel_vault_path = str(resolved_path.relative_to(VAULT_PATH.resolve())).replace("\\", "/")
-            raw_disk_text = resolved_path.read_text(encoding="utf-8")
-            eff_start = start_line
-            eff_end = end_line
-            if end_line is None and apply_default_cap:
-                raw_lines = raw_disk_text.splitlines()
-                s_0 = max(0, (start_line - 1) if start_line and start_line > 0 else 0)
-                if raw_lines:
-                    cfg = EngineSettings()
-                    e_0, truncated = compute_unbounded_read_end_idx(
-                        raw_lines,
-                        s_0,
-                        max_lines=max(1, int(cfg.nexus_read_file_default_max_lines or 250)),
-                        max_chars=max(500, int(cfg.nexus_read_file_default_max_chars or 14_000)),
-                    )
-                    if truncated:
-                        eff_start = s_0 + 1
-                        eff_end = e_0
-            record_read_instructions(
-                rel_vault_path,
-                raw_disk_text,
-                start_line=eff_start,
-                end_line=eff_end,
-            )
-        except (OSError, UnicodeDecodeError):
-            pass
+        rel_vault_path = str(resolved_path.relative_to(VAULT_PATH.resolve())).replace("\\", "/")
+        if record_seen and resolved_path.suffix.lower() != ".pdf":
+            try:
+                raw_disk_text = resolved_path.read_text(encoding="utf-8")
+                eff_start = start_line
+                eff_end = end_line
+                if end_line is None and apply_default_cap:
+                    raw_lines = raw_disk_text.splitlines()
+                    s_0 = max(0, (start_line - 1) if start_line and start_line > 0 else 0)
+                    if raw_lines:
+                        cfg = EngineSettings()
+                        e_0, truncated = compute_unbounded_read_end_idx(
+                            raw_lines,
+                            s_0,
+                            max_lines=max(1, int(cfg.nexus_read_file_default_max_lines or 250)),
+                            max_chars=max(500, int(cfg.nexus_read_file_default_max_chars or 14_000)),
+                        )
+                        if truncated:
+                            eff_start = s_0 + 1
+                            eff_end = e_0
+                record_read_instructions(
+                    rel_vault_path,
+                    raw_disk_text,
+                    start_line=eff_start,
+                    end_line=eff_end,
+                )
+            except (OSError, UnicodeDecodeError):
+                pass
+        # Inject unread ancestor `Section Instructions.md` for both Markdown/text and PDF reads inside governed sections.
+        return _append_section_instructions(disk_result, rel_vault_path)
     return disk_result
 
 
@@ -640,7 +672,7 @@ def read_file(
 ) -> str:
     """Read a Vault note (including pending HITL edits), PDF, or `cache://` external capture.
 
-    Sliced reads automatically prepend frontmatter `instructions:` and enclosing heading rules.
+    Sliced reads prepend frontmatter/heading rules; first read in a governed section auto-injects unread `Section Instructions.md`.
 
     Args:
         file_path: Vault-relative path, unique filename, `"cache://"`, `"cache://chat"`, `"cache://<key>"`, or cached URL.

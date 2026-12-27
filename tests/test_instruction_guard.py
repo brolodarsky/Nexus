@@ -414,31 +414,48 @@ def test_full_section_read_plus_partial_read_satisfies_gate_but_partial_section_
 
     tok = set_hitl_execution_context(conversation_id="conv-partial-sec", thread_id="conv-partial-sec")
     try:
-        # Partial read of Section Instructions + partial read of Tracker leaves Section Instructions UNSATISFIED.
+        # Partial read of Section Instructions alone leaves Section Instructions UNSATISFIED -> write blocks!
         shared_module.read_file.invoke(
             {"file_path": "3.1. Career/Section Instructions.md", "start_line": 1, "end_line": 10}
         )
+        blocked_after_partial_sec = shared_module.create_file.invoke(
+            {
+                "file_path": "3.1. Career/NewLead.md",
+                "content": "# New Lead\n",
+                "reasoning": "Partial section read must still block",
+            }
+        )
+        assert blocked_after_partial_sec.startswith("⚠️ Write Blocked")
+        assert "3.1. Career/Section Instructions.md" in blocked_after_partial_sec
+
+        # Reset: reading Tracker.md while Section Instructions.md was only partially read auto-injects full Section Instructions!
+        clear_seen_instructions("conv-partial-sec")
         shared_module.read_file.invoke(
+            {"file_path": "3.1. Career/Section Instructions.md", "start_line": 1, "end_line": 10}
+        )
+        tracker_slice = shared_module.read_file.invoke(
             {"file_path": "3.1. Career/Tracker.md", "start_line": 7, "end_line": 8}
         )
-        blocked = shared_module.modify_file.invoke(
+        assert ig.AUTO_HYDRATED_SECTION_MARKER in tracker_slice
+        assert "3.1. Career/Section Instructions.md" in tracker_slice
+        assert "Rule 29" in tracker_slice
+        passed_after_autoinject = shared_module.modify_file.invoke(
             {
                 "file_path": "3.1. Career/Tracker.md",
                 "target": "- Lead 1",
                 "replacement": "- Lead 1\n- Lead 2",
-                "reasoning": "Partial section read must still block",
+                "reasoning": "Auto-injected full section rules clear gate on retry",
             }
         )
-        assert blocked.startswith("⚠️ Write Blocked")
-        assert "3.1. Career/Section Instructions.md" in blocked
-        # Frontmatter and `# Pipeline` WERE already exposed by Pillar 1 on Tracker's partial slice!
-        assert "Track only real leads." not in blocked
-        assert "Sorted newest first." not in blocked
+        assert "✅ Surgical modification staged to HITL queue" in passed_after_autoinject
 
-        # Reading the FULL `Section Instructions.md` in a fresh scope satisfies the gate on the 1st write!
+        # Reading the FULL `Section Instructions.md` in a fresh scope satisfies the gate AND avoids duplicate auto-injection!
         clear_seen_instructions("conv-partial-sec")
         shared_module.read_file.invoke({"file_path": "3.1. Career/Section Instructions.md"})
-        shared_module.read_file.invoke({"file_path": "3.1. Career/Tracker.md", "start_line": 7, "end_line": 8})
+        clean_tracker_slice = shared_module.read_file.invoke(
+            {"file_path": "3.1. Career/Tracker.md", "start_line": 7, "end_line": 8}
+        )
+        assert ig.AUTO_HYDRATED_SECTION_MARKER not in clean_tracker_slice
         passed = shared_module.modify_file.invoke(
             {
                 "file_path": "3.1. Career/Tracker.md",
@@ -447,7 +464,7 @@ def test_full_section_read_plus_partial_read_satisfies_gate_but_partial_section_
                 "reasoning": "Full section read + partial slice satisfies gate",
             }
         )
-        assert "✅ Surgical modification staged to HITL queue" in passed
+        assert "✅ Surgical modification stacked onto existing pending HITL Transaction" in passed
     finally:
         reset_hitl_execution_context(tok)
 
@@ -816,3 +833,119 @@ def test_discover_section_instructions_ignores_fenced_code_blocks(
     )
     discovered = ig.discover_section_instructions_for_subagent(mixed_prompt, vault_path=vault)
     assert discovered == ["3. Operations/3.1. Career Strategy/Section Instructions.md"]
+
+
+# ── 5. Pillar 4: Once-Per-Scope On-Read Section Instructions Auto-Injection ──
+
+def test_on_read_section_instructions_autoinjection_dedup_batch_and_invalidation(
+    isolated_env: dict[str, Path],
+) -> None:
+    """Verify outermost->innermost auto-injection, dedup, batch gating, hash invalidation, HITL overlays, and exemptions."""
+    vault = isolated_env["vault"]
+    _write_note(vault, "Gameplan.md", "# Today\nRoot note.\n")
+    outer_sec = _write_note(vault, "3. Operations/Section Instructions.md", "# Ops Rules\nOuter v1.\n")
+    inner_sec = _write_note(vault, "3. Operations/3.1. Career/Section Instructions.md", "# Career Rules\nInner v1.\n")
+    _write_note(vault, "3. Operations/3.1. Career/NoteA.md", "# A\nAlpha.\n")
+    _write_note(vault, "3. Operations/3.1. Career/NoteB.md", "# B\nBeta.\n")
+
+    tok = set_hitl_execution_context(conversation_id="conv-onread", thread_id="conv-onread")
+    try:
+        # 1. Root-level note, cache:// capture, and direct full read of a Section Instructions file skip injection.
+        root_out = shared_module.read_file.invoke({"file_path": "Gameplan.md"})
+        assert ig.AUTO_HYDRATED_SECTION_MARKER not in root_out
+
+        cache_key = conversation_cache.put_capture(
+            conversation_id="conv-onread",
+            source_type="web",
+            title="Web",
+            content="Hello web",
+            source_url="https://example.com/onread",
+        )
+        cache_out = shared_module.read_file.invoke({"file_path": cache_key})
+        assert ig.AUTO_HYDRATED_SECTION_MARKER not in cache_out
+
+        direct_outer = shared_module.read_file.invoke({"file_path": "3. Operations/Section Instructions.md"})
+        assert ig.AUTO_HYDRATED_SECTION_MARKER not in direct_outer
+
+        # 2. Fresh scope: nested read injects BOTH outermost -> innermost once.
+        clear_seen_instructions("conv-onread")
+        first_read = shared_module.read_file.invoke({"file_path": "3. Operations/3.1. Career/NoteA.md"})
+        assert ig.AUTO_HYDRATED_SECTION_MARKER in first_read
+        outer_pos = first_read.index("Outer v1.")
+        inner_pos = first_read.index("Inner v1.")
+        assert outer_pos < inner_pos
+
+        # Second read in same section does NOT re-inject.
+        second_read = shared_module.read_file.invoke({"file_path": "3. Operations/3.1. Career/NoteB.md"})
+        assert ig.AUTO_HYDRATED_SECTION_MARKER not in second_read
+
+        # 3. Parallel batch: 1st read injects, 2nd read deduplicates, same-batch modify STILL blocks, next batch passes!
+        clear_seen_instructions("conv-onread")
+        b1 = set_instruction_batch_id("batch-read-1")
+        try:
+            r1 = shared_module.read_file.invoke({"file_path": "3. Operations/3.1. Career/NoteA.md"})
+            r2 = shared_module.read_file.invoke({"file_path": "3. Operations/3.1. Career/NoteB.md"})
+            same_batch_mod = shared_module.modify_file.invoke(
+                {
+                    "file_path": "3. Operations/3.1. Career/NoteA.md",
+                    "target": "Alpha.",
+                    "replacement": "Alpha 2.",
+                    "reasoning": "Same-batch write must still block",
+                }
+            )
+        finally:
+            reset_instruction_batch_id(b1)
+        assert ig.AUTO_HYDRATED_SECTION_MARKER in r1
+        assert ig.AUTO_HYDRATED_SECTION_MARKER not in r2
+        assert same_batch_mod.startswith("⚠️ Write Blocked")
+
+        b2 = set_instruction_batch_id("batch-read-2")
+        try:
+            next_batch_mod = shared_module.modify_file.invoke(
+                {
+                    "file_path": "3. Operations/3.1. Career/NoteA.md",
+                    "target": "Alpha.",
+                    "replacement": "Alpha 2.",
+                    "reasoning": "Next-batch write passes on 1st try",
+                }
+            )
+        finally:
+            reset_instruction_batch_id(b2)
+        assert "✅ Surgical modification staged to HITL queue" in next_batch_mod
+
+        # 4. Pending HITL-staged note read inside a governed section also auto-injects unread rules.
+        hq.add_transaction(
+            agent_name="nexus_agent",
+            action_type="modify",
+            target_file="Vault/3. Operations/3.1. Career/NoteB.md",
+            original_content="# B\nBeta.\n",
+            proposed_content="# B\nBeta staged.\n",
+            reasoning="Test staged read auto-injection",
+        )
+        clear_seen_instructions("conv-onread")
+        staged_read = shared_module.read_file.invoke({"file_path": "3. Operations/3.1. Career/NoteB.md"})
+        assert "[STAGED IN HITL QUEUE" in staged_read
+        assert ig.AUTO_HYDRATED_SECTION_MARKER in staged_read
+        assert "Outer v1." in staged_read and "Inner v1." in staged_read
+
+        # 5. Disk edit AND pending HITL edit to Section Instructions.md invalidate hash and re-inject once.
+        outer_sec.write_text("# Ops Rules\nOuter v2 disk.\n", encoding="utf-8")
+        disk_inv_read = shared_module.read_file.invoke({"file_path": "3. Operations/3.1. Career/NoteA.md"})
+        assert ig.AUTO_HYDRATED_SECTION_MARKER in disk_inv_read
+        assert "Outer v2 disk." in disk_inv_read
+        assert "Inner v1." not in disk_inv_read
+
+        hq.add_transaction(
+            agent_name="nexus_agent",
+            action_type="modify",
+            target_file="Vault/3. Operations/3.1. Career/Section Instructions.md",
+            original_content=inner_sec.read_text(encoding="utf-8"),
+            proposed_content="# Career Rules\nInner v2 hitl.\n",
+            reasoning="Test HITL rule invalidation",
+        )
+        hitl_inv_read = shared_module.read_file.invoke({"file_path": "3. Operations/3.1. Career/NoteA.md"})
+        assert ig.AUTO_HYDRATED_SECTION_MARKER in hitl_inv_read
+        assert "Inner v2 hitl." in hitl_inv_read
+        assert "Outer v2 disk." not in hitl_inv_read
+    finally:
+        reset_hitl_execution_context(tok)

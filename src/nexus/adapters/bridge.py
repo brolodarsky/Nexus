@@ -25,6 +25,9 @@ DEFAULT_DB_PATH: Path = PROJECT_ROOT / "src" / "nexus" / "hitl.db"
 EXTERNAL_AGENT_ROLE: str = "External Agent"
 # TTL window (seconds) during which a recorded external session cursor remains valid for MCP provenance.
 ACTIVE_SESSION_TTL_SECONDS: int = 900
+# Filename & machine-detectable marker shared with `nexus.core.instruction_guard` (duplicated here to stay pure stdlib).
+SECTION_INSTRUCTIONS_FILENAME: str = "Section Instructions.md"
+AUTO_HYDRATED_SECTION_MARKER: str = "[Auto-Hydrated Section Instructions — Read Once Per Section]"
 
 
 # Signature: `(conn: sqlite3.Connection) -> None` creates adapter ledger tables if missing.
@@ -63,6 +66,24 @@ def ensure_adapter_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_external_seen_scope ON external_seen_rules (scope_id)"
+    )
+    # external_section_injections: Tracks queued/delivered once-per-scope `Section Instructions.md`
+    # injections triggered by native IDE/CLI `PostToolUse` reads and delivered on the next `PreInvocation`.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS external_section_injections (
+            scope_id TEXT NOT NULL,
+            sec_rel_lower TEXT NOT NULL,
+            sec_rel TEXT NOT NULL,
+            content_digest TEXT NOT NULL,
+            delivered INTEGER NOT NULL DEFAULT 0,
+            queued_at REAL NOT NULL,
+            PRIMARY KEY (scope_id, sec_rel_lower, content_digest)
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_external_sec_inj_pending ON external_section_injections (scope_id, delivered)"
     )
 
 
@@ -268,6 +289,36 @@ def _read_effective_vault_text(
         return None
 
 
+# Signature: `(rel_no_prefix: str, conn: sqlite3.Connection, project_root: Path) -> List[Tuple[str, str, str]]`
+# Pure-stdlib mirror of `instruction_guard.find_ancestor_section_instructions` returning `(sec_rel, sec_text, sha256_16)`.
+def _find_ancestor_section_instructions_stdlib(
+    rel_no_prefix: str,
+    conn: sqlite3.Connection,
+    project_root: Path = PROJECT_ROOT,
+) -> List[Tuple[str, str, str]]:
+    """Resolve active ancestor `Section Instructions.md` files (outermost -> innermost) honoring pending HITL edits."""
+    cleaned = (rel_no_prefix or "").strip().replace("\\", "/").lstrip("/")
+    if cleaned.startswith("Vault/"):
+        cleaned = cleaned[len("Vault/") :]
+    parts = [p for p in cleaned.split("/") if p]
+    # Root-level notes (`len(parts) <= 1`) live directly under `Master Instructions.md`.
+    if len(parts) <= 1:
+        return []
+
+    vault_root = (Path(project_root).resolve() / "Vault").resolve()
+    ancestors: List[Tuple[str, str, str]] = []
+    for depth in range(1, len(parts)):
+        cand_rel = f"{'/'.join(parts[:depth])}/{SECTION_INSTRUCTIONS_FILENAME}"
+        # Never treat a `Section Instructions.md` file as its own ancestor requirement.
+        if cand_rel.lower() == cleaned.lower():
+            continue
+        sec_text = _read_effective_vault_text(f"Vault/{cand_rel}", vault_root / cand_rel, conn)
+        if sec_text is None:
+            continue
+        ancestors.append((cand_rel, sec_text, _digest_text(sec_text)))
+    return ancestors
+
+
 # Signature: `(scope_id: str, raw_path: str, start_line: Optional[int], end_line: Optional[int], ...) -> bool`
 def record_external_read(
     scope_id: str,
@@ -278,7 +329,7 @@ def record_external_read(
     cwd: Optional[str] = None,
     db_path: Optional[Path] = None,
 ) -> bool:
-    """Record a native external read of a `Vault/` note into `external_seen_rules` for `instruction_guard`."""
+    """Record a native external read of a `Vault/` note and queue unread ancestor `Section Instructions.md`."""
     clean_scope = (scope_id or "").strip()
     if not clean_scope:
         return False
@@ -290,26 +341,194 @@ def record_external_read(
     rel_no_prefix = vault_rel[len("Vault/") :] if vault_rel.startswith("Vault/") else vault_rel
     s_line = max(0, int(start_line)) if start_line is not None else 0
     e_line = max(0, int(end_line)) if end_line is not None else 0
+    now = time.time()
 
     with _connect(db_path) as conn:
         text = _read_effective_vault_text(vault_rel, abs_path, conn)
-        if text is None:
-            return False
-        digest = _digest_text(text)
-        conn.execute(
-            """
-            INSERT INTO external_seen_rules (
-                scope_id, rel_path_lower, rel_path, start_line, end_line, content_digest, seen_at
+        if text is not None:
+            digest = _digest_text(text)
+            conn.execute(
+                """
+                INSERT INTO external_seen_rules (
+                    scope_id, rel_path_lower, rel_path, start_line, end_line, content_digest, seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(scope_id, rel_path_lower, start_line, end_line, content_digest)
+                DO UPDATE SET
+                    rel_path = excluded.rel_path,
+                    seen_at = excluded.seen_at
+                """,
+                (clean_scope, rel_no_prefix.lower(), rel_no_prefix, s_line, e_line, digest, now),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(scope_id, rel_path_lower, start_line, end_line, content_digest)
-            DO UPDATE SET
-                rel_path = excluded.rel_path,
-                seen_at = excluded.seen_at
-            """,
-            (clean_scope, rel_no_prefix.lower(), rel_no_prefix, s_line, e_line, digest, time.time()),
+            # If the agent explicitly read a full `Section Instructions.md`, suppress any pending injection for it.
+            if (
+                Path(rel_no_prefix).name.lower() == SECTION_INSTRUCTIONS_FILENAME.lower()
+                and s_line == 0
+                and e_line == 0
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO external_section_injections (
+                        scope_id, sec_rel_lower, sec_rel, content_digest, delivered, queued_at
+                    )
+                    VALUES (?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(scope_id, sec_rel_lower, content_digest)
+                    DO UPDATE SET delivered = 1
+                    """,
+                    (clean_scope, rel_no_prefix.lower(), rel_no_prefix, digest, now),
+                )
+
+        # Queue unread ancestor `Section Instructions.md` even for binary PDFs that exist on disk/HITL.
+        target_exists = text is not None or abs_path.is_file() or (
+            _get_pending_tx_for_vault_path(conn, vault_rel) is not None
         )
-    return True
+        if target_exists:
+            for sec_rel, _sec_text, sec_digest in _find_ancestor_section_instructions_stdlib(
+                rel_no_prefix, conn, project_root=project_root
+            ):
+                already_seen = conn.execute(
+                    """
+                    SELECT 1 FROM external_seen_rules
+                    WHERE scope_id = ? AND rel_path_lower = ? AND start_line = 0 AND end_line = 0 AND content_digest = ?
+                    LIMIT 1
+                    """,
+                    (clean_scope, sec_rel.lower(), sec_digest),
+                ).fetchone()
+                if already_seen is not None:
+                    continue
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO external_section_injections (
+                        scope_id, sec_rel_lower, sec_rel, content_digest, delivered, queued_at
+                    )
+                    VALUES (?, ?, ?, ?, 0, ?)
+                    """,
+                    (clean_scope, sec_rel.lower(), sec_rel, sec_digest, now),
+                )
+
+    return text is not None
+
+
+# Signature: `(scope_id: str, project_root: Path, db_path: Optional[Path]) -> Optional[str]`
+def consume_undelivered_section_injections(
+    scope_id: str,
+    project_root: Path = PROJECT_ROOT,
+    db_path: Optional[Path] = None,
+) -> Optional[str]:
+    """Drain queued `Section Instructions.md` injections once per scope/hash and mark them seen in `external_seen_rules`."""
+    clean_scope = (scope_id or "").strip()
+    target_db = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    if not clean_scope or not target_db.exists():
+        return None
+
+    vault_root = (Path(project_root).resolve() / "Vault").resolve()
+    now = time.time()
+    blocks: List[str] = []
+
+    with _connect(target_db) as conn:
+        pending_rows = conn.execute(
+            """
+            SELECT sec_rel_lower, sec_rel, content_digest
+            FROM external_section_injections
+            WHERE scope_id = ? AND delivered = 0
+            ORDER BY queued_at ASC, sec_rel ASC
+            """,
+            (clean_scope,),
+        ).fetchall()
+        if not pending_rows:
+            return None
+
+        for row in pending_rows:
+            sec_rel_lower = str(row["sec_rel_lower"])
+            sec_rel = str(row["sec_rel"])
+            queued_digest = str(row["content_digest"])
+
+            # Mark the queued row delivered upfront so deleted or superseded rows never retry forever.
+            conn.execute(
+                """
+                UPDATE external_section_injections
+                SET delivered = 1
+                WHERE scope_id = ? AND sec_rel_lower = ? AND content_digest = ?
+                """,
+                (clean_scope, sec_rel_lower, queued_digest),
+            )
+
+            live_text = _read_effective_vault_text(f"Vault/{sec_rel}", vault_root / sec_rel, conn)
+            if live_text is None:
+                continue
+            live_digest = _digest_text(live_text)
+
+            # Parallel-batch suppression: skip if the agent already read this exact version in full before `PreInvocation`.
+            already_seen = conn.execute(
+                """
+                SELECT 1 FROM external_seen_rules
+                WHERE scope_id = ? AND rel_path_lower = ? AND start_line = 0 AND end_line = 0 AND content_digest = ?
+                LIMIT 1
+                """,
+                (clean_scope, sec_rel_lower, live_digest),
+            ).fetchone()
+            if already_seen is not None:
+                conn.execute(
+                    """
+                    INSERT INTO external_section_injections (
+                        scope_id, sec_rel_lower, sec_rel, content_digest, delivered, queued_at
+                    )
+                    VALUES (?, ?, ?, ?, 1, ?)
+                    ON CONFLICT(scope_id, sec_rel_lower, content_digest)
+                    DO UPDATE SET delivered = 1
+                    """,
+                    (clean_scope, sec_rel_lower, sec_rel, live_digest, now),
+                )
+                continue
+
+            # Skip if this exact live digest was already delivered earlier in the same batch.
+            already_delivered = conn.execute(
+                """
+                SELECT 1 FROM external_section_injections
+                WHERE scope_id = ? AND sec_rel_lower = ? AND content_digest = ? AND delivered = 1
+                LIMIT 1
+                """,
+                (clean_scope, sec_rel_lower, live_digest),
+            ).fetchone()
+            if already_delivered is not None and live_digest != queued_digest:
+                continue
+
+            # Record full read in `external_seen_rules` so follow-up MCP writes pass `instruction_guard` on Try 1.
+            conn.execute(
+                """
+                INSERT INTO external_seen_rules (
+                    scope_id, rel_path_lower, rel_path, start_line, end_line, content_digest, seen_at
+                )
+                VALUES (?, ?, ?, 0, 0, ?, ?)
+                ON CONFLICT(scope_id, rel_path_lower, start_line, end_line, content_digest)
+                DO UPDATE SET
+                    rel_path = excluded.rel_path,
+                    seen_at = excluded.seen_at
+                """,
+                (clean_scope, sec_rel_lower, sec_rel, live_digest, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO external_section_injections (
+                    scope_id, sec_rel_lower, sec_rel, content_digest, delivered, queued_at
+                )
+                VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(scope_id, sec_rel_lower, content_digest)
+                DO UPDATE SET delivered = 1
+                """,
+                (clean_scope, sec_rel_lower, sec_rel, live_digest, now),
+            )
+            blocks.append(f"### Section Instructions: `Vault/{sec_rel}`\n{live_text.strip()}")
+
+    if not blocks:
+        return None
+
+    header = (
+        f"{AUTO_HYDRATED_SECTION_MARKER}\n"
+        "The following governing `Section Instructions.md` file(s) apply to Vault note(s) you just read. "
+        "Obey them before advising, planning, or editing in this section."
+    )
+    return header + "\n\n" + "\n\n".join(blocks)
 
 
 # Signature: `(scope_id: str, db_path: Optional[Path]) -> List[Dict[str, Any]]`
@@ -349,12 +568,17 @@ def clear_external_seen_reads(
     with _connect(target_db) as conn:
         if scope_or_prefix is None:
             conn.execute("DELETE FROM external_seen_rules")
+            conn.execute("DELETE FROM external_section_injections")
             return
         prefix = scope_or_prefix.strip()
         if not prefix:
             return
         conn.execute(
             "DELETE FROM external_seen_rules WHERE scope_id = ? OR scope_id LIKE ?",
+            (prefix, f"{prefix}:%"),
+        )
+        conn.execute(
+            "DELETE FROM external_section_injections WHERE scope_id = ? OR scope_id LIKE ?",
             (prefix, f"{prefix}:%"),
         )
 

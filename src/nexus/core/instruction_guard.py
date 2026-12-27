@@ -9,8 +9,10 @@ never edit Vault notes blindly after sliced reads or missing section hydration:
      tool calls within the same LLM turn (`[read_file, modify_file]` or sibling `create_file` calls)
      cannot race past the gate before the model has observed the returned instructions.
   3. Provides pure-Python ancestor `Section Instructions.md` resolution (with HITL overlay support),
-     write-time hydration gating (`check_write_instruction_gate`), and automatic `Section Instructions.md`
-     discovery for `spawn_subagent` (`discover_section_instructions_for_subagent`).
+     write-time hydration gating (`check_write_instruction_gate`), automatic `Section Instructions.md`
+     discovery for `spawn_subagent` (`discover_section_instructions_for_subagent`), and Pillar 4
+     deterministic once-per-scope on-read `Section Instructions.md` auto-injection
+     (`collect_on_read_section_instructions`).
 """
 
 from contextvars import ContextVar, Token
@@ -28,6 +30,9 @@ from nexus.core.hitl_queue import get_hitl_execution_context, get_pending_for_fi
 from nexus.shared_tools import vault_reader
 
 SECTION_INSTRUCTIONS_FILENAME = "Section Instructions.md"
+# Machine-detectable marker prepended to on-read auto-injected `Section Instructions.md` blocks
+# so future prior-turn `ToolMessage` elision (Roadmap #4 `C4`) can exempt or invalidate them cleanly.
+AUTO_HYDRATED_SECTION_MARKER = "[Auto-Hydrated Section Instructions — Read Once Per Section]"
 
 # ContextVar identifying a single parallel `ToolNode` dispatch step (`uuid.uuid4().hex`).
 # Propagates automatically across LangGraph's `ContextThreadPoolExecutor` / `copy_context()`.
@@ -506,6 +511,60 @@ def check_write_instruction_gate(
         )
 
     return "\n\n".join(blocks)
+
+
+# Signature: `(rel_vault_path: str, *, vault_path: Optional[Path] = None, scope_id: Optional[str] = None) -> Optional[str]`
+# Keyword-only `*` params prevent accidental positional swapping. Returns a formatted Markdown block of unread
+# ancestor `Section Instructions.md` files (outermost -> innermost) strictly ONCE per `(scope_id, sec_rel_lower, sha256_16)`
+# and atomically marks them in `_SEEN_RULES` under the active batch tag so sibling reads deduplicate cleanly.
+def collect_on_read_section_instructions(
+    rel_vault_path: str,
+    *,
+    vault_path: Optional[Path] = None,
+    scope_id: Optional[str] = None,
+) -> Optional[str]:
+    """Return unread ancestor `Section Instructions.md` text once per scope/hash on `read_file`."""
+    norm_rel = _normalize_rel_vault_path(rel_vault_path)
+    if not norm_rel:
+        return None
+
+    resolved_vault = _resolve_vault_root(vault_path)
+    effective_scope = (scope_id or "").strip() or get_active_instruction_scope_id()
+
+    # Sync external IDE/CLI Vault reads so MCP reads never re-inject sections already read natively.
+    _hydrate_external_seen_reads(effective_scope, vault_path=resolved_vault)
+
+    # Phase 1: Collect ancestor `Section Instructions.md` candidates outside the lock (disk/HITL I/O).
+    candidates: List[Tuple[str, Tuple[str, str, str], str]] = []
+    for sec_rel in find_ancestor_section_instructions(norm_rel, vault_path=resolved_vault):
+        sec_text = read_raw_vault_text_with_hitl(sec_rel, vault_path=resolved_vault)
+        if sec_text is None:
+            continue
+        sec_key = (sec_rel.lower(), "section_instructions", _digest(sec_text))
+        candidates.append((sec_rel, sec_key, sec_text))
+
+    if not candidates:
+        return None
+
+    # Phase 2: Check and mark unseen rules atomically so parallel sibling `read_file` calls emit at most once,
+    # while stamping the active batch ID ensures a same-batch `modify_file` still blocks until next turn.
+    to_inject: List[Tuple[str, str]] = []
+    with _SEEN_RULES_LOCK:
+        scope_rules = _SEEN_RULES.setdefault(effective_scope, {})
+        record_tag = get_instruction_batch_id() or "__direct__"
+        for sec_rel, sec_key, sec_text in candidates:
+            if sec_key not in scope_rules:
+                scope_rules[sec_key] = record_tag
+                to_inject.append((sec_rel, sec_text))
+
+    if not to_inject:
+        return None
+
+    sections = [
+        f"### Section Instructions: `Vault/{sec_rel}`\n{sec_text.strip()}"
+        for sec_rel, sec_text in to_inject
+    ]
+    return f"{AUTO_HYDRATED_SECTION_MARKER}\n\n" + "\n\n".join(sections)
 
 
 def _scan_vault_tree_fast(resolved_vault: Path) -> Tuple[List[Tuple[str, str]], Set[str], List[str], Dict[str, List[str]]]:

@@ -18,6 +18,7 @@ from nexus.adapters.bridge import (
     build_pending_read_overlay,
     check_vault_write_guard,
     consume_undelivered_outcomes,
+    consume_undelivered_section_injections,
     record_external_read,
     record_external_session,
 )
@@ -119,19 +120,34 @@ def handle_hook_event(
     tool_args = _coerce_args(tool_call.get("args") if "args" in tool_call else payload.get("tool_input"))
 
     if event_name == "PreInvocation":
-        # Debounce to `invocationNum == 0` so outcome notices only inject once at turn start.
+        # Debounce outcome notices to `invocationNum == 0` so turn-level HITL feedback injects once at turn start.
         try:
             inv_num = int(payload.get("invocationNum", 0) or 0)
         except (TypeError, ValueError):
             inv_num = 0
-        if inv_num != 0:
+
+        if not conversation_id:
             return {}
 
-        if conversation_id:
+        steps: list[Dict[str, Any]] = []
+        if inv_num == 0:
             record_external_session(conversation_id, source_harness=harness, db_path=db_path)
             notice = consume_undelivered_outcomes(conversation_id, db_path=db_path)
             if notice:
-                return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
+                steps.append({"systemMessage": {"systemMessage": notice}})
+
+        # Drain queued on-read `Section Instructions.md` injections on ANY invocation (`0, 1, 2, ...`)
+        # so unread rules arrive immediately before the next model call after a native `read_file`.
+        section_notice = consume_undelivered_section_injections(
+            conversation_id,
+            project_root=project_root,
+            db_path=db_path,
+        )
+        if section_notice:
+            steps.append({"systemMessage": {"systemMessage": section_notice}})
+
+        if steps:
+            return {"injectSteps": steps}
         return {}
 
     if event_name == "PreToolUse":

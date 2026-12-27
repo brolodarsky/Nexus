@@ -577,3 +577,183 @@ def test_external_agent_subagent_provenance_and_stdio_trace_safety(
         assert str(observed_ctx.get("agent_role") or "").startswith("External Agent (Subagent #")
     finally:
         hq.reset_hitl_execution_context(tok)
+
+
+def test_external_adapter_on_read_section_injection_and_suppression(adapter_env: dict[str, Path]) -> None:
+    """Native `PostToolUse` reads queue once-per-scope `Section Instructions.md` injection delivered on `PreInvocation`."""
+    root = adapter_env["root"]
+    db = adapter_env["db"]
+    sec_dir = adapter_env["vault"] / "6. Engineering"
+    sec_instr = sec_dir / "Section Instructions.md"
+    spec_note = sec_dir / "Spec.md"
+
+    sec_instr.write_text("# Eng Rules\n- Keep specs grounded.\n", encoding="utf-8")
+    spec_note.write_text("# Spec\nBody\n", encoding="utf-8")
+
+    # 1. `PostToolUse` read queues injection -> mid-turn `PreInvocation` (`invocationNum == 1`) injects once
+    conv_id = "agy-sec-inj-1"
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": conv_id,
+            "toolCall": {"name": "read_file", "args": {"Path": str(spec_note)}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    mid_turn = hook_cli.handle_hook_event(
+        {"hookEventName": "PreInvocation", "conversationId": conv_id, "invocationNum": 1},
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    assert len(mid_turn.get("injectSteps", [])) == 1
+    injected = mid_turn["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert bridge.AUTO_HYDRATED_SECTION_MARKER in injected
+    assert "Keep specs grounded." in injected
+
+    # Subsequent `PreInvocation` returns `{}` (never repeats)
+    repeat = hook_cli.handle_hook_event(
+        {"hookEventName": "PreInvocation", "conversationId": conv_id, "invocationNum": 2},
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    assert repeat == {}
+
+    # Delivered injection also satisfies `instruction_guard` on the 1st MCP write!
+    ig._SEEN_RULES.clear()
+    passed = ig.check_write_instruction_gate(
+        "6. Engineering/Spec.md",
+        working_base=spec_note.read_text(encoding="utf-8"),
+        target_text="Body",
+        vault_path=adapter_env["vault"],
+        scope_id=conv_id,
+    )
+    assert passed is None
+
+    # 2. Hash invalidation (disk edit & HITL staged edit) re-triggers one fresh injection on next read
+    sec_instr.write_text("# Eng Rules\n- Keep specs grounded.\n- Disk v2.\n", encoding="utf-8")
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": conv_id,
+            "toolCall": {"name": "read_file", "args": {"Path": str(spec_note)}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    re_inj = hook_cli.handle_hook_event(
+        {"hookEventName": "PreInvocation", "conversationId": conv_id, "invocationNum": 1},
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    assert "Disk v2." in re_inj["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    hq.add_transaction(
+        agent_name="External Agent",
+        action_type="modify",
+        target_file="Vault/6. Engineering/Section Instructions.md",
+        original_content=sec_instr.read_text(encoding="utf-8"),
+        proposed_content="# Eng Rules\n- HITL v3.\n",
+        reasoning="Test HITL rule invalidation",
+    )
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": conv_id,
+            "toolCall": {"name": "read_file", "args": {"Path": str(spec_note)}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    hitl_inj = hook_cli.handle_hook_event(
+        {"hookEventName": "PreInvocation", "conversationId": conv_id, "invocationNum": 1},
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    assert "HITL v3." in hitl_inj["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+    # 3. Parallel-batch suppression: reading full `Section Instructions.md` before `PreInvocation` suppresses injection
+    conv_sup = "agy-sec-sup-1"
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": conv_sup,
+            "toolCall": {"name": "read_file", "args": {"Path": str(spec_note)}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": conv_sup,
+            "toolCall": {"name": "read_file", "args": {"Path": str(sec_instr)}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    suppressed = hook_cli.handle_hook_event(
+        {"hookEventName": "PreInvocation", "conversationId": conv_sup, "invocationNum": 1},
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    assert suppressed == {}
+
+    # 4. Combined `invocationNum == 0` emits outcomes first, section injection second
+    conv_both = "agy-sec-both-1"
+    tx_id = hq.add_transaction(
+        agent_name="External Agent",
+        action_type="create",
+        target_file="Vault/0. Inbox/BothTest.md",
+        original_content=None,
+        proposed_content="# Both\n",
+        reasoning="Test combined PreInvocation",
+        conversation_id=conv_both,
+        thread_id=conv_both,
+        agent_id="external:antigravity",
+        agent_role="External Agent",
+    )
+    hq.reject_transaction(tx_id, reason="Fix formatting.")
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": conv_both,
+            "toolCall": {"name": "read_file", "args": {"Path": str(spec_note)}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    both_res = hook_cli.handle_hook_event(
+        {"hookEventName": "PreInvocation", "conversationId": conv_both, "invocationNum": 0},
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    steps = both_res["injectSteps"]
+    assert len(steps) == 2
+    assert "[HITL Outcomes Since Last Turn]" in steps[0]["systemMessage"]["systemMessage"]
+    assert bridge.AUTO_HYDRATED_SECTION_MARKER in steps[1]["systemMessage"]["systemMessage"]
+
+    # 5. Pure-stdlib invariant: `bridge.py` must never import framework packages
+    import ast
+
+    bridge_tree = ast.parse(Path(bridge.__file__).read_text(encoding="utf-8"))
+    imported_modules: set[str] = set()
+    for node in ast.walk(bridge_tree):
+        if isinstance(node, ast.Import):
+            imported_modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported_modules.add(node.module)
+    for mod in imported_modules:
+        assert not mod.startswith(("nexus.core", "nexus.shared_tools", "langchain"))
