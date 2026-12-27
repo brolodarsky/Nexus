@@ -229,6 +229,7 @@ class _FakeReq:
 def _build_fake_calendar_service(captured: dict):
     """Build a fake Google Calendar v3 Resource supporting calendars().get() and events().insert/patch()."""
     labels_payload = {
+        "timeZone": "America/New_York",
         "labelProperties": {
             "eventLabels": [
                 {"id": "uuid-work", "name": "Work", "backgroundColor": "#116b2f"},
@@ -256,6 +257,8 @@ def _build_fake_calendar_service(captured: dict):
             }
             if "reminders" in body:
                 payload["reminders"] = body["reminders"]
+            if "recurrence" in body:
+                payload["recurrence"] = body["recurrence"]
             req = _FakeReq(
                 f"https://www.googleapis.com/calendar/v3/calendars/{calendarId}/events",
                 payload,
@@ -276,6 +279,8 @@ def _build_fake_calendar_service(captured: dict):
             }
             if "reminders" in body:
                 payload["reminders"] = body["reminders"]
+            if "recurrence" in body:
+                payload["recurrence"] = body["recurrence"]
             req = _FakeReq(
                 f"https://www.googleapis.com/calendar/v3/calendars/{calendarId}/events/{eventId}?alt=json",
                 payload,
@@ -650,3 +655,167 @@ def test_shared_calendar_tools_reminders_invoke(monkeypatch: pytest.MonkeyPatch)
     })
     assert "❌ Failed to create calendar event 'Bad Alert'" in msg_err
     assert "40320" in msg_err
+
+
+def test_normalize_event_recurrence_variants_and_errors():
+    """normalize_event_recurrence validates RFC 5545 rules, normalizes shorthand, deduplicates, and handles allow_clear."""
+    from nexus.shared_tools.calendar_engine import normalize_event_recurrence
+
+    assert normalize_event_recurrence(None) is None
+    assert normalize_event_recurrence("   ") is None
+    assert normalize_event_recurrence([], allow_clear=False) is None
+    assert normalize_event_recurrence([], allow_clear=True) == []
+
+    # Bare FREQ=... shorthand auto-prefixes RRULE: and lowercase keywords normalize to uppercase
+    assert normalize_event_recurrence("FREQ=WEEKLY;BYDAY=SU") == ["RRULE:FREQ=WEEKLY;BYDAY=SU"]
+    assert normalize_event_recurrence([
+        "rrule:FREQ=DAILY;COUNT=5",
+        "FREQ=DAILY;COUNT=5",
+        "exdate:20261230T100000Z",
+        "rdate;VALUE=DATE:20270103",
+    ]) == [
+        "RRULE:FREQ=DAILY;COUNT=5",
+        "EXDATE:20261230T100000Z",
+        "RDATE;VALUE=DATE:20270103",
+    ]
+
+    for bad in (
+        "DTSTART:20261227T100000Z",
+        "DTEND;VALUE=DATE:20261228",
+        "RRULE:COUNT=3",
+        "RRULE:FREQ=HOURLY",
+        "RRULE;FREQ=WEEKLY",
+        "WEEKLY",
+        "RRULE:",
+        [""],
+        [123],
+        123,
+    ):
+        with pytest.raises(ValueError):
+            normalize_event_recurrence(bad)
+
+
+def test_create_and_update_event_recurrence_and_timezone_plumbing(monkeypatch: pytest.MonkeyPatch):
+    """create_event and update_event serialize recurrence, auto-resolve IANA timeZone for timed series, and fail fast."""
+    import nexus.shared_tools.calendar_engine as ce
+
+    ce._CALENDAR_TIMEZONE_CACHE.clear()
+    captured: dict = {}
+    fake_service = _build_fake_calendar_service(captured)
+    monkeypatch.setattr(ce, "get_calendar_service", lambda: fake_service)
+
+    # 1. Timed recurring event auto-resolves calendar IANA timeZone on both start and end
+    res_timed = ce.create_event(
+        summary="Weekly Plant Shit",
+        start_iso="2026-12-27T10:00:00-05:00",
+        end_iso="2026-12-27T10:15:00-05:00",
+        recurrence=["FREQ=WEEKLY;BYDAY=SU"],
+    )
+    assert res_timed["status"] == "success"
+    assert res_timed["recurrence"] == ["RRULE:FREQ=WEEKLY;BYDAY=SU"]
+    assert captured["insert_body"]["recurrence"] == ["RRULE:FREQ=WEEKLY;BYDAY=SU"]
+    assert captured["insert_body"]["start"]["timeZone"] == "America/New_York"
+    assert captured["insert_body"]["end"]["timeZone"] == "America/New_York"
+
+    # 2. Explicit time_zone overrides calendar metadata timeZone
+    captured.clear()
+    res_explicit_tz = ce.create_event(
+        summary="West Coast Sync",
+        start_iso="2026-12-28T09:00:00-08:00",
+        end_iso="2026-12-28T09:30:00-08:00",
+        recurrence="RRULE:FREQ=WEEKLY;BYDAY=MO",
+        time_zone="America/Los_Angeles",
+    )
+    assert res_explicit_tz["status"] == "success"
+    assert captured["insert_body"]["start"]["timeZone"] == "America/Los_Angeles"
+    assert captured["insert_body"]["end"]["timeZone"] == "America/Los_Angeles"
+
+    # 3. All-day recurring event keeps date-only start/end without timeZone
+    captured.clear()
+    res_all_day = ce.create_event(
+        summary="Pay Rent",
+        start_iso="2027-01-01",
+        end_iso="2027-01-02",
+        recurrence=["RRULE:FREQ=MONTHLY;BYMONTHDAY=1"],
+    )
+    assert res_all_day["status"] == "success"
+    assert captured["insert_body"]["start"] == {"date": "2027-01-01"}
+    assert captured["insert_body"]["end"] == {"date": "2027-01-02"}
+    assert captured["insert_body"]["recurrence"] == ["RRULE:FREQ=MONTHLY;BYMONTHDAY=1"]
+
+    # 4. Non-recurring timed event omits both recurrence and timeZone
+    captured.clear()
+    res_single = ce.create_event(
+        summary="One-Off Coffee",
+        start_iso="2026-12-28T15:00:00-05:00",
+        end_iso="2026-12-28T16:00:00-05:00",
+    )
+    assert res_single["status"] == "success"
+    assert "recurrence" not in captured["insert_body"]
+    assert "timeZone" not in captured["insert_body"]["start"]
+
+    # 5. update_event updates recurrence (attaching timeZone on timed start/end) and clears with []
+    captured.clear()
+    res_upd = ce.update_event(
+        event_id="ev_rec_1",
+        start_iso="2026-12-26T10:00:00-05:00",
+        end_iso="2026-12-26T10:15:00-05:00",
+        recurrence=["RRULE:FREQ=WEEKLY;BYDAY=SA"],
+    )
+    assert res_upd["status"] == "success"
+    assert captured["patch_body"]["recurrence"] == ["RRULE:FREQ=WEEKLY;BYDAY=SA"]
+    assert captured["patch_body"]["start"]["timeZone"] == "America/New_York"
+    assert captured["patch_body"]["end"]["timeZone"] == "America/New_York"
+
+    captured.clear()
+    res_clear = ce.update_event(event_id="ev_rec_1", recurrence=[])
+    assert res_clear["status"] == "success"
+    assert captured["patch_body"] == {"recurrence": []}
+
+    # 6. Invalid recurrence fails locally before connecting
+    monkeypatch.setattr(ce, "get_calendar_service", lambda: (_ for _ in ()).throw(AssertionError("Should not connect")))
+    bad_create = ce.create_event(
+        summary="Bad Repeat",
+        start_iso="2026-12-27T10:00:00-05:00",
+        end_iso="2026-12-27T10:15:00-05:00",
+        recurrence=["DTSTART:20261227T100000Z"],
+    )
+    assert bad_create["status"] == "error"
+    assert "DTSTART/DTEND" in bad_create["error"]
+
+
+def test_shared_calendar_tools_recurrence_invoke(monkeypatch: pytest.MonkeyPatch):
+    """create_calendar_event and update_calendar_event forward recurrence/time_zone and surface tags/errors."""
+    import nexus.shared_tools.calendar_engine as ce
+    from nexus.shared_tools.shared import create_calendar_event, update_calendar_event
+
+    ce._CALENDAR_TIMEZONE_CACHE.clear()
+    captured: dict = {}
+    fake_service = _build_fake_calendar_service(captured)
+    monkeypatch.setattr(ce, "get_calendar_service", lambda: fake_service)
+
+    msg_create = create_calendar_event.invoke({
+        "summary": "Weekly Plant Shit",
+        "start_iso": "2026-12-27T10:00:00-05:00",
+        "end_iso": "2026-12-27T10:15:00-05:00",
+        "recurrence": ["FREQ=WEEKLY;BYDAY=SU"],
+    })
+    assert "✅ Event created: 'Weekly Plant Shit'" in msg_create
+    assert "[Recurrence: RRULE:FREQ=WEEKLY;BYDAY=SU]" in msg_create
+    assert captured["insert_body"]["start"]["timeZone"] == "America/New_York"
+
+    msg_clear = update_calendar_event.invoke({
+        "event_id": "ev_rec_1",
+        "recurrence": [],
+    })
+    assert "✅ Event updated:" in msg_clear
+    assert "[Recurrence: none]" in msg_clear
+
+    msg_err = create_calendar_event.invoke({
+        "summary": "Bad Series",
+        "start_iso": "2026-12-27T10:00:00-05:00",
+        "end_iso": "2026-12-27T10:15:00-05:00",
+        "recurrence": ["RRULE:FREQ=HOURLY"],
+    })
+    assert "❌ Failed to create calendar event 'Bad Series'" in msg_err
+    assert "DAILY, WEEKLY, MONTHLY, or YEARLY" in msg_err

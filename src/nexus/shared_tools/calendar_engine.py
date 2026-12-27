@@ -57,6 +57,43 @@ _MUTE_SENTINELS: frozenset[str] = frozenset({"none", "off", "mute"})
 # Avoids extra `calendars().get(...)` round-trips when resolving/formatting labels repeatedly.
 _EVENT_LABELS_CACHE: dict[str, dict[str, dict[str, str]]] = {}
 
+# Process-local cache mapping `{calendar_id: "America/New_York"}` for Google Calendar's IANA time zone.
+# Google Calendar API v3 requires explicit `start.timeZone` and `end.timeZone` on timed recurring events.
+_CALENDAR_TIMEZONE_CACHE: dict[str, str] = {}
+
+# RFC 5545 recurrence rule validators (Google Calendar accepts RRULE/EXDATE/RDATE and rejects DTSTART/DTEND)
+_RECURRENCE_PREFIX_RE = re.compile(r"^(RRULE|EXDATE|RDATE)(:|;)", re.IGNORECASE)
+_RRULE_FREQ_RE = re.compile(r"(?:^|;)FREQ=(DAILY|WEEKLY|MONTHLY|YEARLY)(?:;|$)", re.IGNORECASE)
+_FORBIDDEN_RECURRENCE_RE = re.compile(r"^(DTSTART|DTEND)(:|;)", re.IGNORECASE)
+
+
+def get_calendar_timezone(
+    calendar_id: str = "primary",
+    refresh: bool = False,
+    service: Optional[Resource] = None,
+) -> str:
+    """Fetch and cache the calendar's IANA `timeZone` (e.g., 'America/New_York') for recurring timed events."""
+    if not refresh and calendar_id in _CALENDAR_TIMEZONE_CACHE:
+        return _CALENDAR_TIMEZONE_CACHE[calendar_id]
+
+    client = service or get_calendar_service()
+    tz_name = ""
+    try:
+        cal_meta = client.calendars().get(calendarId=calendar_id).execute()
+        if isinstance(cal_meta, dict):
+            tz_name = str(cal_meta.get("timeZone", "")).strip()
+    except Exception:
+        tz_name = ""
+
+    # Fallback to local OS IANA zone key (when available via zoneinfo) or 'UTC' so timed recurring payloads remain valid
+    if not tz_name:
+        local_tz = datetime.now().astimezone().tzinfo
+        tz_name = str(getattr(local_tz, "key", "") or "").strip() or "UTC"
+    else:
+        _CALENDAR_TIMEZONE_CACHE[calendar_id] = tz_name
+
+    return tz_name
+
 
 def get_event_labels(
     calendar_id: str = "primary",
@@ -72,6 +109,12 @@ def get_event_labels(
         cal_meta = client.calendars().get(calendarId=calendar_id).execute()
     except Exception:
         return _EVENT_LABELS_CACHE.get(calendar_id, {})
+
+    # Opportunistically cache the calendar's IANA time zone from the same metadata response
+    if isinstance(cal_meta, dict):
+        tz_name = str(cal_meta.get("timeZone", "")).strip()
+        if tz_name:
+            _CALENDAR_TIMEZONE_CACHE[calendar_id] = tz_name
 
     raw_labels = cal_meta.get("labelProperties", {}).get("eventLabels", []) if isinstance(cal_meta, dict) else []
     labels_by_id: dict[str, dict[str, str]] = {}
@@ -279,6 +322,91 @@ def format_reminders_summary(
     return ", ".join(parts) if parts else "none"
 
 
+# Signature breakdown:
+# - `recurrence`: Caller-supplied RFC 5545 recurrence spec (`None`, `"RRULE:FREQ=WEEKLY;BYDAY=SU"`, `"FREQ=WEEKLY"`, or a list/tuple of strings).
+# - `allow_clear`: When `True` (used by `update_event`), an explicit empty list `[]` passes through as `[]` so callers can remove recurrence from a master event.
+# - Returns `Optional[list[str]]`: `None` omits `recurrence` from the API payload; otherwise a deduplicated list of validated RFC 5545 rule strings.
+def normalize_event_recurrence(
+    recurrence: Any,
+    *,
+    allow_clear: bool = False,
+) -> Optional[list[str]]:
+    """Validate and normalize RFC 5545 recurrence rules (`RRULE`/`EXDATE`/`RDATE`) for Google Calendar v3."""
+    if recurrence is None:
+        return None
+
+    # Accept a single string shorthand; blank strings behave as omitted (no recurrence).
+    if isinstance(recurrence, str):
+        cleaned = recurrence.strip()
+        if not cleaned:
+            return None
+        raw_items: list[Any] = [cleaned]
+    elif isinstance(recurrence, (list, tuple)):
+        if len(recurrence) == 0:
+            return [] if allow_clear else None
+        raw_items = list(recurrence)
+    else:
+        raise ValueError(
+            f"Recurrence must be a list of RFC 5545 rule strings, a single string, or None; got {type(recurrence).__name__}."
+        )
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if not isinstance(item, str):
+            raise ValueError(f"Each recurrence entry must be a string, got {type(item).__name__} ({item!r}).")
+        rule = item.strip()
+        if not rule:
+            raise ValueError("Recurrence entries must not be empty strings.")
+
+        # Google Calendar API rejects DTSTART/DTEND inside `recurrence` because start/end are top-level fields.
+        if _FORBIDDEN_RECURRENCE_RE.match(rule):
+            raise ValueError(
+                f"Invalid recurrence rule '{rule}': omit DTSTART/DTEND; Google Calendar reads start/end from top-level fields."
+            )
+
+        # Auto-prefix bare `FREQ=...` shorthand with `RRULE:` for ergonomic agent and CLI calls.
+        if rule.upper().startswith("FREQ="):
+            rule = f"RRULE:{rule}"
+
+        match = _RECURRENCE_PREFIX_RE.match(rule)
+        if not match:
+            raise ValueError(
+                f"Invalid recurrence rule '{rule}'. Expected an RFC 5545 rule starting with 'RRULE:', 'EXDATE', or 'RDATE' "
+                f"(e.g., 'RRULE:FREQ=WEEKLY;BYDAY=SU')."
+            )
+
+        # Normalize the directive keyword prefix (`RRULE:` / `EXDATE` / `RDATE`) to uppercase.
+        prefix_kw = match.group(1).upper()
+        sep = match.group(2)
+        remainder = rule[len(prefix_kw) + 1:].strip()
+        if not remainder:
+            raise ValueError(f"Recurrence rule '{rule}' is missing rule parameters after '{prefix_kw}{sep}'.")
+
+        if prefix_kw == "RRULE":
+            if sep != ":":
+                raise ValueError(f"Invalid RRULE syntax '{rule}'. Expected 'RRULE:FREQ=...'")
+            if not _RRULE_FREQ_RE.search(remainder):
+                raise ValueError(
+                    f"Invalid RRULE '{rule}': must include a valid FREQ (DAILY, WEEKLY, MONTHLY, or YEARLY)."
+                )
+
+        canonical = f"{prefix_kw}{sep}{remainder}"
+        if canonical not in seen:
+            seen.add(canonical)
+            normalized.append(canonical)
+
+    return normalized
+
+
+def format_recurrence_summary(recurrence: Optional[list[str]]) -> str:
+    """Format a Google Calendar v3 `recurrence` list into a concise confirmation string."""
+    if recurrence is None:
+        return ""
+    cleaned = [str(r).strip() for r in recurrence if str(r).strip()]
+    return ", ".join(cleaned) if cleaned else "none"
+
+
 def get_calendar_service(allow_interactive: bool = False) -> Resource:
     """
     Authenticate and build the Google Calendar Resource client.
@@ -383,6 +511,8 @@ def create_event(
     calendar_id: str = "primary",
     label: str = "",
     reminders: Optional[Any] = None,
+    recurrence: Optional[Any] = None,
+    time_zone: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Create a new event in Google Calendar.
@@ -396,13 +526,16 @@ def create_event(
         calendar_id: Target calendar ('primary').
         label: Optional native event label name (e.g. 'Work', 'Priority') or UUID.
         reminders: Optional alert override list/string/dict (e.g. ['10m', 'email:1d'], [] or ['none'] to mute).
+        recurrence: Optional RFC 5545 recurrence rule(s) (e.g. ['RRULE:FREQ=WEEKLY;BYDAY=SU'] or 'FREQ=WEEKLY;BYDAY=SU').
+        time_zone: Optional IANA time zone (e.g. 'America/New_York'). Auto-resolved from the target calendar for timed recurring events.
 
     Returns:
         dict: The created Google Calendar event resource.
     """
-    # Validate reminder specs locally before opening an authenticated Calendar client
+    # Validate reminder and recurrence specs locally before opening an authenticated Calendar client
     try:
         reminders_body = normalize_event_reminders(reminders)
+        recurrence_list = normalize_event_recurrence(recurrence, allow_clear=False)
     except ValueError as err:
         return {
             "id": "",
@@ -415,8 +548,16 @@ def create_event(
 
     # Determine whether input is all-day ('YYYY-MM-DD') or timestamp
     is_date_only = len(start_iso) == 10 and "T" not in start_iso
-    start_body = {"date": start_iso} if is_date_only else {"dateTime": start_iso}
-    end_body = {"date": end_iso} if is_date_only else {"dateTime": end_iso}
+    start_body: dict[str, str] = {"date": start_iso} if is_date_only else {"dateTime": start_iso}
+    end_body: dict[str, str] = {"date": end_iso} if is_date_only else {"dateTime": end_iso}
+
+    # Google Calendar API v3 requires explicit IANA `timeZone` on both `start` and `end` for timed recurring events
+    # so DST transitions expand accurately; also honor any explicitly supplied `time_zone` on timed events.
+    explicit_tz = (time_zone or "").strip()
+    if not is_date_only and (recurrence_list or explicit_tz):
+        resolved_tz = explicit_tz or get_calendar_timezone(calendar_id=calendar_id, service=service)
+        start_body["timeZone"] = resolved_tz
+        end_body["timeZone"] = resolved_tz
 
     event_body: dict[str, Any] = {
         "summary": summary,
@@ -427,6 +568,8 @@ def create_event(
     }
     if reminders_body is not None:
         event_body["reminders"] = reminders_body
+    if recurrence_list:
+        event_body["recurrence"] = recurrence_list
 
     event_label_id = ""
     resolved_name = ""
@@ -461,6 +604,7 @@ def create_event(
             "eventLabelId": created.get("eventLabelId", ""),
             "label": resolved_name,
             "reminders": created.get("reminders", reminders_body or {}),
+            "recurrence": created.get("recurrence", recurrence_list or []),
             "status": "success",
         }
     except HttpError as err:
@@ -483,6 +627,8 @@ def update_event(
     calendar_id: str = "primary",
     label: Optional[str] = None,
     reminders: Optional[Any] = None,
+    recurrence: Optional[Any] = None,
+    time_zone: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Update an existing event's fields (partial update via patch).
@@ -497,13 +643,16 @@ def update_event(
         calendar_id: Target calendar ('primary').
         label: Optional native event label name (e.g. 'Work', 'Priority') or UUID, or None to keep existing.
         reminders: Optional alert override list/string/dict (e.g. ['15m', 'email:1d'], ['none'], ['default']), or None to keep existing.
+        recurrence: Optional RFC 5545 recurrence rules (e.g. ['RRULE:FREQ=WEEKLY;BYDAY=SU']), [] to clear recurrence, or None to keep existing.
+        time_zone: Optional IANA time zone (e.g. 'America/New_York') attached to timed start/end updates.
 
     Returns:
         dict: The updated event resource or error dictionary if not found.
     """
-    # Validate reminder specs locally before opening an authenticated Calendar client
+    # Validate reminder and recurrence specs locally before opening an authenticated Calendar client
     try:
         reminders_body = normalize_event_reminders(reminders)
+        recurrence_list = normalize_event_recurrence(recurrence, allow_clear=True)
     except ValueError as err:
         return {
             "id": event_id,
@@ -522,16 +671,33 @@ def update_event(
     if location is not None:
         patch_body["location"] = location
 
+    explicit_tz = (time_zone or "").strip()
+    needs_tz = bool(recurrence_list) or bool(explicit_tz)
+    resolved_tz = ""
+    if needs_tz and (
+        (start_iso is not None and not (len(start_iso) == 10 and "T" not in start_iso))
+        or (end_iso is not None and not (len(end_iso) == 10 and "T" not in end_iso))
+    ):
+        resolved_tz = explicit_tz or get_calendar_timezone(calendar_id=calendar_id, service=service)
+
     if start_iso is not None:
         is_date_only = len(start_iso) == 10 and "T" not in start_iso
-        patch_body["start"] = {"date": start_iso} if is_date_only else {"dateTime": start_iso}
+        start_obj: dict[str, str] = {"date": start_iso} if is_date_only else {"dateTime": start_iso}
+        if not is_date_only and resolved_tz:
+            start_obj["timeZone"] = resolved_tz
+        patch_body["start"] = start_obj
 
     if end_iso is not None:
         is_date_only = len(end_iso) == 10 and "T" not in end_iso
-        patch_body["end"] = {"date": end_iso} if is_date_only else {"dateTime": end_iso}
+        end_obj: dict[str, str] = {"date": end_iso} if is_date_only else {"dateTime": end_iso}
+        if not is_date_only and resolved_tz:
+            end_obj["timeZone"] = resolved_tz
+        patch_body["end"] = end_obj
 
     if reminders_body is not None:
         patch_body["reminders"] = reminders_body
+    if recurrence_list is not None:
+        patch_body["recurrence"] = recurrence_list
 
     event_label_id = ""
     resolved_name = ""
@@ -566,6 +732,7 @@ def update_event(
             "eventLabelId": updated.get("eventLabelId", ""),
             "label": resolved_name,
             "reminders": updated.get("reminders", reminders_body or {}),
+            "recurrence": updated.get("recurrence", recurrence_list if recurrence_list is not None else []),
             "status": "success",
         }
     except HttpError as err:
@@ -744,6 +911,7 @@ def main():
             "  python src/nexus/shared_tools/calendar_engine.py --today\n"
             "  python src/nexus/shared_tools/calendar_engine.py --today --json\n"
             "  python src/nexus/shared_tools/calendar_engine.py --create 'Deep Work' '2026-09-29T16:00:00-04:00' '2026-09-29T17:30:00-04:00' --reminder 10m --reminder email:1d\n"
+            "  python src/nexus/shared_tools/calendar_engine.py --create 'Weekly Plant Care' '2026-12-27T10:00:00-05:00' '2026-12-27T10:15:00-05:00' --recurrence 'RRULE:FREQ=WEEKLY;BYDAY=SU'\n"
         ),
     )
     parser.add_argument("--auth", action="store_true", help="Perform initial OAuth browser authorization")
@@ -758,6 +926,19 @@ def main():
         default=None,
         metavar="SPEC",
         help="Optional notification override for --create (e.g. '10m', 'email:1d', 'none'; repeatable up to 5)",
+    )
+    parser.add_argument(
+        "--recurrence",
+        action="append",
+        default=None,
+        metavar="RRULE",
+        help="Optional RFC 5545 recurrence rule for --create (e.g. 'RRULE:FREQ=WEEKLY;BYDAY=SU'; repeatable)",
+    )
+    parser.add_argument(
+        "--timezone",
+        default="",
+        metavar="IANA_TZ",
+        help="Optional IANA time zone for --create (e.g. 'America/New_York'; auto-resolved for timed recurring events)",
     )
     parser.add_argument("--delete", metavar="EVENT_ID", help="Delete an event by ID")
 
@@ -777,6 +958,8 @@ def main():
             end_iso=end,
             label=args.label,
             reminders=args.reminder,
+            recurrence=args.recurrence,
+            time_zone=args.timezone or None,
         )
         if res.get("status") == "error":
             print(f"[Nexus] Event creation failed: {res.get('error')}")

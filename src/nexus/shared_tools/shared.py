@@ -2205,6 +2205,8 @@ def create_calendar_event(
     location: str = "",
     label: str = "",
     reminders: Optional[List[str]] = None,
+    recurrence: Optional[List[str]] = None,
+    time_zone: str = "",
 ) -> str:
     """Create a Google Calendar event.
 
@@ -2216,8 +2218,10 @@ def create_calendar_event(
         location: Optional location or meeting link.
         label: Optional Google Calendar event label name (e.g., 'Priority', 'Work', 'Life-Ops', 'Fitness', 'Routine') or label UUID. Leave empty for default calendar color (social/leisure).
         reminders: Optional custom alerts overriding calendar defaults (max 5), e.g. ["10m", "email:1d"] (popup default; accepts m/h/d/w or "popup:N"/"email:N", [] or ["none"] to mute). Omit for calendar defaults.
+        recurrence: Optional RFC 5545 rules (e.g. ["RRULE:FREQ=WEEKLY;BYDAY=SU"]; no DTSTART/DTEND).
+        time_zone: Optional IANA time zone (auto-resolved for timed recurring events).
     """
-    from nexus.shared_tools.calendar_engine import create_event, format_reminders_summary
+    from nexus.shared_tools.calendar_engine import create_event, format_recurrence_summary, format_reminders_summary
 
     # Call calendar creation service with defensive error handling
     try:
@@ -2229,6 +2233,8 @@ def create_calendar_event(
             location=location,
             label=label,
             reminders=reminders,
+            recurrence=recurrence,
+            time_zone=time_zone or None,
         )
         if res.get("status") == "error":
             return f"❌ Failed to create calendar event '{summary}': {res.get('error')}"
@@ -2238,7 +2244,12 @@ def create_calendar_event(
             reminder_summary = format_reminders_summary(res.get("reminders"), include_default=True)
             if reminder_summary:
                 reminder_tag = f" [Reminders: {reminder_summary}]"
-        return f"✅ Event created:{label_tag} '{res.get('summary')}' (ID: {res.get('id')}) from {res.get('start')} to {res.get('end')}.{reminder_tag}"
+        recurrence_tag = ""
+        if res.get("recurrence"):
+            recurrence_summary = format_recurrence_summary(res.get("recurrence"))
+            if recurrence_summary and recurrence_summary != "none":
+                recurrence_tag = f" [Recurrence: {recurrence_summary}]"
+        return f"✅ Event created:{label_tag} '{res.get('summary')}' (ID: {res.get('id')}) from {res.get('start')} to {res.get('end')}.{reminder_tag}{recurrence_tag}"
     except Exception as exc:
         return f"❌ Failed to create calendar event '{summary}': {exc}"
 
@@ -2253,6 +2264,8 @@ def update_calendar_event(
     location: str = "",
     label: str = "",
     reminders: Optional[List[str]] = None,
+    recurrence: Optional[List[str]] = None,
+    time_zone: str = "",
 ) -> str:
     """Update an existing Google Calendar event by `event_id` (from `get_calendar_schedule`).
 
@@ -2265,8 +2278,10 @@ def update_calendar_event(
         location: Optional updated location.
         label: Optional Google Calendar event label name (e.g., 'Priority', 'Work', 'Life-Ops', 'Fitness', 'Routine') or label UUID. Leave empty to keep existing label.
         reminders: Optional custom alerts (max 5), e.g. ["15m", "email:1d"], [] or ["none"] to mute, ["default"] to restore defaults. Omit to keep existing.
+        recurrence: Optional RFC 5545 rules, or [] to clear. Omit to keep existing.
+        time_zone: Optional IANA time zone when updating timed start/end.
     """
-    from nexus.shared_tools.calendar_engine import format_reminders_summary, update_event
+    from nexus.shared_tools.calendar_engine import format_recurrence_summary, format_reminders_summary, update_event
 
     # Defensively intercept HttpError (e.g. 404 Not Found) so invalid event IDs emit actionable strings rather than crashing the turn
     try:
@@ -2279,6 +2294,8 @@ def update_calendar_event(
             location=location or None,
             label=label or None,
             reminders=reminders,
+            recurrence=recurrence,
+            time_zone=time_zone or None,
         )
         if res.get("status") == "error":
             return f"❌ Failed to update calendar event '{event_id}': {res.get('error')}. Verify event ID with get_calendar_schedule()."
@@ -2288,7 +2305,12 @@ def update_calendar_event(
             reminder_summary = format_reminders_summary(res.get("reminders"), include_default=True)
             if reminder_summary:
                 reminder_tag = f" [Reminders: {reminder_summary}]"
-        return f"✅ Event updated:{label_tag} '{res.get('summary')}' (ID: {res.get('id')}).{reminder_tag}"
+        recurrence_tag = ""
+        if recurrence is not None:
+            recurrence_summary = format_recurrence_summary(res.get("recurrence"))
+            if recurrence_summary:
+                recurrence_tag = f" [Recurrence: {recurrence_summary}]"
+        return f"✅ Event updated:{label_tag} '{res.get('summary')}' (ID: {res.get('id')}).{reminder_tag}{recurrence_tag}"
     except Exception as exc:
         return f"❌ Failed to update calendar event '{event_id}': {exc}"
 
