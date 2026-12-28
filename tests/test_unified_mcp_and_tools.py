@@ -272,3 +272,105 @@ def test_promoted_pdf_tools_delegate_and_catch_errors(monkeypatch: pytest.Monkey
     monkeypatch.setattr(pdf_engine, "inspect_pdf_form", boom)
     err_out = json.loads(shared_mod.inspect_pdf_form.invoke({"pdf_path": "missing.pdf"}))
     assert "no such pdf" in err_out["error"]
+
+
+def test_mcp_inline_byte_cap_and_overflow_cache_roundtrip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized MCP outputs cap strictly <= 9,500 B, preserve tail landmarks, and slice cleanly via `cache://mcp/*`."""
+    from mcp.server.fastmcp import FastMCP
+    from nexus.core import chats_db, conversation_cache, hitl_queue as hq
+    from nexus.mcp.server import _cap_mcp_inline_output
+
+    chats_db_path = tmp_path / "chats.db"
+    hitl_db_path = tmp_path / "hitl.db"
+    monkeypatch.setattr(chats_db, "DB_PATH", chats_db_path)
+    monkeypatch.setattr(hq, "DB_PATH", hitl_db_path)
+    chats_db.init_db()
+    hq.init_db()
+    monkeypatch.setenv("NEXUS_CONVERSATION_ID", "mcp-cap-conv")
+
+    # 1. Short output passes through verbatim
+    short_out = "Compact result under budget."
+    assert _cap_mcp_inline_output("search_vault", short_out) == short_out
+
+    # 2. Oversized 1-line JSON (>20 KB, simulating `fetch_emails`) pretty-formats into `cache://mcp/*` and caps <= 9,500 B
+    emails = [
+        {
+            "id": f"email_{i}",
+            "subject": f"Message {i}",
+            "body": ("Long newsletter content. " * 25),
+            "cache_key": f"cache://email/email_{i}",
+        }
+        for i in range(35)
+    ]
+    huge_json = json.dumps(emails)
+    assert len(huge_json.encode("utf-8")) > 20_000
+
+    temp_mcp = FastMCP("test-cap")
+
+    @tool
+    def fake_fetch_emails() -> str:
+        """Return oversized single-line JSON."""
+        return huge_json
+
+    @tool
+    def fake_read_browser_tabs() -> str:
+        """Return oversized multi-tab Markdown."""
+        sections = []
+        for idx in range(1, 10):
+            sections.append(
+                f"## {idx}. [tab_id: {100 + idx}] Tab Title {idx}\n"
+                f"- **Cache Key:** `cache://tab/tab-{idx}`\n\n"
+                + ("Rendered tab content paragraph with dense table rows.\n" * 60)
+            )
+        return "\n".join(sections)
+
+    _register_langchain_tool(temp_mcp, fake_fetch_emails)
+    _register_langchain_tool(temp_mcp, fake_read_browser_tabs)
+
+    res_json = asyncio.run(temp_mcp.call_tool("fake_fetch_emails", {}))
+    capped_json = "".join(getattr(p, "text", "") for p in res_json[0]) if isinstance(res_json, tuple) else "".join(getattr(p, "text", "") for p in res_json)
+    assert len(capped_json.encode("utf-8")) <= 9_500
+    assert "[MCP Inline Cap:" in capped_json
+    assert "cache://mcp/fake_fetch_emails-" in capped_json
+    assert "Omitted Tail Landmarks:" in capped_json
+    assert "cache://email/email_34" in capped_json
+
+    # Extract overflow key and slice cleanly via real MCP `read_file`
+    import re
+
+    m_key = re.search(r"cache://mcp/fake_fetch_emails-[0-9a-f]{8}", capped_json)
+    assert m_key is not None
+    overflow_key = m_key.group(0)
+    cached_json = conversation_cache.get_capture("mcp-cap-conv", overflow_key)
+    assert cached_json is not None
+    # Verify pretty-formatting made line-based slicing feasible (not 1 giant line)
+    total_cached_lines = len(cached_json["content"].splitlines())
+    assert total_cached_lines > 100
+
+    res_slice = asyncio.run(
+        mcp.call_tool(
+            "read_file",
+            {
+                "file_path": overflow_key,
+                "start_line": total_cached_lines - 10,
+                "end_line": total_cached_lines,
+            },
+        )
+    )
+    slice_text = "".join(getattr(p, "text", "") for p in res_slice[0]) if isinstance(res_slice, tuple) else "".join(getattr(p, "text", "") for p in res_slice)
+    assert "email_34" in slice_text
+
+    # 3. Oversized multi-tab Markdown (>25 KB) caps <= 9,500 B and surfaces omitted tail tab headings & cache keys
+    res_tabs = asyncio.run(temp_mcp.call_tool("fake_read_browser_tabs", {}))
+    capped_tabs = "".join(getattr(p, "text", "") for p in res_tabs[0]) if isinstance(res_tabs, tuple) else "".join(getattr(p, "text", "") for p in res_tabs)
+    assert len(capped_tabs.encode("utf-8")) <= 9_500
+    assert "cache://mcp/fake_read_browser_tabs-" in capped_tabs
+    assert "Omitted Tail Landmarks:" in capped_tabs
+    assert "cache://tab/tab-9" in capped_tabs or "## 9." in capped_tabs
+
+    # 4. Env var `NEXUS_MCP_MAX_INLINE_BYTES=0` disables capping cleanly
+    monkeypatch.setenv("NEXUS_MCP_MAX_INLINE_BYTES", "0")
+    assert _cap_mcp_inline_output("fake_fetch_emails", huge_json) == huge_json

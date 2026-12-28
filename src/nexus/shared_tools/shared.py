@@ -96,8 +96,9 @@ def _format_cached_capture_for_read(
     capture: dict,
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
+    apply_default_cap: bool = True,
 ) -> str:
-    """Formats a per-conversation cached external capture for `read_file` with optional 1-indexed line slicing."""
+    """Formats a per-conversation cached external capture for `read_file` with line slicing and default unbounded caps."""
     cache_key = capture["cache_key"]
     short_key = cache_key[len("cache://") :] if cache_key.startswith("cache://") else cache_key
     title = capture.get("title") or cache_key
@@ -111,12 +112,42 @@ def _format_cached_capture_for_read(
         f"*(Embed verbatim in `create_file` / `modify_file` via `{{{{cache:{short_key}}}}}`)*\n\n"
     )
     body = capture.get("content") or ""
-    if start_line is not None or end_line is not None:
-        lines = body.splitlines()
-        s_idx = max(0, (start_line or 1) - 1)
-        e_idx = min(len(lines), end_line or len(lines))
+    lines = body.splitlines()
+    total_lines = len(lines)
+    s_idx = max(0, (start_line or 1) - 1) if start_line is not None else 0
+    was_truncated = False
+    if end_line is not None:
+        e_idx = min(total_lines, max(s_idx, end_line))
+    elif apply_default_cap and total_lines > 0:
+        from nexus.core.config import EngineSettings
+        from nexus.shared_tools.vault_reader import compute_unbounded_read_end_idx
+
+        cfg = EngineSettings()
+        e_idx, was_truncated = compute_unbounded_read_end_idx(
+            lines,
+            s_idx,
+            max_lines=max(1, int(cfg.nexus_read_file_default_max_lines or 250)),
+            max_chars=max(500, int(cfg.nexus_read_file_default_max_chars or 14_000)),
+        )
+    else:
+        e_idx = total_lines
+
+    if start_line is not None or end_line is not None or was_truncated:
         sliced = "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
-        return f"{banner}--- {cache_key} (Lines {s_idx + 1}-{e_idx} of {len(lines)}) ---\n{sliced}"
+        footer = ""
+        if was_truncated:
+            from nexus.shared_tools.vault_reader import format_heading_outline
+
+            outline = format_heading_outline(body)
+            outline_block = f"\n{outline}" if outline else ""
+            footer = (
+                f"\n\n[Truncated: showing lines {s_idx + 1}–{e_idx} of {total_lines} "
+                f"({len(sliced):,} of {len(body):,} chars). "
+                f"Use `read_file(\"{cache_key}\", start_line={e_idx + 1}, end_line=...)` to inspect specific sections, "
+                f"or embed full capture via `{{{{cache:{short_key}}}}}`.]"
+                f"{outline_block}"
+            )
+        return f"{banner}--- {cache_key} (Lines {s_idx + 1}-{e_idx} of {total_lines}) ---\n{sliced}{footer}"
     return f"{banner}{body}"
 
 
@@ -175,7 +206,12 @@ def read_vault_file_with_hitl_overlay(
         active_convo = get_active_conversation_id()
         capture = get_capture(active_convo, cleaned_ref)
         if capture is not None:
-            return _format_cached_capture_for_read(capture, start_line=start_line, end_line=end_line)
+            return _format_cached_capture_for_read(
+                capture,
+                start_line=start_line,
+                end_line=end_line,
+                apply_default_cap=apply_default_cap,
+            )
         hint = _format_missing_cache_keys_hint(active_convo)
         return (
             f"Error: Cached capture `{cleaned_ref}` was not found in conversation `{active_convo}`.\n\n"
@@ -2983,16 +3019,24 @@ def run_browser_task(
     )
 
 
+# Default inline ceilings for `@tool read_webpage` so full articles stay in `cache://web/<slug>`
+# while keeping inline replies compact under both `NexusAgent` context budgets and the 10 KiB IDE MCP cliff.
+_READ_WEBPAGE_MAX_INLINE_CHARS: int = 7_500
+_READ_WEBPAGE_MAX_INLINE_LINES: int = 200
+
+
 # Signature breakdown for read_webpage:
 # - url: Target http(s) URL to extract (checks `conversation_cache` first before fetching live HTML).
 # - output_format: Extraction format (`"markdown"`, `"txt"`, `"json"`, `"xml"`).
+# - full_content: When False (default), oversized cached Markdown/text returns a line-numbered preview + outline.
 @tool
-def read_webpage(url: str, output_format: str = "markdown") -> str:
+def read_webpage(url: str, output_format: str = "markdown", full_content: bool = False) -> str:
     """Extract clean webpage content (`trafilatura` + JSON-LD/meta fallback) and cache under `cache://web/<slug>`.
 
     Args:
         url: Target `http://` or `https://` URL.
         output_format: Output format (`"markdown"`, `"txt"`, `"json"`, or `"xml"`, default: `"markdown"`).
+        full_content: Return full inline body instead of capped preview (default: False).
     """
     from nexus.shared_tools.read_webpage import scrape_url_with_cache
 
@@ -3002,6 +3046,31 @@ def read_webpage(url: str, output_format: str = "markdown") -> str:
 
     if cache_key and output_format in ("markdown", "txt"):
         short_key = cache_key[len("cache://"):] if cache_key.startswith("cache://") else cache_key
+        if not full_content and len(content) > _READ_WEBPAGE_MAX_INLINE_CHARS:
+            from nexus.shared_tools.vault_reader import (
+                compute_unbounded_read_end_idx,
+                format_heading_outline,
+            )
+
+            lines = content.splitlines()
+            e_idx, _ = compute_unbounded_read_end_idx(
+                lines,
+                0,
+                max_lines=_READ_WEBPAGE_MAX_INLINE_LINES,
+                max_chars=_READ_WEBPAGE_MAX_INLINE_CHARS,
+            )
+            sliced = "\n".join(f"{i + 1}: {lines[i]}" for i in range(e_idx))
+            outline = format_heading_outline(content)
+            outline_block = f"\n{outline}" if outline else ""
+            return (
+                f"- **Cache Key:** `{cache_key}` *(embed verbatim via `{{{{cache:{short_key}}}}}`)*\n\n"
+                f"--- {cache_key} (Lines 1-{e_idx} of {len(lines)}) ---\n"
+                f"{sliced}\n\n"
+                f"[Truncated: showing lines 1–{e_idx} of {len(lines)} ({len(sliced):,} of {len(content):,} chars). "
+                f"Use `read_file(\"{cache_key}\", start_line={e_idx + 1}, end_line=...)` to read specific sections, "
+                f"splice via `{{{{cache:{short_key}}}}}`, or pass `full_content=True`.]"
+                f"{outline_block}"
+            )
         return (
             f"- **Cache Key:** `{cache_key}` *(embed verbatim via `{{{{cache:{short_key}}}}}`)*\n\n"
             f"{content}"
@@ -3013,11 +3082,13 @@ def read_webpage(url: str, output_format: str = "markdown") -> str:
 # - url_or_id: YouTube watch/short URL or 11-char video ID.
 # - save_to_inbox: bool = False writes `Vault/0. Inbox/YouTube - <title>.md` (or `output_note_path`) directly.
 # - output_note_path: Optional[str] Vault-relative path override (validated inside `VAULT_PATH`).
+# - full_transcript: When False (default), returns a preview + jump index while keeping full text in `cache://youtube/<id>`.
 @tool
 def get_youtube_transcript(
     url_or_id: str,
     save_to_inbox: bool = False,
     output_note_path: Optional[str] = None,
+    full_transcript: bool = False,
 ) -> str:
     """Fetch a YouTube video's transcript, cache under `cache://youtube/<id>`, and optionally save to Inbox.
 
@@ -3025,13 +3096,18 @@ def get_youtube_transcript(
         url_or_id: YouTube URL or video ID.
         save_to_inbox: Save a formatted capture note to `Vault/0. Inbox/` (default: False).
         output_note_path: Optional Vault-relative path to save the note.
+        full_transcript: Return full inline text instead of preview (default: False).
     """
-    from nexus.shared_tools.youtube_transcript import fetch_youtube_transcript
+    from nexus.shared_tools.youtube_transcript import (
+        DEFAULT_YOUTUBE_MAX_INLINE_CHARS,
+        fetch_youtube_transcript,
+    )
 
     return fetch_youtube_transcript(
         url_or_id=url_or_id,
         save_to_inbox=save_to_inbox,
         output_note_path=output_note_path,
+        max_inline_chars=None if full_transcript else DEFAULT_YOUTUBE_MAX_INLINE_CHARS,
     )
 
 

@@ -14,6 +14,10 @@ from youtube_transcript_api import YouTubeTranscriptApi
 
 from nexus.core.constants import VAULT_PATH
 
+# Default inline character cap applied by `@tool get_youtube_transcript` (CLI prints full transcripts by default).
+# Keeps raw 50–88 KB transcripts in `cache://youtube/<id>` while returning a preview + jump index under the 10 KiB MCP cliff.
+DEFAULT_YOUTUBE_MAX_INLINE_CHARS: int = 6_500
+
 
 def get_transcript(video_id: str):
     """Fetch transcript snippets for a YouTube video ID; route errors to stderr."""
@@ -69,14 +73,46 @@ def _resolve_vault_output_path(output_note_path: str) -> Path:
 
 
 # Signature breakdown:
+# - markdown_note: Full Markdown text stored inside `cache://youtube/<id>`.
+# - start_after_line: 1-indexed line number where the inline preview stopped; only later lines are sampled.
+# - max_entries: Maximum evenly spaced landmark bullets emitted for jump-navigation via `read_file(..., start_line=...)`.
+# - Returns str: Compact bullet list (`- \`L<n>\`: "<excerpt>"`), or empty string when nothing remains after preview.
+def _build_transcript_line_index(
+    markdown_note: str,
+    start_after_line: int,
+    max_entries: int = 12,
+) -> str:
+    """Sample evenly spaced 1-indexed line landmarks from the truncated tail of a cached YouTube transcript."""
+    candidates: list[tuple[int, str]] = []
+    for line_no, raw_line in enumerate(markdown_note.splitlines(), start=1):
+        if line_no <= start_after_line:
+            continue
+        stripped = raw_line.strip()
+        if not stripped or stripped == "---":
+            continue
+        candidates.append((line_no, stripped))
+    if not candidates:
+        return ""
+    step = max(1, (len(candidates) + max_entries - 1) // max_entries)
+    bullets: list[str] = []
+    for line_no, text in candidates[::step][:max_entries]:
+        excerpt = text if len(text) <= 90 else f"{text[:89].rstrip()}…"
+        bullets.append(f'- `L{line_no}`: "{excerpt}"')
+    return "\n".join(bullets)
+
+
+# Signature breakdown:
 # - url_or_id: YouTube watch/short URL or bare video ID string.
 # - save_to_inbox: bool = False writes a formatted Obsidian note to `Vault/0. Inbox/YouTube - <title>.md` (or `output_note_path`).
 # - output_note_path: Optional[str] = None overrides the destination path inside `Vault/` (must stay inside `VAULT_PATH`).
+# - max_inline_chars: Optional[int] = None returns full text; when set and exceeded by `body_text`, returns a line-numbered
+#   preview + jump index while keeping the unabridged transcript in `cache://youtube/<video_id>` (and disk if saved).
 # - Returns str: Formatted Markdown transcript prefixed with its `cache://youtube/<video_id>` handle (or an error string).
 def fetch_youtube_transcript(
     url_or_id: str,
     save_to_inbox: bool = False,
     output_note_path: Optional[str] = None,
+    max_inline_chars: Optional[int] = None,
 ) -> str:
     """Download, cache (`cache://youtube/<id>`), and optionally save a YouTube transcript."""
     video_id = extract_video_id(url_or_id)
@@ -137,6 +173,50 @@ def fetch_youtube_transcript(
             return f"Error saving YouTube transcript note: {exc}"
 
     header_bits: list[str] = []
+    # Return a compact line-numbered preview + jump index when the transcript exceeds `max_inline_chars`
+    # so neither `NexusAgent` context nor `<10 KiB` IDE MCP transports blow up (full text stays in cache/disk).
+    if max_inline_chars is not None and max_inline_chars > 0 and len(body_text) > max_inline_chars:
+        note_lines = markdown_note.splitlines()
+        acc_chars = 0
+        preview_end_line = 0
+        for idx, line in enumerate(note_lines, start=1):
+            line_cost = len(line) + (1 if idx > 1 else 0)
+            if preview_end_line > 0 and (acc_chars + line_cost) > max_inline_chars:
+                break
+            acc_chars += line_cost
+            preview_end_line = idx
+        preview_end_line = max(1, preview_end_line)
+        numbered_preview = "\n".join(
+            f"{i}: {note_lines[i - 1]}" for i in range(1, preview_end_line + 1)
+        )
+        if cache_key:
+            short_key = cache_key[len("cache://"):] if cache_key.startswith("cache://") else cache_key
+            header_bits.append(
+                f"- **Cache Key:** `{cache_key}` *(slice via `read_file(\"{cache_key}\", start_line={preview_end_line + 1}, end_line=...)` "
+                f"or embed verbatim via `{{{{cache:{short_key}}}}}`)*"
+            )
+        if saved_rel:
+            header_bits.append(f"- **Saved Note:** `{saved_rel}`")
+        header_bits.append(
+            f"- **Full Transcript Size:** {len(body_text):,} chars ({len(note_lines):,} cached lines, ~{len(body_text) // 4:,} tok) — stored in cache."
+        )
+        target_label = cache_key or f"YouTube:{video_id}"
+        slice_target = cache_key or saved_rel or target_label
+        jump_index = _build_transcript_line_index(
+            markdown_note,
+            start_after_line=preview_end_line,
+            max_entries=12,
+        )
+        jump_block = f"\n\n## Transcript Jump Index (`{cache_key or target_label}`)\n{jump_index}" if jump_index else ""
+        return (
+            "\n".join(header_bits)
+            + f"\n\n--- {target_label} (Lines 1-{preview_end_line} of {len(note_lines)}) ---\n"
+            + numbered_preview
+            + f"\n\n[Truncated: showing lines 1–{preview_end_line} of {len(note_lines)}. "
+            + f"Use `read_file(\"{slice_target}\", start_line={preview_end_line + 1}, end_line=...)` to read further sections.]"
+            + jump_block
+        )
+
     if cache_key:
         short_key = cache_key[len("cache://"):] if cache_key.startswith("cache://") else cache_key
         header_bits.append(f"- **Cache Key:** `{cache_key}` *(embed verbatim via `{{{{cache:{short_key}}}}}`)*")

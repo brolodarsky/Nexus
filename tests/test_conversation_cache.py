@@ -1187,3 +1187,124 @@ def test_resolve_cache_placeholders_literal_doc_immunity(
         assert hq.get_pending_for_file("Vault/Draft - Missing.md") is None
     finally:
         reset_hitl_execution_context(tok)
+
+
+def test_oversized_cache_reads_webpage_and_youtube_inline_caps(
+    isolated_env: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized `read_file('cache://...')`, `read_webpage`, and `get_youtube_transcript` cap inline while keeping full captures."""
+    from nexus.shared_tools import youtube_transcript
+
+    # 1. Oversized cache capture: unbounded `read_file` caps by default with outline; subagent pre-hydration stays full
+    big_sections = []
+    for s in range(1, 7):
+        big_sections.append(f"## Section {s}")
+        big_sections.extend([f"Section {s} detail line {i} " + ("payload " * 8) for i in range(1, 60)])
+    big_body = "\n".join(big_sections)
+    assert len(big_body.splitlines()) > 250 and len(big_body) > 14_000
+
+    big_key = conversation_cache.put_capture(
+        conversation_id="conv-caps",
+        source_type="web",
+        title="Big Architecture Doc",
+        content=big_body,
+        source_url="https://example.com/big-doc",
+    )
+    short_key = conversation_cache.put_capture(
+        conversation_id="conv-caps",
+        source_type="web",
+        title="Short Note",
+        content="# Short\n\nComplete inline text.",
+        source_url="https://example.com/short-doc",
+    )
+
+    # 2. Oversized `read_webpage` (>7,500 chars)
+    long_web_body = "\n".join(
+        [
+            "## Web Part 1",
+            *([f"Web line {i}: " + ("systems engineering detail " * 5) for i in range(1, 80)]),
+            "## Web Part 2",
+            "Final paragraph sentinel WEB_TAIL_SENTINEL.",
+        ]
+    )
+    assert len(long_web_body) > 7_500
+
+    def fake_scrape(url: str, output_format: str = "markdown"):
+        ck = conversation_cache.put_capture(
+            conversation_id=conversation_cache.get_active_conversation_id(),
+            source_type="web",
+            title="Long Article",
+            content=long_web_body,
+            source_url=url,
+        )
+        return long_web_body, ck
+
+    monkeypatch.setattr(read_webpage, "scrape_url_with_cache", fake_scrape)
+
+    # 3. Oversized `get_youtube_transcript` (>6,500 chars)
+    yt_snippets = [
+        SimpleNamespace(text=f"Segment {i}: discussing agentic caching and context hygiene.")
+        for i in range(1, 220)
+    ]
+    yt_snippets.append(SimpleNamespace(text="Final YouTube YT_TAIL_SENTINEL."))
+    monkeypatch.setattr(youtube_transcript, "get_transcript", lambda video_id: yt_snippets)
+    monkeypatch.setattr(youtube_transcript, "get_video_title", lambda video_id: "Long Systems Talk")
+
+    tok = set_hitl_execution_context(conversation_id="conv-caps", thread_id="conv-caps")
+    try:
+        # Short capture stays verbatim (no line numbers / truncation footer)
+        short_read = shared_module.read_file.invoke({"file_path": short_key})
+        assert "Complete inline text." in short_read
+        assert "[Truncated:" not in short_read
+
+        # Unbounded oversized capture read caps with continuation line & heading outline
+        capped_read = shared_module.read_file.invoke({"file_path": big_key})
+        assert "[Truncated:" in capped_read
+        assert f'read_file("{big_key}", start_line=' in capped_read
+        assert "## Section 6" in capped_read
+        assert "Section 6 detail line 59" not in capped_read
+
+        # Subagent pre-hydration (`apply_default_cap=False`) remains 100% uncapped
+        prehydrated, hydr_err = shared_module.hydrate_subagent_context_files([big_key])
+        assert hydr_err is None and prehydrated is not None
+        assert "Section 6 detail line 59" in prehydrated
+        assert "[Truncated:" not in prehydrated
+
+        # `read_webpage` caps inline by default, stores full body in cache, and supports `full_content=True`
+        web_capped = shared_module.read_webpage.invoke({"url": "https://example.com/long-article"})
+        assert "cache://web/long-article" in web_capped
+        assert "[Truncated:" in web_capped
+        assert "WEB_TAIL_SENTINEL" not in web_capped
+        assert "## Web Part 2" in web_capped
+        web_full = shared_module.read_webpage.invoke(
+            {"url": "https://example.com/long-article", "full_content": True}
+        )
+        assert "WEB_TAIL_SENTINEL" in web_full
+        assert "[Truncated:" not in web_full
+
+        # `get_youtube_transcript` caps inline under 9,500 B with jump index, supports `full_transcript=True`,
+        # and splices 100% verbatim via `{{cache:youtube/...}}`.
+        yt_capped = shared_module.get_youtube_transcript.invoke({"url_or_id": "https://youtu.be/capTest1234"})
+        assert len(yt_capped.encode("utf-8")) < 9_500
+        assert "cache://youtube/capTest1234" in yt_capped
+        assert "## Transcript Jump Index" in yt_capped
+        assert "YT_TAIL_SENTINEL" not in yt_capped
+
+        yt_full = shared_module.get_youtube_transcript.invoke(
+            {"url_or_id": "https://youtu.be/capTest1234", "full_transcript": True}
+        )
+        assert "YT_TAIL_SENTINEL" in yt_full
+
+        splice_res = shared_module.create_file.invoke(
+            {
+                "file_path": "0. Inbox/Full YT.md",
+                "content": "# Full\n\n{{cache:youtube/capTest1234}}\n",
+                "reasoning": "Verify full verbatim splice after capped preview",
+            }
+        )
+        assert "✅ File creation staged to HITL queue" in splice_res
+        staged = hq.get_pending_for_file("Vault/0. Inbox/Full YT.md")
+        assert staged is not None and "YT_TAIL_SENTINEL" in staged["proposed_content"]
+    finally:
+        reset_hitl_execution_context(tok)

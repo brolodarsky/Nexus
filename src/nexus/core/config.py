@@ -89,6 +89,11 @@ class EngineSettings(BaseSettings):
     # from flooding the active context window; overridden in `.env` via `NEXUS_READ_FILE_DEFAULT_MAX_LINES` / `..._MAX_CHARS`).
     nexus_read_file_default_max_lines: int = 250
     nexus_read_file_default_max_chars: int = 14_000
+    # MCP inline UTF-8 byte ceiling (`src/nexus/mcp/server.py` — external IDE harnesses like Antigravity replace
+    # `call_mcp_tool` responses `>10 KiB` / `10,240 B` with a zero-preview `output.txt` stub; keeping MCP returns
+    # `<= 9,500 B` preserves inline `cache://` handles, section landmarks, and top content while caching uncached
+    # overflow under `cache://mcp/<tool>-<hash>` for lossless `read_file` line slicing; `<= 0` disables).
+    nexus_mcp_max_inline_bytes: int = 9_500
     # Retention window (days) for pruning resolved `transactions`, `revisions`, and `hitl_outcomes` in `hitl.db`.
     # Pending transactions are never pruned; setting `<= 0` disables automatic retention pruning.
     nexus_hitl_retention_days: int = 90
