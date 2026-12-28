@@ -443,6 +443,86 @@ def test_run_records_join_conversation_title_and_filter_by_conv(temp_conv):
     assert snap["conversation_title"] == "Ari Spotify Playlist Audit"
 
 
+def test_list_audit_conversations_pagination_grouping_and_thread_runs(temp_conv):
+    """Verify paginated `/audit/conversations` grouping, historical UUID grouping, search, empty-stub hiding & batched runs."""
+    from nexus.core.chats_db import (
+        finalize_run_record,
+        get_audit_conversation_runs,
+        list_audit_conversations,
+        update_conversation_title,
+    )
+
+    update_conversation_title(temp_conv, "Paginated Audit Thread")
+    legacy_uuid = "99999999-aaaa-bbbb-cccc-000000000001"
+
+    def _seed(run_id: str, ts: str, thread_id: str, query: str, status: str = "done", cost: float = 0.01):
+        finalize_run_record(
+            run_id=run_id,
+            timestamp=ts,
+            ended_at=ts,
+            status=status,
+            source="chat",
+            thread_id=thread_id,
+            agent_name="nexus",
+            domain=None,
+            confidence=None,
+            reasoning=None,
+            input_query=query,
+            output_response="ok",
+            model_tier="low",
+            model_name="gemini-3.5-flash-lite",
+            input_tokens=100,
+            output_tokens=10,
+            cached_tokens=0,
+            reasoning_tokens=0,
+            cost_usd=cost,
+            cache_savings_usd=0.0,
+            latency_seconds=5.0,
+            tool_calls=[],
+            subagents_count=0,
+            trace_events=[{"id": f"e-{run_id}", "type": "agent_start", "agent": "Head Agent", "message": query, "timestamp": ts}],
+            metadata={},
+        )
+
+    _seed("aud_pg_1", "2099-01-01T10:00:00+00:00", temp_conv, "Turn 1 prompt", cost=0.02)
+    _seed("aud_pg_2", "2099-01-01T10:05:00+00:00", temp_conv, "Turn 2 prompt", cost=0.03)
+    _seed("aud_pg_empty", "2099-01-01T10:06:00+00:00", temp_conv, "", status="interrupted", cost=0.0)
+    _seed("aud_leg_1", "2099-01-01T09:00:00+00:00", legacy_uuid, "Historical turn A", cost=0.01)
+    _seed("aud_leg_2", "2099-01-01T09:05:00+00:00", legacy_uuid, "Historical turn B", cost=0.02)
+
+    try:
+        # Search scoped strictly to our test thread
+        res = list_audit_conversations(limit=10, offset=0, query="Paginated Audit Thread", hide_empty=True)
+        assert res["total_count"] == 1
+        assert res["empty_hidden_count"] == 1
+        item = res["items"][0]
+        assert item["thread_key"] == temp_conv
+        assert item["runs_count"] == 2
+        assert abs(item["total_cost_usd"] - 0.05) < 1e-6
+
+        # Batched chronological loader returns Run 1 -> Run 2 -> empty stub
+        thread_runs = get_audit_conversation_runs(temp_conv)
+        assert [r["run_id"] for r in thread_runs] == ["aud_pg_1", "aud_pg_2", "aud_pg_empty"]
+        assert all(len(r["trace_events"]) == 1 for r in thread_runs)
+
+        # Historical runs sharing UUID thread_id group together cleanly
+        hist = list_audit_conversations(limit=10, offset=0, query=legacy_uuid, hide_empty=True)
+        assert hist["total_count"] == 1
+        assert hist["items"][0]["runs_count"] == 2
+
+        # FastAPI endpoints honor limit/offset & return chronological list
+        api_page = client.get(f"/api/agents/audit/conversations?limit=1&offset=0&q={legacy_uuid}")
+        assert api_page.status_code == 200
+        assert api_page.json()["total_count"] == 1
+        api_runs = client.get(f"/api/agents/audit/conversations/{legacy_uuid}/runs")
+        assert api_runs.status_code == 200
+        assert [r["run_id"] for r in api_runs.json()] == ["aud_leg_1", "aud_leg_2"]
+    finally:
+        with _get_conn() as conn:
+            conn.execute("DELETE FROM runs WHERE run_id IN ('aud_pg_1', 'aud_pg_2', 'aud_pg_empty', 'aud_leg_1', 'aud_leg_2')")
+            conn.commit()
+
+
 def test_reconcile_interrupted_runs_recovers_stranded_chat_turn(temp_conv):
     """Verify orphaned running turns are finalized as interrupted and recover subagent output + trace into Chat."""
     log_message(

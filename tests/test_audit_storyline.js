@@ -50,7 +50,7 @@ function loadTsModule(absPath) {
   return mod.exports;
 }
 
-const { buildAuditStoryline } = loadTsModule(path.join(guiLibDir, "auditStoryline.ts"));
+const { buildAuditStoryline, collectNavigableStoryActions } = loadTsModule(path.join(guiLibDir, "auditStoryline.ts"));
 const { extractBrowserAuditTimeline } = loadTsModule(path.join(guiLibDir, "browserAudit.ts"));
 
 // Synthetic run mirroring convo `f314aa9a` (`#541c497d`)
@@ -409,4 +409,30 @@ const bTimeline = extractBrowserAuditTimeline(events);
 assert.strictEqual(bTimeline.distinctRelayLegCount, 2, `Expected 2 distinct relay legs, got ${bTimeline.distinctRelayLegCount}`);
 assert.ok(bTimeline.groups.length >= 3, "Chronological interleaved groups remain intact");
 
-console.log("✅ test_audit_storyline.js passed (5/5 assertions)");
+// 6. Multi-run `runIdPrefix` scoping & `collectNavigableStoryActions` across runs + open relay leg
+const run1Story = buildAuditStoryline(events, { runStatus: "done", runIdPrefix: "run1:" });
+const run2Story = buildAuditStoryline(events, { runStatus: "done", runIdPrefix: "run2:" });
+assert.notStrictEqual(run1Story.phases[0].id, run2Story.phases[0].id, "Phase IDs must be prefixed per run");
+assert.notStrictEqual(
+  run1Story.phases[0].actions[0].key,
+  run2Story.phases[0].actions[0].key,
+  "Action keys must be unique across multi-run displays"
+);
+
+const chain1 = run1Story.phases.flatMap((p) => p.actions).find((a) => a.delegationChain).delegationChain;
+const navWithoutOpenLeg = collectNavigableStoryActions([
+  { runId: "run1", runIndex: 0, storyline: run1Story },
+  { runId: "run2", runIndex: 1, storyline: run2Story },
+]);
+const navWithOpenLeg = collectNavigableStoryActions(
+  [
+    { runId: "run1", runIndex: 0, storyline: run1Story },
+    { runId: "run2", runIndex: 1, storyline: run2Story },
+  ],
+  { [chain1.id]: chain1.legs[0].agentId }
+);
+assert.ok(navWithOpenLeg.length > navWithoutOpenLeg.length, "Open relay leg actions must splice into jumper index");
+assert.strictEqual(navWithOpenLeg[0].runId, "run1");
+assert.strictEqual(navWithOpenLeg[navWithOpenLeg.length - 1].runId, "run2");
+
+console.log("✅ test_audit_storyline.js passed (6/6 assertions)");

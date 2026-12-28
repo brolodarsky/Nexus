@@ -1,18 +1,17 @@
 "use client";
 
 /**
- * page.tsx (`/audit`) — Calm, 4-tab Storyline-first Agent Audit Log Cockpit.
+ * page.tsx (`/audit`) — Conversation-Centric, Multi-Run Storyline Audit Log Cockpit.
  *
- * Separates human comprehension from low-level wire debugging:
- *   1. `Timeline` (default): merged phases, 1-line actions, inline relay baton strips & `Telemetry: Off | On`.
- *   2. `Browser Replay`: Playwright-style Set-of-Mark screenshot DVR.
- *   3. `Prompt & Output`: full user query, staged HITL artifact links, findings & final answer.
- *   4. `Wire Trace & Topology`: uncut wire steps, DAG topology graph, subagent cards & raw JSON export.
+ * Layout:
+ *   - Left sidebar: lazy-loaded infinite-scroll Conversations list (all threads in `chats.db`).
+ *   - Main display: ALL runs of the selected conversation in chronological order (`Run 1 of N` -> `Run N of N`),
+ *     with sticky `Prev/Next Run` (`[` / `]`) and `Prev/Next Action` (`k` / `j`) jumpers plus inline `?` help tooltips.
  *
- * Supports `?run=<run_id>`, `?conv=<conversation_id>`, and `?tab=timeline|browser|io|raw` deep links.
+ * Supports `?conv=<id>`, `?run=<run_id>`, and `?tab=timeline|browser|io|raw` deep links.
  */
 
-import { useEffect, useState, useMemo, useDeferredValue, useRef, useCallback } from "react";
+import { useEffect, useState, useMemo, useRef, useCallback } from "react";
 import Link from "next/link";
 import MarkdownMessage from "@/components/MarkdownMessage";
 import { useResizableColumn } from "@/components/ColumnResizeHandle";
@@ -26,40 +25,103 @@ import {
 import BrowserAuditReplay from "@/components/BrowserAuditReplay";
 import AuditStoryTimeline from "@/components/audit/AuditStoryTimeline";
 import AuditRunSidebar from "@/components/audit/AuditRunSidebar";
+import InfoHelpTip from "@/components/audit/InfoHelpTip";
 import { extractBrowserAuditTimeline } from "@/lib/browserAudit";
 import {
   buildAuditStoryline,
+  collectNavigableStoryActions,
   getOutcomeStatusBadgeClass,
 } from "@/lib/auditStoryline";
 import { copyTextToClipboard } from "@/components/chat";
 import { formatShortCallId } from "@/lib/traceToolPairing";
-import { getAgentRuns, getAgentRun } from "@/lib/api";
-import type { RunSummary, RunSnapshot } from "@/lib/api";
+import {
+  getAgentRun,
+  getAuditConversations,
+  getAuditConversationRuns,
+} from "@/lib/api";
+import type { AuditConversationSummary, RunSnapshot } from "@/lib/api";
 
-// ── Tab Navigation Keys (4 Distinct Jobs — Zero Duplication) ─────────────────
 type AuditTab = "timeline" | "browser" | "io" | "raw";
 type RawSubView = "steps" | "topology" | "subagents" | "json";
 
+const CONVO_PAGE_SIZE = 40;
+
+function formatCost(cost: number | null | undefined): string {
+  if (typeof cost !== "number" || !Number.isFinite(cost) || cost <= 0) return "$0.000";
+  return cost < 0.01 ? `$${cost.toFixed(4)}` : `$${cost.toFixed(3)}`;
+}
+
+function extractRunTokens(snap: RunSnapshot) {
+  const u = (snap.metadata?.token_usage ?? {}) as Record<string, number>;
+  const input = u.input_tokens ?? 0;
+  const output = u.output_tokens ?? 0;
+  const cached = u.cached_tokens ?? 0;
+  const cacheHitPct = input > 0 ? Math.round((cached / input) * 100) : 0;
+  const costUsd =
+    typeof snap.cost_usd === "number"
+      ? snap.cost_usd
+      : typeof (snap.metadata as Record<string, unknown> | undefined)?.cost_usd === "number"
+        ? ((snap.metadata as Record<string, unknown>).cost_usd as number)
+        : typeof u.cost_usd === "number"
+          ? u.cost_usd
+          : 0;
+  const savingsUsd = typeof u.cache_savings_usd === "number" ? u.cache_savings_usd : 0;
+  return { input, output, cached, cacheHitPct, costUsd, savingsUsd };
+}
+
 export default function AuditPage() {
-  const [runs, setRuns] = useState<RunSummary[]>([]);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
-  const [activeSnapshot, setActiveSnapshot] = useState<RunSnapshot | null>(null);
+  // ── Paginated Sidebar Conversations State ──
+  const [conversations, setConversations] = useState<AuditConversationSummary[]>([]);
+  const [totalConversations, setTotalConversations] = useState<number>(0);
+  const [emptyHiddenCount, setEmptyHiddenCount] = useState<number>(0);
+  const [hasMoreConversations, setHasMoreConversations] = useState<boolean>(false);
+  const [nextOffset, setNextOffset] = useState<number>(0);
+  const [loadingList, setLoadingList] = useState<boolean>(true);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
+  const [listError, setListError] = useState<string | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [debouncedQuery, setDebouncedQuery] = useState<string>("");
+  const [hideEmpty, setHideEmpty] = useState<boolean>(true);
+
+  // ── Selected Conversation & All Chronological Runs State ──
+  const [selectedThreadKey, setSelectedThreadKey] = useState<string | null>(null);
+  const [threadRuns, setThreadRuns] = useState<RunSnapshot[]>([]);
+  const [loadingRuns, setLoadingRuns] = useState<boolean>(false);
+  const [runsError, setRunsError] = useState<string | null>(null);
+
+  // ── Tabs, Subviews & Multi-Run Collapse/Focus State ──
   const [activeTab, setActiveTab] = useState<AuditTab>("timeline");
   const [rawSubView, setRawSubView] = useState<RawSubView>("steps");
   const [expandAllRawSteps, setExpandAllRawSteps] = useState<boolean>(false);
   const [rawExpandVersion, setRawExpandVersion] = useState<number>(0);
 
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const deferredSearchQuery = useDeferredValue(searchQuery);
-  const [loadingList, setLoadingList] = useState<boolean>(true);
-  const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  const [collapsedRuns, setCollapsedRuns] = useState<Record<string, boolean>>({});
+  const [activeRunIndex, setActiveRunIndex] = useState<number>(0);
+  const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 
-  const [copiedAuditKey, setCopiedAuditKey] = useState<"run" | "conv" | "json" | null>(null);
+  const [activeActionKey, setActiveActionKey] = useState<string | null>(null);
+  const [forcedOpenPhases, setForcedOpenPhases] = useState<Record<string, boolean>>({});
+  const [selectedLegByChain, setSelectedLegByChain] = useState<Record<string, string | null>>({});
+
+  // Optional run filter for Browser Replay DVR when a conversation has multiple browser runs
+  const [replayRunFilter, setReplayRunFilter] = useState<string>("all");
+
+  // Transient deep-link target resolved from `?run=<id>`
+  const pendingTargetRunIdRef = useRef<string | null>(null);
+  const hasInitializedUrlRef = useRef<boolean>(false);
+  const listRequestIdRef = useRef<number>(0);
+  const runsRequestIdRef = useRef<number>(0);
+
+  // DOM refs for smooth scroll jumps across runs and actions
+  const contentScrollRef = useRef<HTMLDivElement | null>(null);
+  const runCardRefs = useRef<Map<string, HTMLElement>>(new Map());
+  const actionRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const contentScrollRef = useRef<HTMLDivElement>(null);
 
-  // Drag-resizable left ledger sidebar persisted in `localStorage`
   const auditResize = useResizableColumn({
     storageKey: "nexus_audit_sidebar_width",
     defaultWidth: 320,
@@ -71,16 +133,17 @@ export default function AuditPage() {
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
     };
   }, []);
 
-  const handleCopy = useCallback(async (target: "run" | "conv" | "json", value: string) => {
-    const copied = await copyTextToClipboard(value);
-    if (!copied) return;
-    setCopiedAuditKey(target);
+  const handleCopy = useCallback(async (tag: string, value: string) => {
+    const ok = await copyTextToClipboard(value);
+    if (!ok) return;
+    setCopiedKey(tag);
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => {
-      setCopiedAuditKey(null);
+      setCopiedKey(null);
       copyTimerRef.current = null;
     }, 1500);
   }, []);
@@ -92,19 +155,27 @@ export default function AuditPage() {
     }
   }, []);
 
-  // Load recent runs + honor `?run=`, `?conv=`, and `?tab=` URL parameters (kept inside useEffect for static pre-rendering)
+  // Debounce server-side search queries by 250ms so typing stays silky smooth
   useEffect(() => {
-    let urlRunId: string | null = null;
-    let urlConvId: string | null = null;
-    let urlTab: AuditTab | null = null;
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchQuery.trim());
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
 
+  // One-time mount parser for `?conv=`, `?run=`, and `?tab=` URL parameters (keeps static pre-rendering green)
+  useEffect(() => {
+    if (hasInitializedUrlRef.current) return;
+    hasInitializedUrlRef.current = true;
+
+    let urlConv: string | null = null;
+    let urlRun: string | null = null;
+    let urlTab: AuditTab | null = null;
     try {
       const params = new URLSearchParams(window.location.search);
-      const rawRun = params.get("run")?.trim().replace(/^#/, "");
-      const rawConv = params.get("conv")?.trim();
+      urlConv = params.get("conv")?.trim() || null;
+      urlRun = params.get("run")?.trim().replace(/^#/, "") || null;
       const rawTab = params.get("tab")?.trim().toLowerCase();
-      if (rawRun) urlRunId = rawRun;
-      if (rawConv) urlConvId = rawConv;
       if (rawTab === "timeline" || rawTab === "browser" || rawTab === "io" || rawTab === "raw") {
         urlTab = rawTab;
       }
@@ -115,245 +186,479 @@ export default function AuditPage() {
     if (urlTab) {
       queueMicrotask(() => setActiveTab(urlTab!));
     }
-
-    async function loadRuns() {
-      try {
-        setLoadingList(true);
-        const recent = await getAgentRuns(80);
-        let merged = recent;
-
-        // If deep-linked by conversation UUID, ensure that thread's runs are loaded even if older than the top 80
-        let convMatches: RunSummary[] = [];
-        if (urlConvId) {
-          convMatches = await getAgentRuns(40, { conversationId: urlConvId });
-          const seen = new Set(recent.map((r) => r.run_id));
-          merged = [...convMatches.filter((r) => !seen.has(r.run_id)), ...recent];
-        }
-        setRuns(merged);
-
-        if (urlRunId) {
-          setSelectedRunId(urlRunId);
-        } else if (convMatches.length > 0) {
-          setSelectedRunId(convMatches[0].run_id);
-        } else if (merged.length > 0) {
-          // Prefer the first non-empty run on initial land so users don't open onto a 0-tool crash stub
-          const firstSubstantive =
-            merged.find(
-              (r) =>
-                !(
-                  r.status === "interrupted" &&
-                  (!r.input_query || !r.input_query.trim()) &&
-                  (r.tool_calls_count ?? 0) === 0
-                )
-            ) ?? merged[0];
-          setSelectedRunId(firstSubstantive.run_id);
-        }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Failed to load run logs");
-      } finally {
-        setLoadingList(false);
-      }
+    if (urlRun) {
+      pendingTargetRunIdRef.current = urlRun;
+      void getAgentRun(urlRun)
+        .then((snap) => {
+          const targetKey =
+            snap.thread_key ||
+            snap.conversation_id ||
+            (snap.thread_id && snap.thread_id !== "unspecified" ? snap.thread_id : `run:${snap.run_id}`);
+          pendingTargetRunIdRef.current = snap.run_id;
+          setSelectedThreadKey(targetKey);
+        })
+        .catch(() => {
+          if (urlConv) setSelectedThreadKey(urlConv);
+        });
+    } else if (urlConv) {
+      queueMicrotask(() => setSelectedThreadKey(urlConv));
     }
-    void loadRuns();
   }, []);
 
-  // Fetch full untruncated run snapshot whenever selectedRunId changes
+  // Fetch page 1 of conversations whenever debounced search or `hideEmpty` changes
   useEffect(() => {
-    if (!selectedRunId) {
-      queueMicrotask(() => setActiveSnapshot(null));
-      return;
-    }
-    let cancelled = false;
-    async function loadRunDetail(id: string) {
+    const reqId = ++listRequestIdRef.current;
+    async function loadFirstPage() {
       try {
-        setLoadingDetail(true);
-        const snapshot = await getAgentRun(id);
-        if (!cancelled) {
-          setActiveSnapshot(snapshot);
-        }
+        setLoadingList(true);
+        setListError(null);
+        const page = await getAuditConversations({
+          limit: CONVO_PAGE_SIZE,
+          offset: 0,
+          query: debouncedQuery || undefined,
+          hideEmpty,
+        });
+        if (reqId !== listRequestIdRef.current) return;
+        setConversations(page.items);
+        setTotalConversations(page.total_count);
+        setEmptyHiddenCount(page.empty_hidden_count);
+        setHasMoreConversations(page.has_more);
+        setNextOffset(page.next_offset);
+
+        // Auto-select the newest conversation only if no deep-link or selection is active yet
+        setSelectedThreadKey((prev) => {
+          if (prev) return prev;
+          if (pendingTargetRunIdRef.current) return prev;
+          return page.items[0]?.thread_key ?? null;
+        });
       } catch (err) {
-        if (!cancelled) {
-          console.error("Failed to load run snapshot:", err);
-        }
+        if (reqId !== listRequestIdRef.current) return;
+        setListError(err instanceof Error ? err.message : "Failed to load conversations");
       } finally {
-        if (!cancelled) {
-          setLoadingDetail(false);
-        }
+        if (reqId === listRequestIdRef.current) setLoadingList(false);
       }
     }
-    void loadRunDetail(selectedRunId);
-    return () => {
-      cancelled = true;
-    };
-  }, [selectedRunId]);
+    void loadFirstPage();
+  }, [debouncedQuery, hideEmpty]);
 
-  const filteredRuns = useMemo(() => {
-    if (!deferredSearchQuery.trim()) return runs;
-    const q = deferredSearchQuery.toLowerCase();
-    return runs.filter(
-      (r) =>
-        r.run_id.toLowerCase().includes(q) ||
-        r.conversation_title?.toLowerCase().includes(q) ||
-        r.input_query?.toLowerCase().includes(q) ||
-        r.agent_name?.toLowerCase().includes(q) ||
-        r.conversation_id?.toLowerCase().includes(q) ||
-        r.thread_id?.toLowerCase().includes(q)
-    );
-  }, [runs, deferredSearchQuery]);
+  // Infinite-scroll lazy loader fetching the next page and deduplicating by `thread_key`
+  const handleLoadMoreConversations = useCallback(async () => {
+    if (loadingList || loadingMore || !hasMoreConversations) return;
+    const reqId = listRequestIdRef.current;
+    try {
+      setLoadingMore(true);
+      const page = await getAuditConversations({
+        limit: CONVO_PAGE_SIZE,
+        offset: nextOffset,
+        query: debouncedQuery || undefined,
+        hideEmpty,
+      });
+      if (reqId !== listRequestIdRef.current) return;
+      setConversations((prev) => {
+        const seen = new Set(prev.map((c) => c.thread_key));
+        const additions = page.items.filter((c) => !seen.has(c.thread_key));
+        return [...prev, ...additions];
+      });
+      setTotalConversations(page.total_count);
+      setEmptyHiddenCount(page.empty_hidden_count);
+      setHasMoreConversations(page.has_more);
+      setNextOffset(page.next_offset);
+    } catch (err) {
+      console.error("Failed to lazy-load more conversations:", err);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [loadingList, loadingMore, hasMoreConversations, nextOffset, debouncedQuery, hideEmpty]);
 
-  const browserTimeline = useMemo(
-    () => extractBrowserAuditTimeline(activeSnapshot?.trace_events || []),
-    [activeSnapshot]
-  );
+  // Load ALL chronological runs for the selected conversation in one batched request
+  useEffect(() => {
+    if (!selectedThreadKey) {
+      queueMicrotask(() => {
+        setThreadRuns([]);
+        setActiveRunIndex(0);
+        setActiveActionKey(null);
+      });
+      return;
+    }
+    const reqId = ++runsRequestIdRef.current;
+    async function loadThreadRuns(key: string) {
+      try {
+        setLoadingRuns(true);
+        setRunsError(null);
+        const runs = await getAuditConversationRuns(key);
+        if (reqId !== runsRequestIdRef.current) return;
+        setThreadRuns(runs);
+        setForcedOpenPhases({});
+        setSelectedLegByChain({});
+        setActiveActionKey(null);
+        setReplayRunFilter("all");
 
-  // Storyline digest drives the truthful header status badge, HITL artifacts, and findings summary
-  const storyline = useMemo(
+        // Resolve initial collapse state: expand all runs when <= 6; for long threads keep last 3 + target expanded
+        const targetRunId = pendingTargetRunIdRef.current;
+        const targetIdx = targetRunId ? runs.findIndex((r) => r.run_id === targetRunId) : -1;
+        const initialCollapsed: Record<string, boolean> = {};
+        if (runs.length > 6) {
+          runs.forEach((r, idx) => {
+            const keepOpen = idx >= runs.length - 3 || idx === targetIdx;
+            if (!keepOpen) initialCollapsed[r.run_id] = true;
+          });
+        }
+        setCollapsedRuns(initialCollapsed);
+        setActiveRunIndex(targetIdx >= 0 ? targetIdx : 0);
+
+        if (targetIdx >= 0 && targetRunId) {
+          pendingTargetRunIdRef.current = null;
+          setHighlightedRunId(targetRunId);
+          requestAnimationFrame(() => {
+            runCardRefs.current.get(targetRunId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+          if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+          flashTimerRef.current = setTimeout(() => setHighlightedRunId(null), 1800);
+        } else {
+          contentScrollRef.current?.scrollTo({ top: 0 });
+        }
+      } catch (err) {
+        if (reqId !== runsRequestIdRef.current) return;
+        setRunsError(err instanceof Error ? err.message : "Failed to load conversation runs");
+      } finally {
+        if (reqId === runsRequestIdRef.current) setLoadingRuns(false);
+      }
+    }
+    void loadThreadRuns(selectedThreadKey);
+  }, [selectedThreadKey]);
+
+  // ── Precomputed Per-Run Storylines & Browser Timelines ──
+  const runBundles = useMemo(
     () =>
-      buildAuditStoryline(activeSnapshot?.trace_events || [], {
-        runStatus: activeSnapshot?.status,
-        latencySeconds: activeSnapshot?.latency_seconds,
-      }),
-    [activeSnapshot]
+      threadRuns.map((snapshot, idx) => ({
+        snapshot,
+        runIndex: idx,
+        runNumber: idx + 1,
+        tokens: extractRunTokens(snapshot),
+        storyline: buildAuditStoryline(snapshot.trace_events || [], {
+          runStatus: snapshot.status,
+          latencySeconds: snapshot.latency_seconds,
+          runIdPrefix: `${snapshot.run_id}:`,
+        }),
+        browserTimeline: extractBrowserAuditTimeline(snapshot.trace_events || []),
+      })),
+    [threadRuns]
   );
 
-  const tokenMetrics = useMemo(() => {
-    if (!activeSnapshot) return null;
-    const u = (activeSnapshot.metadata?.token_usage ?? {}) as Record<string, number>;
-    const input = u.input_tokens ?? 0;
-    const output = u.output_tokens ?? 0;
-    const cached = u.cached_tokens ?? 0;
-    const cacheHitPct = input > 0 ? Math.round((cached / input) * 100) : 0;
-    const costUsd =
-      typeof activeSnapshot.cost_usd === "number"
-        ? activeSnapshot.cost_usd
-        : typeof (activeSnapshot.metadata as Record<string, unknown> | undefined)?.cost_usd === "number"
-          ? ((activeSnapshot.metadata as Record<string, unknown>).cost_usd as number)
-          : typeof u.cost_usd === "number"
-            ? u.cost_usd
-            : null;
-    const savingsUsd = typeof u.cache_savings_usd === "number" ? u.cache_savings_usd : null;
-    return { input, output, cached, cacheHitPct, costUsd, savingsUsd };
-  }, [activeSnapshot]);
+  // Conversation-level aggregates for the top header
+  const convoSummary = useMemo(() => {
+    const selectedSidebarItem = conversations.find((c) => c.thread_key === selectedThreadKey);
+    const firstRun = threadRuns[0];
+    const title =
+      selectedSidebarItem?.title ||
+      firstRun?.conversation_title?.trim() ||
+      firstRun?.input_query?.trim().slice(0, 80) ||
+      (selectedThreadKey ? `Thread ${selectedThreadKey.slice(0, 8)}` : "Audit Log");
 
-  const detailConvId =
-    activeSnapshot?.conversation_id ||
-    (activeSnapshot?.thread_id && activeSnapshot.thread_id !== "unspecified"
-      ? activeSnapshot.thread_id
-      : null);
+    let totalCost = 0;
+    let totalSavings = 0;
+    let totalIn = 0;
+    let totalCached = 0;
+    let totalOut = 0;
+    let totalLatency = 0;
+    let totalWireEvents = 0;
+    let totalActions = 0;
+    let totalBrowserSteps = 0;
+    let hasError = false;
+    let hasRecovered = false;
+    let hasInterrupted = false;
+    let hasRunning = false;
+
+    for (const b of runBundles) {
+      totalCost += b.tokens.costUsd;
+      totalSavings += b.tokens.savingsUsd;
+      totalIn += b.tokens.input;
+      totalCached += b.tokens.cached;
+      totalOut += b.tokens.output;
+      totalLatency += b.snapshot.latency_seconds ?? 0;
+      totalWireEvents += b.snapshot.trace_events?.length ?? 0;
+      totalActions += b.storyline.digest.totalActions;
+      totalBrowserSteps += b.browserTimeline.steps.length;
+      if (b.storyline.digest.rootStatus === "error") hasError = true;
+      if (b.storyline.digest.rootStatus === "recovered") hasRecovered = true;
+      if (b.storyline.digest.rootStatus === "interrupted") hasInterrupted = true;
+      if (b.storyline.digest.rootStatus === "running") hasRunning = true;
+    }
+
+    const cacheHitPct = totalIn > 0 ? Math.round((totalCached / totalIn) * 100) : 0;
+    const statusKey = hasRunning
+      ? "running"
+      : hasError
+        ? "error"
+        : hasInterrupted
+          ? "interrupted"
+          : hasRecovered
+            ? "recovered"
+            : "done";
+    const statusLabel = hasRunning
+      ? "Running"
+      : hasError
+        ? "Has Error"
+        : hasInterrupted
+          ? "Interrupted"
+          : hasRecovered
+            ? "Recovered"
+            : "Done";
+
+    const liveConvId =
+      threadRuns.find((r) => Boolean(r.conversation_id))?.conversation_id ??
+      selectedSidebarItem?.conversation_id ??
+      null;
+
+    return {
+      title,
+      liveConvId,
+      totalCost,
+      totalSavings,
+      totalIn,
+      totalOut,
+      cacheHitPct,
+      totalLatency,
+      totalWireEvents,
+      totalActions,
+      totalBrowserSteps,
+      statusKey,
+      statusLabel,
+    };
+  }, [conversations, selectedThreadKey, threadRuns, runBundles]);
+
+  // Combined Browser Replay timeline across all runs (or scoped to one run via pill selector)
+  const activeBrowserTimeline = useMemo(() => {
+    if (replayRunFilter !== "all") {
+      const target = runBundles.find((b) => b.snapshot.run_id === replayRunFilter);
+      return target ? target.browserTimeline : extractBrowserAuditTimeline([]);
+    }
+    const mergedEvents = threadRuns.flatMap((r) => r.trace_events || []);
+    return extractBrowserAuditTimeline(mergedEvents);
+  }, [replayRunFilter, runBundles, threadRuns]);
+
+  // Flat navigable action index powering `Prev Action` / `Next Action` across all runs
+  const navigableActions = useMemo(
+    () =>
+      collectNavigableStoryActions(
+        runBundles.map((b) => ({
+          runId: b.snapshot.run_id,
+          runIndex: b.runIndex,
+          storyline: b.storyline,
+        })),
+        selectedLegByChain
+      ),
+    [runBundles, selectedLegByChain]
+  );
+
+  const activeActionIndex = useMemo(() => {
+    if (!activeActionKey) return -1;
+    return navigableActions.findIndex((a) => a.actionKey === activeActionKey);
+  }, [navigableActions, activeActionKey]);
+
+  const registerActionRef = useCallback((key: string, el: HTMLDivElement | null) => {
+    if (el) actionRefs.current.set(key, el);
+    else actionRefs.current.delete(key);
+  }, []);
+
+  const handleSelectLegForChain = useCallback((chainId: string, legAgentId: string | null) => {
+    setSelectedLegByChain((prev) => ({ ...prev, [chainId]: legAgentId }));
+  }, []);
+
+  // ── Jump Handlers: Prev/Next Run & Prev/Next Action ──
+  const jumpToRun = useCallback(
+    (targetIdx: number) => {
+      if (runBundles.length === 0) return;
+      const clamped = Math.max(0, Math.min(runBundles.length - 1, targetIdx));
+      const targetBundle = runBundles[clamped];
+      const runId = targetBundle.snapshot.run_id;
+
+      setActiveRunIndex(clamped);
+      setCollapsedRuns((prev) => ({ ...prev, [runId]: false }));
+      setHighlightedRunId(runId);
+
+      if (activeTab === "browser" && replayRunFilter !== "all") {
+        setReplayRunFilter(runId);
+      }
+
+      requestAnimationFrame(() => {
+        runCardRefs.current.get(runId)?.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = setTimeout(() => setHighlightedRunId(null), 1600);
+    },
+    [runBundles, activeTab, replayRunFilter]
+  );
+
+  const jumpToAction = useCallback(
+    (direction: -1 | 1) => {
+      if (navigableActions.length === 0) return;
+      let nextIdx: number;
+      if (activeActionIndex < 0) {
+        nextIdx = direction === 1 ? 0 : navigableActions.length - 1;
+      } else {
+        nextIdx = Math.max(0, Math.min(navigableActions.length - 1, activeActionIndex + direction));
+      }
+      const target = navigableActions[nextIdx];
+      setActiveActionKey(target.actionKey);
+      setActiveRunIndex(target.runIndex);
+      setCollapsedRuns((prev) => ({ ...prev, [target.runId]: false }));
+      setForcedOpenPhases((prev) => ({ ...prev, [target.phaseId]: true }));
+
+      requestAnimationFrame(() => {
+        actionRefs.current.get(target.actionKey)?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    },
+    [navigableActions, activeActionIndex]
+  );
+
+  // Input-guarded keyboard shortcuts: `[` / `]` jump runs; `k` / `j` jump actions on Timeline tab
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select" || target?.isContentEditable) return;
+
+      if (e.key === "[") {
+        e.preventDefault();
+        jumpToRun(activeRunIndex - 1);
+      } else if (e.key === "]") {
+        e.preventDefault();
+        jumpToRun(activeRunIndex + 1);
+      } else if (activeTab === "timeline" && e.key === "j") {
+        e.preventDefault();
+        jumpToAction(1);
+      } else if (activeTab === "timeline" && e.key === "k") {
+        e.preventDefault();
+        jumpToAction(-1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [activeRunIndex, activeTab, jumpToRun, jumpToAction]);
+
+  const focusedRawBundle = runBundles[Math.min(activeRunIndex, Math.max(0, runBundles.length - 1))] ?? null;
 
   return (
     <div className="flex flex-col md:flex-row min-h-[calc(100dvh-4rem)] md:h-full md:max-h-screen">
-      {/* ── Left Resizable Sidebar: Conversations / All Runs ── */}
+      {/* ── Left Sidebar: Conversations Only (Lazy-Loaded Infinite Scroll) ── */}
       <AuditRunSidebar
-        runs={filteredRuns}
-        selectedRunId={selectedRunId}
-        onSelectRun={setSelectedRunId}
+        conversations={conversations}
+        totalCount={totalConversations}
+        emptyHiddenCount={emptyHiddenCount}
+        hasMore={hasMoreConversations}
+        loading={loadingList}
+        loadingMore={loadingMore}
+        error={listError}
+        selectedThreadKey={selectedThreadKey}
+        onSelectThread={(key) => {
+          pendingTargetRunIdRef.current = null;
+          setSelectedThreadKey(key);
+        }}
         searchQuery={searchQuery}
         onSearchChange={setSearchQuery}
-        loading={loadingList}
-        error={error}
+        hideEmpty={hideEmpty}
+        onToggleHideEmpty={() => setHideEmpty((p) => !p)}
+        onLoadMore={() => void handleLoadMoreConversations()}
         resize={auditResize}
       />
 
-      {/* ── Main Inspection Surface ── */}
+      {/* ── Main Display: All Runs of Selected Conversation ── */}
       <main className="flex-1 flex flex-col min-w-0 min-h-[55vh] md:max-h-screen bg-bg-primary">
-        {loadingDetail && !activeSnapshot ? (
+        {loadingRuns && threadRuns.length === 0 ? (
           <div className="flex-1 flex items-center justify-center text-xs text-text-muted animate-pulse p-8">
-            Loading run snapshot #{selectedRunId}...
+            Loading conversation runs…
           </div>
-        ) : !activeSnapshot ? (
+        ) : runsError ? (
+          <div className="p-8 text-xs text-rose-300">{runsError}</div>
+        ) : threadRuns.length === 0 ? (
           <div className="flex-1 flex flex-col items-center justify-center text-center p-8 text-text-muted space-y-2">
             <p className="text-sm text-text-secondary">
-              Select a conversation or run from the sidebar to inspect its execution sequence.
+              Select a conversation from the left menu to inspect all of its runs chronologically.
             </p>
           </div>
         ) : (
           <div className="flex-1 flex flex-col min-h-0 relative">
-            {/* ── Calm Run Header ── */}
-            <header className="px-4 md:px-7 py-3.5 border-b border-border-subtle bg-bg-secondary/35 shrink-0 space-y-2.5">
-              <div className="flex items-start justify-between gap-4 flex-wrap">
+            {/* ── Sticky Conversation Header, Tabs & Run/Action Jumpers ── */}
+            <header className="px-4 md:px-7 py-3 border-b border-border-subtle bg-bg-secondary/45 shrink-0 space-y-2.5">
+              {/* Row 1: Title, Status, Totals & Open in Chat */}
+              <div className="flex items-start justify-between gap-3 flex-wrap">
                 <div className="min-w-0 space-y-1">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h2 className="text-base font-bold text-text-primary truncate max-w-2xl">
-                      {activeSnapshot.conversation_title?.trim() ||
-                        activeSnapshot.input_query?.trim().slice(0, 80) ||
-                        `Run #${activeSnapshot.run_id}`}
+                      {convoSummary.title}
                     </h2>
+                    <span className="text-[0.65rem] font-mono px-2 py-0.5 rounded-full bg-bg-tertiary border border-border-subtle text-text-secondary">
+                      {threadRuns.length} run{threadRuns.length === 1 ? "" : "s"}
+                    </span>
                     <span
                       className={`text-[0.65rem] font-mono px-2 py-0.5 rounded-full border ${getOutcomeStatusBadgeClass(
-                        storyline.digest.rootStatus
+                        convoSummary.statusKey as Parameters<typeof getOutcomeStatusBadgeClass>[0]
                       )}`}
                     >
-                      {storyline.digest.rootStatusLabel}
+                      {convoSummary.statusLabel}
                     </span>
-                    {activeSnapshot.source && activeSnapshot.source !== "chat" && (
-                      <span className="text-[0.62rem] font-mono px-1.5 py-0.5 rounded bg-bg-tertiary border border-border-subtle text-text-secondary uppercase">
-                        {activeSnapshot.source}
-                      </span>
-                    )}
+                    <InfoHelpTip
+                      title="Truthful Status Badges"
+                      summary="Status labels distinguish real unrecovered failures from transient faults that the agent recovered from."
+                      bullets={[
+                        "Done: finished cleanly with zero tool errors.",
+                        "Recovered: hit a tool error or timeout, then recovered and finished.",
+                        "Handoff: browser relay leg passed its baton to the next leg.",
+                        "Blocked / Timed Out: stopped by a circuit breaker, closed tab, or deadline.",
+                        "Interrupted: server reloaded or stopped mid-turn.",
+                      ]}
+                    />
                   </div>
 
-                  <div className="text-[0.7rem] text-text-muted font-mono flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy("run", activeSnapshot.run_id)}
-                      title={`Click to copy Run ID: ${activeSnapshot.run_id}`}
-                      className="text-text-secondary hover:text-accent-cyan cursor-pointer"
-                    >
-                      {copiedAuditKey === "run" ? `Copied #${activeSnapshot.run_id}` : `#${activeSnapshot.run_id}`}
-                    </button>
-                    <span>·</span>
-                    <span>{new Date(activeSnapshot.timestamp).toLocaleString()}</span>
-                    {detailConvId && (
-                      <>
-                        <span>·</span>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopy("conv", detailConvId)}
-                          title={`Click to copy Conversation ID: ${detailConvId}`}
-                          className="hover:text-accent-cyan cursor-pointer"
-                        >
-                          {copiedAuditKey === "conv"
-                            ? "Copied Conv ID"
-                            : `Conv ${detailConvId.slice(0, 8)}…`}
-                        </button>
-                      </>
+                  <div className="text-[0.68rem] text-text-muted font-mono flex items-center gap-2 flex-wrap">
+                    {selectedThreadKey && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopy("conv", convoSummary.liveConvId || selectedThreadKey)}
+                        className="hover:text-accent-cyan cursor-pointer"
+                        title={`Click to copy ID: ${convoSummary.liveConvId || selectedThreadKey}`}
+                      >
+                        {copiedKey === "conv"
+                          ? "Copied ID"
+                          : `Thread ${selectedThreadKey.slice(0, 12)}…`}
+                      </button>
                     )}
+                    <span>·</span>
+                    <span>{convoSummary.totalActions} actions</span>
+                    <span>·</span>
+                    <span>{convoSummary.totalWireEvents} wire events</span>
                   </div>
                 </div>
 
-                {/* Compact neutral KPI strip + Open in Chat */}
-                <div className="flex items-center gap-2 flex-wrap font-mono text-[0.7rem]">
+                {/* Aggregate cost / tokens / cache KPIs */}
+                <div className="flex items-center gap-2 flex-wrap font-mono text-[0.68rem]">
                   <div className="px-2.5 py-1 rounded-lg bg-bg-primary/60 border border-border-subtle text-text-secondary">
-                    {activeSnapshot.latency_seconds != null
-                      ? `${activeSnapshot.latency_seconds}s`
-                      : storyline.digest.totalDurationLabel || "—"}
+                    {convoSummary.totalLatency > 0 ? `${Math.round(convoSummary.totalLatency)}s total` : "—"}
                   </div>
-                  {tokenMetrics?.costUsd != null && (
-                    <div
-                      className="px-2.5 py-1 rounded-lg bg-bg-primary/60 border border-border-subtle text-text-primary"
-                      title={
-                        tokenMetrics.savingsUsd
-                          ? `Prompt cache saved $${tokenMetrics.savingsUsd.toFixed(3)}`
-                          : undefined
-                      }
-                    >
-                      ${tokenMetrics.costUsd < 0.01 ? tokenMetrics.costUsd.toFixed(4) : tokenMetrics.costUsd.toFixed(3)}
-                      {tokenMetrics.savingsUsd != null && tokenMetrics.savingsUsd > 0 && (
-                        <span className="text-emerald-400/90 ml-1">
-                          (saved ${tokenMetrics.savingsUsd.toFixed(3)})
-                        </span>
-                      )}
+                  <div className="px-2.5 py-1 rounded-lg bg-bg-primary/60 border border-border-subtle text-text-primary flex items-center gap-1.5">
+                    <span>{formatCost(convoSummary.totalCost)}</span>
+                    {convoSummary.totalSavings > 0 && (
+                      <span className="text-emerald-400/90">
+                        (saved {formatCost(convoSummary.totalSavings)})
+                      </span>
+                    )}
+                  </div>
+                  {convoSummary.totalIn > 0 && (
+                    <div className="px-2.5 py-1 rounded-lg bg-bg-primary/60 border border-border-subtle text-text-muted flex items-center gap-1.5">
+                      <span>
+                        {convoSummary.totalIn.toLocaleString()} in ({convoSummary.cacheHitPct}% cached) · {convoSummary.totalOut.toLocaleString()} out
+                      </span>
+                      <InfoHelpTip
+                        title="Tokens & Prompt Cache Savings"
+                        summary="Total billed tokens across every run and subagent in this conversation. Cached input tokens come from provider KV prompt caching at a steep discount."
+                      />
                     </div>
                   )}
-                  {tokenMetrics && tokenMetrics.input > 0 && (
-                    <div className="px-2.5 py-1 rounded-lg bg-bg-primary/60 border border-border-subtle text-text-muted">
-                      {tokenMetrics.input.toLocaleString()} in ({tokenMetrics.cacheHitPct}% cached) · {tokenMetrics.output.toLocaleString()} out
-                    </div>
-                  )}
-                  {detailConvId && (
+                  {convoSummary.liveConvId && (
                     <Link
-                      href={`/chat?conv=${encodeURIComponent(detailConvId)}`}
+                      href={`/chat?conv=${encodeURIComponent(convoSummary.liveConvId)}`}
                       className="px-2.5 py-1 rounded-lg border border-border-subtle bg-bg-tertiary/70 text-text-secondary hover:text-accent-cyan hover:border-accent-cyan/40 transition-colors"
                     >
                       Open in Chat ↗
@@ -362,175 +667,427 @@ export default function AuditPage() {
                 </div>
               </div>
 
-              {/* ── 4 Distinct Tabs ── */}
-              <div className="flex items-center gap-1 pt-2 border-t border-border-subtle/50 text-xs overflow-x-auto">
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("timeline")}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition-colors shrink-0 cursor-pointer ${
-                    activeTab === "timeline"
-                      ? "bg-bg-tertiary text-text-primary border border-border-subtle"
-                      : "text-text-muted hover:text-text-primary hover:bg-bg-tertiary/40"
-                  }`}
-                >
-                  Timeline
-                </button>
+              {/* Row 2: 4 Tabs (left) + Run & Action Jump Controls (right) */}
+              <div className="flex items-center justify-between gap-3 pt-2 border-t border-border-subtle/50 flex-wrap">
+                <div className="flex items-center gap-1 text-xs overflow-x-auto">
+                  {(
+                    [
+                      { id: "timeline", label: "Timeline" },
+                      { id: "browser", label: `Browser Replay (${convoSummary.totalBrowserSteps})` },
+                      { id: "io", label: "Prompts & Outputs" },
+                      { id: "raw", label: `Wire Trace & Topology (${convoSummary.totalWireEvents})` },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setActiveTab(t.id)}
+                      className={`px-3 py-1.5 rounded-lg font-medium transition-colors shrink-0 cursor-pointer ${
+                        activeTab === t.id
+                          ? "bg-bg-tertiary text-text-primary border border-border-subtle"
+                          : "text-text-muted hover:text-text-primary hover:bg-bg-tertiary/40"
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                  <InfoHelpTip
+                    title="Audit View Tabs"
+                    summary="Four distinct views over the same SQLite telemetry—pick the level of detail you need:"
+                    bullets={[
+                      "Timeline: calm human story showing all runs, phases, merged actions & inline relay batons.",
+                      "Browser Replay: visual Set-of-Mark screenshot DVR across browser steps.",
+                      "Prompts & Outputs: clean input queries, staged HITL artifacts, findings & final replies.",
+                      "Wire Trace & Topology: uncut raw events, DAG graph, subagent cards & JSON export.",
+                    ]}
+                    className="ml-1"
+                  />
+                </div>
 
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("browser")}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition-colors shrink-0 cursor-pointer flex items-center gap-1.5 ${
-                    activeTab === "browser"
-                      ? "bg-bg-tertiary text-text-primary border border-border-subtle"
-                      : "text-text-muted hover:text-text-primary hover:bg-bg-tertiary/40"
-                  }`}
-                >
-                  <span>Browser Replay</span>
-                  <span className="font-mono text-[0.65rem] text-text-muted">
-                    ({browserTimeline.steps.length})
-                  </span>
-                </button>
+                {/* Sticky Run & Action Jumpers */}
+                <div className="flex items-center gap-2 flex-wrap text-[0.68rem] font-mono">
+                  {/* Run Jumper */}
+                  <div className="inline-flex items-center rounded-lg border border-border-subtle bg-bg-primary/70 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => jumpToRun(activeRunIndex - 1)}
+                      disabled={activeRunIndex <= 0}
+                      className="px-2 py-1 text-text-secondary hover:bg-bg-tertiary hover:text-text-primary disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
+                      title="Jump to previous run (Shortcut: [)"
+                    >
+                      ↑ Prev Run
+                    </button>
+                    <span className="px-2 py-1 border-x border-border-subtle/70 text-text-primary tabular-nums">
+                      Run {Math.min(activeRunIndex + 1, threadRuns.length)}/{threadRuns.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => jumpToRun(activeRunIndex + 1)}
+                      disabled={activeRunIndex >= threadRuns.length - 1}
+                      className="px-2 py-1 text-text-secondary hover:bg-bg-tertiary hover:text-text-primary disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
+                      title="Jump to next run (Shortcut: ])"
+                    >
+                      Next Run ↓
+                    </button>
+                  </div>
 
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("io")}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition-colors shrink-0 cursor-pointer ${
-                    activeTab === "io"
-                      ? "bg-bg-tertiary text-text-primary border border-border-subtle"
-                      : "text-text-muted hover:text-text-primary hover:bg-bg-tertiary/40"
-                  }`}
-                >
-                  Prompt &amp; Output
-                </button>
+                  {/* Action Jumper (Timeline tab) */}
+                  {activeTab === "timeline" && navigableActions.length > 0 && (
+                    <div className="inline-flex items-center rounded-lg border border-border-subtle bg-bg-primary/70 overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => jumpToAction(-1)}
+                        disabled={activeActionIndex === 0}
+                        className="px-2 py-1 text-text-secondary hover:bg-bg-tertiary hover:text-text-primary disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
+                        title="Jump to previous action (Shortcut: k)"
+                      >
+                        ↑ Prev Action
+                      </button>
+                      <span className="px-2 py-1 border-x border-border-subtle/70 text-text-primary tabular-nums">
+                        {activeActionIndex >= 0 ? activeActionIndex + 1 : "—"}/{navigableActions.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => jumpToAction(1)}
+                        disabled={activeActionIndex >= navigableActions.length - 1}
+                        className="px-2 py-1 text-text-secondary hover:bg-bg-tertiary hover:text-text-primary disabled:opacity-35 transition-colors cursor-pointer disabled:cursor-default"
+                        title="Jump to next action (Shortcut: j)"
+                      >
+                        Next Action ↓
+                      </button>
+                    </div>
+                  )}
 
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("raw")}
-                  className={`px-3 py-1.5 rounded-lg font-medium transition-colors shrink-0 cursor-pointer flex items-center gap-1.5 ${
-                    activeTab === "raw"
-                      ? "bg-bg-tertiary text-text-primary border border-border-subtle"
-                      : "text-text-muted hover:text-text-primary hover:bg-bg-tertiary/40"
-                  }`}
-                >
-                  <span>Wire Trace &amp; Topology</span>
-                  <span className="font-mono text-[0.65rem] text-text-muted">
-                    ({activeSnapshot.trace_events?.length ?? 0})
-                  </span>
-                </button>
+                  <InfoHelpTip
+                    title="Run & Action Jumpers"
+                    summary="Step through every turn and action in the conversation without scrolling endlessly."
+                    bullets={[
+                      "Prev / Next Run (keys [ and ]): expands and scrolls to each turn banner.",
+                      "Prev / Next Action (keys k and j on Timeline): expands collapsed runs/phases and highlights each step.",
+                      "Open a relay leg pill to include its inner browser steps in Next Action traversal.",
+                    ]}
+                  />
+                </div>
               </div>
             </header>
 
-            {/* ── Tab Content Body ── */}
+            {/* ── Main Scrollable Content Body ── */}
             <div ref={contentScrollRef} className="flex-1 overflow-y-auto px-4 md:px-7 py-5">
-              {/* Tab 1: Storyline Timeline (Default) */}
+              {/* TAB 1: Multi-Run Timeline Display */}
               {activeTab === "timeline" && (
-                <div className="max-w-5xl mx-auto">
-                  <AuditStoryTimeline
-                    events={activeSnapshot.trace_events || []}
-                    runStatus={activeSnapshot.status}
-                    latencySeconds={activeSnapshot.latency_seconds}
-                    browserStepsCount={browserTimeline.steps.length}
-                    onOpenBrowserReplay={() => setActiveTab("browser")}
-                  />
-                </div>
-              )}
+                <div className="max-w-5xl mx-auto space-y-5">
+                  {runBundles.map((bundle) => {
+                    const { snapshot: snap, runIndex, runNumber, storyline, tokens } = bundle;
+                    const isCollapsed = Boolean(collapsedRuns[snap.run_id]);
+                    const isHighlighted = highlightedRunId === snap.run_id;
+                    const isCurrent = activeRunIndex === runIndex;
+                    const modelLabel =
+                      typeof snap.metadata?.model_name === "string"
+                        ? snap.metadata.model_name
+                        : typeof snap.metadata?.model_tier === "string"
+                          ? snap.metadata.model_tier
+                          : null;
 
-              {/* Tab 2: Interactive Visual Browser Replay DVR */}
-              {activeTab === "browser" && <BrowserAuditReplay timeline={browserTimeline} />}
-
-              {/* Tab 3: Prompt, Staged Artifacts, Findings & Output */}
-              {activeTab === "io" && (
-                <div className="max-w-4xl mx-auto space-y-5">
-                  <div>
-                    <h3 className="text-[0.68rem] font-mono uppercase tracking-wider text-text-muted mb-2">
-                      Input Prompt
-                    </h3>
-                    <div className="p-4 rounded-xl bg-bg-secondary/60 border border-border-subtle text-text-primary text-sm whitespace-pre-wrap leading-relaxed">
-                      {activeSnapshot.input_query || "(empty query)"}
-                    </div>
-                  </div>
-
-                  {storyline.hitlArtifacts.length > 0 && (
-                    <div className="space-y-2">
-                      <h3 className="text-[0.68rem] font-mono uppercase tracking-wider text-text-muted">
-                        Staged HITL Artifacts ({storyline.hitlArtifacts.length})
-                      </h3>
-                      <div className="flex flex-wrap gap-2">
-                        {storyline.hitlArtifacts.map((art) => (
-                          <Link
-                            key={art.transactionId}
-                            href="/hitl"
-                            className="px-3 py-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20 text-xs font-mono transition-colors"
-                          >
-                            #{art.transactionId} · {art.title} ↗
-                          </Link>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {storyline.findings.length > 0 && (
-                    <div className="space-y-2">
-                      <h3 className="text-[0.68rem] font-mono uppercase tracking-wider text-text-muted">
-                        Recorded Browser Findings ({storyline.findings.length})
-                      </h3>
-                      <div className="space-y-2">
-                        {storyline.findings.map((f, i) => (
-                          <div
-                            key={`${f.title}-${i}`}
-                            className="rounded-xl border border-border-subtle bg-bg-secondary/50 p-3.5 space-y-1"
-                          >
-                            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
-                              <span>{f.title}</span>
-                              <span className="font-mono text-[0.65rem] text-text-muted">{f.legLabel}</span>
+                    return (
+                      <section
+                        key={snap.run_id}
+                        ref={(el) => {
+                          if (el) runCardRefs.current.set(snap.run_id, el);
+                          else runCardRefs.current.delete(snap.run_id);
+                        }}
+                        className={`rounded-2xl border transition-all overflow-hidden ${
+                          isHighlighted
+                            ? "border-accent-cyan ring-2 ring-accent-cyan/40 bg-bg-secondary/35"
+                            : isCurrent && threadRuns.length > 1
+                              ? "border-border-subtle bg-bg-secondary/25"
+                              : "border-border-subtle/80 bg-bg-secondary/20"
+                        }`}
+                      >
+                        {/* Labelled Run Header Banner */}
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => {
+                            setActiveRunIndex(runIndex);
+                            setCollapsedRuns((prev) => ({ ...prev, [snap.run_id]: !prev[snap.run_id] }));
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              setActiveRunIndex(runIndex);
+                              setCollapsedRuns((prev) => ({ ...prev, [snap.run_id]: !prev[snap.run_id] }));
+                            }
+                          }}
+                          className="px-4 py-3 bg-bg-secondary/60 border-b border-border-subtle/60 flex items-start justify-between gap-3 flex-wrap cursor-pointer hover:bg-bg-tertiary/30 transition-colors"
+                        >
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-[0.66rem] font-mono font-bold px-2 py-0.5 rounded-md bg-bg-tertiary border border-border-subtle text-text-primary">
+                                Run {runNumber} of {threadRuns.length}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleCopy(`run-${snap.run_id}`, snap.run_id);
+                                }}
+                                className="font-mono text-[0.68rem] text-accent-cyan hover:underline cursor-pointer"
+                                title={`Click to copy Run ID: ${snap.run_id}`}
+                              >
+                                {copiedKey === `run-${snap.run_id}` ? "Copied!" : `#${snap.run_id}`}
+                              </button>
+                              <span
+                                className={`text-[0.62rem] font-mono px-2 py-0.5 rounded-full border ${getOutcomeStatusBadgeClass(
+                                  storyline.digest.rootStatus
+                                )}`}
+                              >
+                                {storyline.digest.rootStatusLabel}
+                              </span>
+                              {modelLabel && (
+                                <span className="text-[0.62rem] font-mono px-1.5 py-0.5 rounded bg-bg-primary/60 border border-border-subtle text-text-muted">
+                                  {modelLabel}
+                                </span>
+                              )}
+                              {snap.source && snap.source !== "chat" && (
+                                <span className="text-[0.6rem] font-mono px-1.5 py-0.5 rounded bg-bg-primary/60 border border-border-subtle text-text-secondary uppercase">
+                                  {snap.source}
+                                </span>
+                              )}
                             </div>
-                            <p className="text-xs text-text-secondary whitespace-pre-wrap">{f.content}</p>
-                            {f.sourceUrl && (
-                              <div className="text-[0.65rem] font-mono text-text-muted truncate">{f.sourceUrl}</div>
-                            )}
+                            <p className="text-xs font-medium text-text-primary line-clamp-2 leading-snug">
+                              {snap.input_query?.trim() || "(empty query)"}
+                            </p>
                           </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
 
-                  <div>
-                    <h3 className="text-[0.68rem] font-mono uppercase tracking-wider text-text-muted mb-2">
-                      Assistant Response
-                    </h3>
-                    <div className="glass-card p-6 text-sm text-text-primary leading-relaxed">
-                      <MarkdownMessage content={activeSnapshot.output_response || ""} />
-                    </div>
-                  </div>
+                          <div className="flex items-center gap-2.5 shrink-0 font-mono text-[0.66rem] text-text-muted pt-0.5">
+                            <span>{new Date(snap.timestamp).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span>
+                            {snap.latency_seconds != null && (
+                              <span className="text-text-secondary">· {snap.latency_seconds}s</span>
+                            )}
+                            {tokens.costUsd > 0 && (
+                              <span className="text-text-secondary">· {formatCost(tokens.costUsd)}</span>
+                            )}
+                            <span className="w-3 text-center">{isCollapsed ? "▸" : "▾"}</span>
+                          </div>
+                        </div>
+
+                        {!isCollapsed && (
+                          <div className="p-3.5">
+                            <AuditStoryTimeline
+                              events={snap.trace_events || []}
+                              runId={snap.run_id}
+                              precomputedStoryline={storyline}
+                              activeActionKey={activeActionKey}
+                              onSelectAction={(key) => {
+                                setActiveActionKey(key);
+                                setActiveRunIndex(runIndex);
+                              }}
+                              registerActionRef={registerActionRef}
+                              forcedOpenPhases={forcedOpenPhases}
+                              selectedLegByChain={selectedLegByChain}
+                              onSelectLegForChain={handleSelectLegForChain}
+                              browserStepsCount={bundle.browserTimeline.steps.length}
+                              onOpenBrowserReplay={() => {
+                                setReplayRunFilter(snap.run_id);
+                                setActiveTab("browser");
+                              }}
+                            />
+                          </div>
+                        )}
+                      </section>
+                    );
+                  })}
                 </div>
               )}
 
-              {/* Tab 4: Lossless Wire Trace, Topology, Subagent Cards & Raw JSON */}
-              {activeTab === "raw" && (
+              {/* TAB 2: Browser Replay DVR (All Runs or Scoped to One Run) */}
+              {activeTab === "browser" && (
+                <div className="max-w-7xl mx-auto space-y-4">
+                  {runBundles.filter((b) => b.browserTimeline.steps.length > 0).length > 1 && (
+                    <div className="flex items-center gap-1.5 flex-wrap text-xs font-mono">
+                      <span className="text-text-muted mr-1">Scope:</span>
+                      <button
+                        type="button"
+                        onClick={() => setReplayRunFilter("all")}
+                        className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                          replayRunFilter === "all"
+                            ? "bg-bg-tertiary border-accent-cyan/40 text-text-primary"
+                            : "bg-bg-secondary/50 border-border-subtle text-text-muted hover:text-text-primary"
+                        }`}
+                      >
+                        All Runs ({convoSummary.totalBrowserSteps})
+                      </button>
+                      {runBundles
+                        .filter((b) => b.browserTimeline.steps.length > 0)
+                        .map((b) => (
+                          <button
+                            key={b.snapshot.run_id}
+                            type="button"
+                            onClick={() => setReplayRunFilter(b.snapshot.run_id)}
+                            className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                              replayRunFilter === b.snapshot.run_id
+                                ? "bg-bg-tertiary border-accent-cyan/40 text-text-primary"
+                                : "bg-bg-secondary/50 border-border-subtle text-text-muted hover:text-text-primary"
+                            }`}
+                          >
+                            Run {b.runNumber} · #{b.snapshot.run_id} ({b.browserTimeline.steps.length})
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                  <BrowserAuditReplay timeline={activeBrowserTimeline} />
+                </div>
+              )}
+
+              {/* TAB 3: All Prompts, Staged HITL Artifacts, Findings & Outputs */}
+              {activeTab === "io" && (
+                <div className="max-w-4xl mx-auto space-y-6">
+                  {runBundles.map((bundle) => {
+                    const { snapshot: snap, runNumber, storyline } = bundle;
+                    return (
+                      <section
+                        key={snap.run_id}
+                        ref={(el) => {
+                          if (el) runCardRefs.current.set(snap.run_id, el);
+                          else runCardRefs.current.delete(snap.run_id);
+                        }}
+                        className="rounded-2xl border border-border-subtle bg-bg-secondary/30 p-5 space-y-4"
+                      >
+                        <div className="flex items-center justify-between gap-2 flex-wrap border-b border-border-subtle/50 pb-2.5">
+                          <div className="flex items-center gap-2 font-mono text-xs">
+                            <span className="font-bold text-text-primary">
+                              Run {runNumber} of {threadRuns.length}
+                            </span>
+                            <span className="text-accent-cyan">#{snap.run_id}</span>
+                            <span
+                              className={`text-[0.62rem] px-2 py-0.5 rounded-full border ${getOutcomeStatusBadgeClass(
+                                storyline.digest.rootStatus
+                              )}`}
+                            >
+                              {storyline.digest.rootStatusLabel}
+                            </span>
+                          </div>
+                          <span className="text-[0.68rem] font-mono text-text-muted">
+                            {new Date(snap.timestamp).toLocaleString()}
+                          </span>
+                        </div>
+
+                        <div>
+                          <h3 className="text-[0.65rem] font-mono uppercase tracking-wider text-text-muted mb-1.5">
+                            Input Prompt
+                          </h3>
+                          <div className="p-3.5 rounded-xl bg-bg-primary/60 border border-border-subtle text-text-primary text-sm whitespace-pre-wrap leading-relaxed">
+                            {snap.input_query || "(empty query)"}
+                          </div>
+                        </div>
+
+                        {storyline.hitlArtifacts.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {storyline.hitlArtifacts.map((art) => (
+                              <Link
+                                key={art.transactionId}
+                                href="/hitl"
+                                className="px-2.5 py-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:bg-emerald-500/20 text-xs font-mono transition-colors"
+                              >
+                                HITL #{art.transactionId} · {art.title} ↗
+                              </Link>
+                            ))}
+                          </div>
+                        )}
+
+                        {storyline.findings.length > 0 && (
+                          <div className="space-y-1.5">
+                            <h3 className="text-[0.65rem] font-mono uppercase tracking-wider text-text-muted">
+                              Recorded Browser Findings ({storyline.findings.length})
+                            </h3>
+                            {storyline.findings.map((f, i) => (
+                              <div
+                                key={`${f.title}-${i}`}
+                                className="rounded-lg border border-border-subtle bg-bg-primary/50 p-3 space-y-1"
+                              >
+                                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-text-primary">
+                                  <span>{f.title}</span>
+                                  <span className="font-mono text-[0.62rem] text-text-muted">{f.legLabel}</span>
+                                </div>
+                                <p className="text-xs text-text-secondary whitespace-pre-wrap">{f.content}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div>
+                          <h3 className="text-[0.65rem] font-mono uppercase tracking-wider text-text-muted mb-1.5">
+                            Assistant Response
+                          </h3>
+                          <div className="glass-card p-5 text-sm text-text-primary leading-relaxed">
+                            <MarkdownMessage content={snap.output_response || ""} />
+                          </div>
+                        </div>
+                      </section>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* TAB 4: Wire Trace, Topology Graph, Subagent Cards & Raw JSON */}
+              {activeTab === "raw" && focusedRawBundle && (
                 <div className="max-w-6xl mx-auto space-y-4">
-                  <div className="flex items-center justify-between gap-3 flex-wrap">
-                    <div className="inline-flex rounded-lg bg-bg-secondary/80 p-0.5 border border-border-subtle text-xs">
-                      {(
-                        [
-                          { id: "steps", label: `Wire Steps (${activeSnapshot.trace_events?.length ?? 0})` },
-                          { id: "topology", label: "Topology Graph" },
-                          { id: "subagents", label: `Subagent Cards (${activeSnapshot.subagents?.length ?? 0})` },
-                          { id: "json", label: "Raw JSON" },
-                        ] as const
-                      ).map((opt) => (
+                  {/* Run switcher strip synced with Prev/Next Run */}
+                  {runBundles.length > 1 && (
+                    <div className="flex items-center gap-1.5 flex-wrap text-xs font-mono">
+                      <span className="text-text-muted mr-1">Inspecting:</span>
+                      {runBundles.map((b) => (
                         <button
-                          key={opt.id}
+                          key={b.snapshot.run_id}
                           type="button"
-                          onClick={() => setRawSubView(opt.id)}
-                          className={`px-3 py-1.5 rounded-md font-medium transition-colors cursor-pointer ${
-                            rawSubView === opt.id
-                              ? "bg-bg-tertiary text-text-primary"
-                              : "text-text-muted hover:text-text-primary"
+                          onClick={() => setActiveRunIndex(b.runIndex)}
+                          className={`px-2.5 py-1 rounded-lg border cursor-pointer ${
+                            activeRunIndex === b.runIndex
+                              ? "bg-bg-tertiary border-accent-cyan/40 text-text-primary"
+                              : "bg-bg-secondary/50 border-border-subtle text-text-muted hover:text-text-primary"
                           }`}
                         >
-                          {opt.label}
+                          Run {b.runNumber} · #{b.snapshot.run_id}
                         </button>
                       ))}
+                    </div>
+                  )}
+
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <div className="inline-flex rounded-lg bg-bg-secondary/80 p-0.5 border border-border-subtle text-xs">
+                        {(
+                          [
+                            { id: "steps", label: `Wire Steps (${focusedRawBundle.snapshot.trace_events?.length ?? 0})` },
+                            { id: "topology", label: "Topology Graph" },
+                            { id: "subagents", label: `Subagent Cards (${focusedRawBundle.snapshot.subagents?.length ?? 0})` },
+                            { id: "json", label: "Raw JSON" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => setRawSubView(opt.id)}
+                            className={`px-3 py-1.5 rounded-md font-medium transition-colors cursor-pointer ${
+                              rawSubView === opt.id
+                                ? "bg-bg-tertiary text-text-primary"
+                                : "text-text-muted hover:text-text-primary"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      <InfoHelpTip
+                        title="Low-Level Wire Telemetry"
+                        summary="Lossless engine debugging view showing every raw event stored in SQLite trace_events and content-addressed SHA-256 trace_blobs."
+                        bullets={[
+                          "Wire Steps: every llm_call, token receipt, thinking chunk, tool_call & tool_result with jump links.",
+                          "Topology Graph: parent-child agent DAG node tree.",
+                          "Subagent Cards: full untruncated prompts, reasoning & tool transcripts per worker.",
+                          "Raw JSON: complete exportable run snapshot payload.",
+                        ]}
+                      />
                     </div>
 
                     {rawSubView === "steps" && (
@@ -549,17 +1106,19 @@ export default function AuditPage() {
                     {rawSubView === "json" && (
                       <button
                         type="button"
-                        onClick={() => void handleCopy("json", JSON.stringify(activeSnapshot, null, 2))}
+                        onClick={() =>
+                          void handleCopy("json", JSON.stringify(focusedRawBundle.snapshot, null, 2))
+                        }
                         className="text-xs px-3 py-1 rounded-md border border-border-subtle bg-bg-tertiary text-text-primary hover:border-accent-cyan/40 cursor-pointer"
                       >
-                        {copiedAuditKey === "json" ? "Copied JSON!" : "Copy JSON"}
+                        {copiedKey === "json" ? "Copied JSON!" : "Copy JSON"}
                       </button>
                     )}
                   </div>
 
                   {rawSubView === "steps" && (
                     <TraceStepList
-                      events={activeSnapshot.trace_events || []}
+                      events={focusedRawBundle.snapshot.trace_events || []}
                       isLive={false}
                       forceExpanded={expandAllRawSteps}
                       expandVersion={rawExpandVersion}
@@ -567,17 +1126,17 @@ export default function AuditPage() {
                   )}
 
                   {rawSubView === "topology" && (
-                    <AgentGraphView events={activeSnapshot.trace_events || []} isLive={false} />
+                    <AgentGraphView events={focusedRawBundle.snapshot.trace_events || []} isLive={false} />
                   )}
 
                   {rawSubView === "subagents" && (
                     <div className="space-y-4">
-                      {!activeSnapshot.subagents || activeSnapshot.subagents.length === 0 ? (
+                      {!focusedRawBundle.snapshot.subagents || focusedRawBundle.snapshot.subagents.length === 0 ? (
                         <div className="rounded-xl border border-border-subtle bg-bg-secondary/40 p-8 text-center text-xs text-text-muted">
-                          No subagents were spawned during this run.
+                          No subagents were spawned during Run {focusedRawBundle.runNumber}.
                         </div>
                       ) : (
-                        activeSnapshot.subagents.map((sub, idx) => {
+                        focusedRawBundle.snapshot.subagents.map((sub, idx) => {
                           const theme = AGENT_THEME[sub.color] ?? AGENT_THEME.magenta;
                           const thinkingSteps = (sub.steps ?? []).filter((s) => s.type === "llm_thinking");
                           return (
@@ -594,9 +1153,7 @@ export default function AuditPage() {
                                 </div>
                                 <div className="flex items-center gap-2 font-mono text-[0.68rem] text-text-secondary">
                                   {typeof sub.cost_usd === "number" && sub.cost_usd > 0 && (
-                                    <span>
-                                      ${sub.cost_usd < 0.01 ? sub.cost_usd.toFixed(4) : sub.cost_usd.toFixed(3)}
-                                    </span>
+                                    <span>{formatCost(sub.cost_usd)}</span>
                                   )}
                                   <span>{sub.tool_calls?.length ?? 0} tools</span>
                                   <span>{sub.steps?.length ?? 0} steps</span>
@@ -681,7 +1238,7 @@ export default function AuditPage() {
 
                   {rawSubView === "json" && (
                     <pre className="p-4 rounded-xl bg-bg-secondary/90 border border-border-subtle text-text-primary font-mono text-[0.72rem] leading-relaxed whitespace-pre-wrap break-words overflow-x-auto">
-                      {JSON.stringify(activeSnapshot, null, 2)}
+                      {JSON.stringify(focusedRawBundle.snapshot, null, 2)}
                     </pre>
                   )}
                 </div>

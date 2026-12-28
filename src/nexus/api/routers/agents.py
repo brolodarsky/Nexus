@@ -35,8 +35,14 @@ from nexus.core.constants import PROJECT_ROOT, resolve_model_config
 # trace_bus: Global pub/sub event bus where LangGraph agents emit live trace events (tools, LLM calls)
 from nexus.core.cost import calculate_token_cost
 from nexus.core.trace import reset_trace_thread_id, set_trace_thread_id, trace_bus
-# run_logger: Persists formatted execution run snapshots to logs/runs/ for observability and evals
-from nexus.core.run_logger import log_run, list_runs, get_run
+# run_logger: Persists formatted execution run snapshots to SQLite `runs` for observability and evals
+from nexus.core.run_logger import (
+    get_audit_thread_runs,
+    get_run,
+    list_audit_threads,
+    list_runs,
+    log_run,
+)
 # chats_db: SQLite data access layer for conversations, chat history, content-addressed blobs, and runs
 from nexus.core.chats_db import (
     log_message, get_chat_history, get_message_trace,
@@ -1247,6 +1253,38 @@ async def get_trace_blobs_batch_endpoint(req: TraceBlobBatchRequest):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"blobs": blobs}
+
+
+@router.get("/audit/conversations")
+async def get_audit_conversations_endpoint(
+    limit: int = 40,
+    offset: int = 0,
+    q: Optional[str] = None,
+    hide_empty: bool = True,
+):
+    """
+    Returns paginated conversation/thread summaries across ALL runs in SQLite `chats.db`
+    so the `/audit` sidebar can lazy-load hundreds of threads with server-side search.
+    """
+    return await asyncio.to_thread(
+        list_audit_threads,
+        limit=limit,
+        offset=offset,
+        query=q,
+        hide_empty=hide_empty,
+    )
+
+
+@router.get("/audit/conversations/{thread_key}/runs")
+async def get_audit_conversation_runs_endpoint(thread_key: str):
+    """
+    Returns all full run snapshots for one conversation/thread in chronological `ASC` order
+    (`Run 1` -> `Run N`), using a single batched SQLite `trace_events` query.
+    """
+    try:
+        return await asyncio.to_thread(get_audit_thread_runs, thread_key)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.get("/runs")

@@ -183,6 +183,68 @@ export interface AuditStoryline {
   findings: Array<{ title: string; content: string; sourceUrl: string | null; legLabel: string }>;
 }
 
+// Flat navigation pointer used by `/audit`'s sticky `Prev/Next Action` jumper across multi-run conversations
+export interface NavigableActionRef {
+  globalIndex: number;        // 0-based index across all navigable actions in the conversation
+  actionKey: string;          // Unique StoryActionItem.key (scoped by runIdPrefix when multi-run)
+  runId: string;
+  runIndex: number;           // 0-based index of the owning run within the conversation
+  phaseId: string;            // Owning phase ID so collapsed phases auto-open on jump
+  chainId?: string | null;    // Optional owning DelegationChain ID when stepping inside an open relay leg
+  legAgentId?: string | null; // Optional owning DelegationLeg agentId
+  title: string;
+}
+
+/**
+ * Walks one or more chronological run storylines and builds the flat ordered list of jumpable actions.
+ * When a delegation chain has an expanded/selected leg (`activeLegByChainId[chain.id]`), that leg's
+ * inner actions are spliced right after the parent invocation so `Next Action` traverses them naturally.
+ */
+export function collectNavigableStoryActions(
+  runStories: Array<{ runId: string; runIndex: number; storyline: AuditStoryline }>,
+  activeLegByChainId?: Record<string, string | null | undefined>
+): NavigableActionRef[] {
+  const out: NavigableActionRef[] = [];
+  for (const { runId, runIndex, storyline } of runStories) {
+    for (const phase of storyline.phases) {
+      for (const act of phase.actions) {
+        out.push({
+          globalIndex: out.length,
+          actionKey: act.key,
+          runId,
+          runIndex,
+          phaseId: phase.id,
+          chainId: null,
+          legAgentId: null,
+          title: act.title,
+        });
+        const chain = act.delegationChain;
+        if (chain) {
+          const openLegId = activeLegByChainId?.[chain.id];
+          if (openLegId) {
+            const leg = chain.legs.find((l) => l.agentId === openLegId);
+            if (leg) {
+              for (const subAct of leg.actions) {
+                out.push({
+                  globalIndex: out.length,
+                  actionKey: subAct.key,
+                  runId,
+                  runIndex,
+                  phaseId: phase.id,
+                  chainId: chain.id,
+                  legAgentId: leg.agentId,
+                  title: subAct.title,
+                });
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return out;
+}
+
 // ── Formatting & Parsing Helpers ─────────────────────────────────────────────
 
 /** Formats elapsed seconds as `M:SS` (or `H:MM:SS` for long runs) for calm left-rail timestamps. */
@@ -1219,7 +1281,7 @@ function buildPhases(actions: StoryActionItem[]): StoryPhase[] {
  */
 export function buildAuditStoryline(
   events: TraceEvent[],
-  options?: { runStatus?: string | null; latencySeconds?: number | null }
+  options?: { runStatus?: string | null; latencySeconds?: number | null; runIdPrefix?: string }
 ): AuditStoryline {
   if (!events || events.length === 0) {
     const emptyStatus = resolveTruthfulAgentStatus({
@@ -1511,6 +1573,34 @@ export function buildAuditStoryline(
 
   const orphanChains = chains.filter((c) => !usedChains.has(c));
   const phases = buildPhases(rootData.actions);
+
+  // When rendering multiple runs on the same `/audit` page, prefix every generated key/ID with
+  // `runIdPrefix` so React keys, phase toggles, chain states, and scroll refs never collide across runs.
+  const prefix = options?.runIdPrefix ? `${options.runIdPrefix}` : "";
+  if (prefix) {
+    for (const ph of phases) {
+      ph.id = `${prefix}${ph.id}`;
+      for (const act of ph.actions) {
+        act.key = `${prefix}${act.key}`;
+        if (act.delegationChain) {
+          act.delegationChain.id = `${prefix}${act.delegationChain.id}`;
+          for (const leg of act.delegationChain.legs) {
+            for (const subAct of leg.actions) {
+              subAct.key = `${prefix}${subAct.key}`;
+            }
+          }
+        }
+      }
+    }
+    for (const ch of orphanChains) {
+      ch.id = `${prefix}${ch.id}`;
+      for (const leg of ch.legs) {
+        for (const subAct of leg.actions) {
+          subAct.key = `${prefix}${subAct.key}`;
+        }
+      }
+    }
+  }
 
   // Collect staged HITL transaction artifacts across root + child actions
   const hitlArtifacts: Array<{ transactionId: string; title: string; timestamp: string | null }> = [];

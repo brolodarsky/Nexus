@@ -117,6 +117,7 @@ export interface RunSummary {
   status?: string;                  // Run lifecycle status ("running", "done", "error", "interrupted")
   source?: string | null;           // Execution origin ("chat", "telegram", "mcp", "cli", "eval")
   thread_id: string;                // Conversation/LangGraph thread UUID
+  thread_key?: string;              // Canonical grouping key matching `/audit/conversations`
   conversation_id?: string | null;  // Linked Chat conversation UUID (null for CLI/eval runs)
   conversation_title?: string | null; // Joined human title from `conversations.title` for sidebar grouping
   agent_name: string;               // Root agent name (e.g. "nexus")
@@ -140,6 +141,7 @@ export interface RunSnapshot {
   status?: string;
   source?: string | null;
   thread_id: string;
+  thread_key?: string;
   conversation_id?: string | null;
   conversation_title?: string | null;
   agent_name: string;
@@ -309,6 +311,58 @@ export async function getAgentRuns(
     if (agentOrOptions.conversationId) params.set("conversation_id", agentOrOptions.conversationId);
   }
   return apiFetch<RunSummary[]>(`/api/agents/runs?${params.toString()}`);
+}
+
+// Paginated conversation/thread summary returned by GET /api/agents/audit/conversations
+export interface AuditConversationSummary {
+  thread_key: string;
+  conversation_id?: string | null;
+  conversation_title?: string | null;
+  title: string;
+  has_live_conversation: boolean;
+  source: string;
+  runs_count: number;
+  latest_run_id: string;
+  latest_timestamp: string;
+  first_timestamp: string;
+  total_cost_usd: number;
+  total_latency_seconds: number;
+  total_subagents_count: number;
+  has_error: boolean;
+  has_interrupted: boolean;
+  has_running: boolean;
+}
+
+export interface AuditConversationListResponse {
+  items: AuditConversationSummary[];
+  total_count: number;
+  empty_hidden_count: number;
+  has_more: boolean;
+  next_offset: number;
+}
+
+// Fetches one lazy-loaded page of conversation groups across ALL runs in SQLite `chats.db`
+export async function getAuditConversations(options?: {
+  limit?: number;
+  offset?: number;
+  query?: string;
+  hideEmpty?: boolean;
+}): Promise<AuditConversationListResponse> {
+  const params = new URLSearchParams();
+  params.set("limit", String(options?.limit ?? 40));
+  params.set("offset", String(options?.offset ?? 0));
+  if (options?.query && options.query.trim()) {
+    params.set("q", options.query.trim());
+  }
+  if (options?.hideEmpty === false) {
+    params.set("hide_empty", "false");
+  }
+  return apiFetch<AuditConversationListResponse>(`/api/agents/audit/conversations?${params.toString()}`);
+}
+
+// Fetches ALL chronological run snapshots (`Run 1` -> `Run N`) belonging to a single conversation/thread key
+export async function getAuditConversationRuns(threadKey: string): Promise<RunSnapshot[]> {
+  return apiFetch<RunSnapshot[]>(`/api/agents/audit/conversations/${encodeURIComponent(threadKey)}/runs`);
 }
 
 // Fetches a single complete, untruncated run snapshot by run_id

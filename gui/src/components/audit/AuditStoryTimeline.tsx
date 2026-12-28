@@ -27,6 +27,7 @@ import {
 import { BrowserScreenshotLightbox } from "@/components/BrowserAuditReplay";
 import MarkdownMessage from "@/components/MarkdownMessage";
 import { ContextManifestInspector, formatCharsAndTokens } from "@/components/AgentTraceVisualizer";
+import InfoHelpTip from "@/components/audit/InfoHelpTip";
 
 function formatCostCompact(cost: number): string {
   if (!Number.isFinite(cost) || cost <= 0) return "";
@@ -55,10 +56,16 @@ function leftAccentClass(act: StoryActionItem): string {
 function StoryActionRow({
   action,
   showTelemetry,
+  isActive,
+  onSelectAction,
+  registerRef,
   onZoomImage,
 }: {
   action: StoryActionItem;
   showTelemetry: boolean;
+  isActive?: boolean;
+  onSelectAction?: (actionKey: string) => void;
+  registerRef?: (actionKey: string, el: HTMLDivElement | null) => void;
   onZoomImage: (url: string, caption: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -78,13 +85,21 @@ function StoryActionRow({
 
   return (
     <div
-      className={`rounded-lg border border-border-subtle/60 bg-bg-primary/45 ${leftAccentClass(action)} transition-colors`}
+      ref={(el) => registerRef?.(action.key, el)}
+      className={`rounded-lg border transition-all ${
+        isActive
+          ? "border-accent-cyan/70 bg-accent-cyan/10 ring-1 ring-accent-cyan/50 shadow-[0_0_16px_rgba(56,189,248,0.12)]"
+          : "border-border-subtle/60 bg-bg-primary/45"
+      } ${leftAccentClass(action)}`}
     >
       <button
         type="button"
-        onClick={() => hasDetails && setExpanded((prev) => !prev)}
+        onClick={() => {
+          onSelectAction?.(action.key);
+          if (hasDetails) setExpanded((prev) => !prev);
+        }}
         className={`w-full text-left px-3 py-2 flex items-center gap-3 min-w-0 ${
-          hasDetails ? "cursor-pointer hover:bg-bg-tertiary/35" : "cursor-default"
+          hasDetails || onSelectAction ? "cursor-pointer hover:bg-bg-tertiary/35" : "cursor-default"
         }`}
       >
         {/* Elapsed offset */}
@@ -262,10 +277,20 @@ function StoryActionRow({
 function DelegationChainCard({
   chain,
   showTelemetry,
+  activeActionKey,
+  onSelectAction,
+  registerActionRef,
+  controlledLegId,
+  onSelectLeg,
   onZoomImage,
 }: {
   chain: DelegationChain;
   showTelemetry: boolean;
+  activeActionKey?: string | null;
+  onSelectAction?: (actionKey: string) => void;
+  registerActionRef?: (actionKey: string, el: HTMLDivElement | null) => void;
+  controlledLegId?: string | null | undefined;
+  onSelectLeg?: (chainId: string, legAgentId: string | null) => void;
   onZoomImage: (url: string, caption: string) => void;
 }) {
   // Default-select the most informative leg (detached/blocked/timeout/finding) so anomalies surface immediately
@@ -279,11 +304,21 @@ function DelegationChainCard({
     return null;
   }, [chain.legs]);
 
-  const [selectedLegId, setSelectedLegId] = useState<string | null>(defaultLegId);
+  const [localSelectedLegId, setLocalSelectedLegId] = useState<string | null>(defaultLegId);
   const [goalExpanded, setGoalExpanded] = useState<boolean>(false);
 
+  const selectedLegId = controlledLegId !== undefined ? controlledLegId : localSelectedLegId;
   const activeLeg: DelegationLeg | null =
     selectedLegId ? chain.legs.find((l) => l.agentId === selectedLegId) ?? null : null;
+
+  const handleToggleLeg = (agentId: string) => {
+    const next = selectedLegId === agentId ? null : agentId;
+    if (onSelectLeg) {
+      onSelectLeg(chain.id, next);
+    } else {
+      setLocalSelectedLegId(next);
+    }
+  };
 
   return (
     <div className="ml-3 sm:ml-6 mt-1.5 rounded-xl border border-border-subtle bg-bg-secondary/55 border-l-2 border-l-fuchsia-400/60 p-3 space-y-2.5">
@@ -296,6 +331,23 @@ function DelegationChainCard({
                 ? `Sequential Relay · ${chain.legs.length} leg${chain.legs.length === 1 ? "" : "s"}`
                 : `Subagent Worker${chain.legs.length > 1 ? `s (${chain.legs.length})` : ""}`}
             </span>
+            <InfoHelpTip
+              title={chain.kind === "browser_relay" ? "Sequential Relay Baton Chain" : "Delegated Subagent Worker"}
+              summary={
+                chain.kind === "browser_relay"
+                  ? "Multi-step browser work rotates through bounded cheap-model legs (Leg 1 → Leg 2 → ...) instead of bloating the Head Agent's context window. All legs share one goal shown above."
+                  : "An isolated subagent executed this subtask with its own fresh context window and returned only its synthesis to the Head Agent."
+              }
+              bullets={
+                chain.kind === "browser_relay"
+                  ? [
+                      "Click any leg pill below to inspect its baton summary and inner steps.",
+                      "Findings save to an append-only cache ledger at 0 browser-step cost.",
+                      "⚠ Detached indicates a leg kept running after its parent call timed out (fixed by cooperative batch cancellation on new runs).",
+                    ]
+                  : ["Click the worker pill to inspect its inner tool calls and reasoning."]
+              }
+            />
             <span
               className={`text-[0.62rem] font-mono px-1.5 py-0.5 rounded-full border ${getOutcomeStatusBadgeClass(chain.status)}`}
             >
@@ -347,7 +399,7 @@ function DelegationChainCard({
               {idx > 0 && <span className="text-text-muted/60 text-xs font-mono">→</span>}
               <button
                 type="button"
-                onClick={() => setSelectedLegId((prev) => (prev === leg.agentId ? null : leg.agentId))}
+                onClick={() => handleToggleLeg(leg.agentId)}
                 className={`px-2.5 py-1.5 rounded-lg border text-left transition-all cursor-pointer flex items-center gap-1.5 text-[0.68rem] font-mono ${
                   isSelected
                     ? "bg-bg-tertiary border-accent-cyan/60 text-text-primary shadow-sm"
@@ -418,6 +470,9 @@ function DelegationChainCard({
                 key={subAct.key}
                 action={subAct}
                 showTelemetry={showTelemetry}
+                isActive={activeActionKey === subAct.key}
+                onSelectAction={onSelectAction}
+                registerRef={registerActionRef}
                 onZoomImage={onZoomImage}
               />
             ))}
@@ -435,19 +490,38 @@ function StoryPhaseSection({
   isOpen,
   onToggle,
   showTelemetry,
+  activeActionKey,
+  onSelectAction,
+  registerActionRef,
+  selectedLegByChain,
+  onSelectLegForChain,
+  showPhaseHelp,
   onZoomImage,
 }: {
   phase: StoryPhase;
   isOpen: boolean;
   onToggle: () => void;
   showTelemetry: boolean;
+  activeActionKey?: string | null;
+  onSelectAction?: (actionKey: string) => void;
+  registerActionRef?: (actionKey: string, el: HTMLDivElement | null) => void;
+  selectedLegByChain?: Record<string, string | null>;
+  onSelectLegForChain?: (chainId: string, legAgentId: string | null) => void;
+  showPhaseHelp?: boolean;
   onZoomImage: (url: string, caption: string) => void;
 }) {
   return (
     <section className="rounded-xl border border-border-subtle/75 bg-bg-secondary/35 overflow-hidden">
-      <button
-        type="button"
+      <div
+        role="button"
+        tabIndex={0}
         onClick={onToggle}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onToggle();
+          }
+        }}
         className="w-full px-4 py-2.5 flex items-center justify-between gap-3 text-left hover:bg-bg-tertiary/30 transition-colors cursor-pointer"
       >
         <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
@@ -455,6 +529,12 @@ function StoryPhaseSection({
             {phase.index}
           </span>
           <h3 className="text-xs font-semibold text-text-primary truncate">{phase.title}</h3>
+          {showPhaseHelp && (
+            <InfoHelpTip
+              title="Execution Phases"
+              summary="Consecutive actions touching the same surface or website hostname automatically group into collapsible chapters so long runs stay readable."
+            />
+          )}
           <span className="text-[0.66rem] font-mono text-text-muted">
             {phase.actionCount} action{phase.actionCount === 1 ? "" : "s"}
           </span>
@@ -496,7 +576,7 @@ function StoryPhaseSection({
           )}
           <span className="w-3 text-center">{isOpen ? "▾" : "▸"}</span>
         </div>
-      </button>
+      </div>
 
       {isOpen && (
         <div className="px-3 pb-3 pt-1.5 space-y-1.5 border-t border-border-subtle/40">
@@ -505,12 +585,24 @@ function StoryPhaseSection({
               <StoryActionRow
                 action={act}
                 showTelemetry={showTelemetry}
+                isActive={activeActionKey === act.key}
+                onSelectAction={onSelectAction}
+                registerRef={registerActionRef}
                 onZoomImage={onZoomImage}
               />
               {act.delegationChain && (
                 <DelegationChainCard
                   chain={act.delegationChain}
                   showTelemetry={showTelemetry}
+                  activeActionKey={activeActionKey}
+                  onSelectAction={onSelectAction}
+                  registerActionRef={registerActionRef}
+                  controlledLegId={
+                    selectedLegByChain && Object.prototype.hasOwnProperty.call(selectedLegByChain, act.delegationChain.id)
+                      ? selectedLegByChain[act.delegationChain.id]
+                      : undefined
+                  }
+                  onSelectLeg={onSelectLegForChain}
                   onZoomImage={onZoomImage}
                 />
               )}
@@ -526,25 +618,48 @@ function StoryPhaseSection({
 
 export interface AuditStoryTimelineProps {
   events: TraceEvent[];
+  runId?: string;
   runStatus?: string | null;
   latencySeconds?: number | null;
+  precomputedStoryline?: ReturnType<typeof buildAuditStoryline>;
+  activeActionKey?: string | null;
+  onSelectAction?: (actionKey: string) => void;
+  registerActionRef?: (actionKey: string, el: HTMLDivElement | null) => void;
+  forcedOpenPhases?: Record<string, boolean>;
+  selectedLegByChain?: Record<string, string | null>;
+  onSelectLegForChain?: (chainId: string, legAgentId: string | null) => void;
   browserStepsCount?: number;
   onOpenBrowserReplay?: () => void;
 }
 
 const AuditStoryTimeline = memo(function AuditStoryTimeline({
   events,
+  runId,
   runStatus,
   latencySeconds,
+  precomputedStoryline,
+  activeActionKey,
+  onSelectAction,
+  registerActionRef,
+  forcedOpenPhases,
+  selectedLegByChain,
+  onSelectLegForChain,
   browserStepsCount = 0,
   onOpenBrowserReplay,
 }: AuditStoryTimelineProps) {
-  const storyline = useMemo(
-    () => buildAuditStoryline(events, { runStatus, latencySeconds }),
-    [events, runStatus, latencySeconds]
+  const computedStoryline = useMemo(
+    () =>
+      precomputedStoryline ??
+      buildAuditStoryline(events, {
+        runStatus,
+        latencySeconds,
+        runIdPrefix: runId ? `${runId}:` : undefined,
+      }),
+    [precomputedStoryline, events, runStatus, latencySeconds, runId]
   );
+  const storyline = computedStoryline;
 
-  // Track explicitly toggled phases (`false` = collapsed); default all phases open for immediate scanning
+  // Track explicitly toggled phases (`true` = collapsed); default all phases open for immediate scanning
   const [collapsedPhases, setCollapsedPhases] = useState<Record<string, boolean>>({});
   const [showTelemetry, setShowTelemetry] = useState<boolean>(false);
   const [lightbox, setLightbox] = useState<{ url: string; caption: string } | null>(null);
@@ -553,8 +668,11 @@ const AuditStoryTimeline = memo(function AuditStoryTimeline({
     setCollapsedPhases((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const isPhaseOpen = (id: string) =>
+    Boolean(forcedOpenPhases?.[id]) || !collapsedPhases[id];
+
   const allCollapsed =
-    storyline.phases.length > 0 && storyline.phases.every((p) => collapsedPhases[p.id]);
+    storyline.phases.length > 0 && storyline.phases.every((p) => !isPhaseOpen(p.id));
 
   const toggleAllPhases = () => {
     if (allCollapsed) {
@@ -587,6 +705,10 @@ const AuditStoryTimeline = memo(function AuditStoryTimeline({
           <span className="text-[0.68rem] font-mono text-text-muted">
             ({digest.totalWireEvents} wire events condensed)
           </span>
+          <InfoHelpTip
+            title="4:1 Wire-to-Action Coalescing"
+            summary="Raw traces emit 4+ low-level events per action (llm_call, token receipt, reasoning, tool_call, tool_result). Timeline merges each bundle into one expandable row."
+          />
           {digest.relayLegsCount > 0 && (
             <span className="text-[0.65rem] font-mono px-2 py-0.5 rounded-full bg-bg-tertiary border border-border-subtle text-text-secondary">
               {digest.relayLegsCount} relay leg{digest.relayLegsCount === 1 ? "" : "s"}
@@ -623,18 +745,24 @@ const AuditStoryTimeline = memo(function AuditStoryTimeline({
               Browser Replay ({browserStepsCount}) →
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => setShowTelemetry((prev) => !prev)}
-            className={`px-2.5 py-1 rounded-lg border text-[0.68rem] font-mono transition-colors cursor-pointer ${
-              showTelemetry
-                ? "bg-accent-cyan/15 border-accent-cyan/40 text-accent-cyan"
-                : "bg-bg-primary/60 border-border-subtle text-text-muted hover:text-text-primary"
-            }`}
-            title="Toggle inline tokens, USD cost, call IDs, and context manifests"
-          >
-            Telemetry: {showTelemetry ? "On" : "Off"}
-          </button>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setShowTelemetry((prev) => !prev)}
+              className={`px-2.5 py-1 rounded-lg border text-[0.68rem] font-mono transition-colors cursor-pointer ${
+                showTelemetry
+                  ? "bg-accent-cyan/15 border-accent-cyan/40 text-accent-cyan"
+                  : "bg-bg-primary/60 border-border-subtle text-text-muted hover:text-text-primary"
+              }`}
+              title="Toggle inline tokens, USD cost, call IDs, and context manifests"
+            >
+              Telemetry: {showTelemetry ? "On" : "Off"}
+            </button>
+            <InfoHelpTip
+              title="Telemetry Detail Toggle"
+              summary="Off keeps each row calm and focused on what the agent did. On reveals per-action token counts, USD cost, call/event IDs, and lazy-loaded SHA-256 context manifests."
+            />
+          </div>
           {storyline.phases.length > 1 && (
             <button
               type="button"
@@ -649,13 +777,19 @@ const AuditStoryTimeline = memo(function AuditStoryTimeline({
 
       {/* ── Ordered Execution Phases ── */}
       <div className="space-y-2.5">
-        {storyline.phases.map((phase) => (
+        {storyline.phases.map((phase, phIdx) => (
           <StoryPhaseSection
             key={phase.id}
             phase={phase}
-            isOpen={!collapsedPhases[phase.id]}
+            isOpen={isPhaseOpen(phase.id)}
             onToggle={() => togglePhase(phase.id)}
             showTelemetry={showTelemetry}
+            activeActionKey={activeActionKey}
+            onSelectAction={onSelectAction}
+            registerActionRef={registerActionRef}
+            selectedLegByChain={selectedLegByChain}
+            onSelectLegForChain={onSelectLegForChain}
+            showPhaseHelp={phIdx === 0}
             onZoomImage={(url, caption) => setLightbox({ url, caption })}
           />
         ))}
@@ -672,6 +806,15 @@ const AuditStoryTimeline = memo(function AuditStoryTimeline({
               key={chain.id}
               chain={chain}
               showTelemetry={showTelemetry}
+              activeActionKey={activeActionKey}
+              onSelectAction={onSelectAction}
+              registerActionRef={registerActionRef}
+              controlledLegId={
+                selectedLegByChain && Object.prototype.hasOwnProperty.call(selectedLegByChain, chain.id)
+                  ? selectedLegByChain[chain.id]
+                  : undefined
+              }
+              onSelectLeg={onSelectLegForChain}
               onZoomImage={(url, caption) => setLightbox({ url, caption })}
             />
           ))}

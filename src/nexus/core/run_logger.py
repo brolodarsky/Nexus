@@ -19,10 +19,12 @@ from nexus.core.chats_db import (
     append_trace_event_record,
     finalize_run_record,
     gc_unreferenced_telemetry,
+    get_audit_conversation_runs,
     get_latest_run_record,
     get_run_record,
     get_running_run_records,
     get_trace_blobs_batch,
+    list_audit_conversations,
     list_run_records,
     log_message,
     should_recover_interrupted_chat_message,
@@ -518,6 +520,22 @@ def list_runs(
 ) -> list[dict[str, Any]]:
     """Lists recent run summaries ordered from newest to oldest from SQLite `runs`."""
     return list_run_records(limit=limit, agent=agent, conversation_id=conversation_id)
+
+
+def list_audit_threads(
+    limit: int = 40,
+    offset: int = 0,
+    query: Optional[str] = None,
+    hide_empty: bool = True,
+) -> dict[str, Any]:
+    """Return a paginated slice of conversation/thread summaries for `/audit` lazy loading."""
+    return list_audit_conversations(limit=limit, offset=offset, query=query, hide_empty=hide_empty)
+
+
+def get_audit_thread_runs(thread_key: str) -> list[dict[str, Any]]:
+    """Return all chronological runs for `thread_key`, enriched with reconstructed `subagents` and cost fallbacks."""
+    raw_runs = get_audit_conversation_runs(thread_key)
+    return [_enrich_snapshot_with_subagents(snap) for snap in raw_runs]
 
 
 def _enrich_snapshot_with_subagents(snapshot: dict[str, Any]) -> dict[str, Any]:

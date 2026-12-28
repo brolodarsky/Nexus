@@ -742,6 +742,38 @@ def finalize_run_record(
         conn.commit()
 
 
+# Canonical SQL expression deriving a stable grouping key per conversation/thread.
+# Falls back to UUID `thread_id` for historical/deleted threads lacking `conversation_id`,
+# and isolates truly ungrouped CLI/MCP runs under `'run:' || r.run_id`.
+_THREAD_KEY_SQL = """
+CASE
+  WHEN r.conversation_id IS NOT NULL AND r.conversation_id != '' THEN r.conversation_id
+  WHEN r.thread_id IS NOT NULL AND r.thread_id NOT IN ('', 'unspecified', 'nexus_primary') THEN r.thread_id
+  ELSE 'run:' || r.run_id
+END
+"""
+
+# SQL predicate matching 0-tool interrupted empty stubs (typically created by server reloads before query commit).
+_EMPTY_INTERRUPTED_SQL = """(
+  COALESCE(r.status, '') = 'interrupted'
+  AND trim(COALESCE(r.input_query, '')) = ''
+  AND COALESCE(r.tool_calls_json, '[]') IN ('', '[]', 'null')
+)"""
+
+
+def resolve_run_thread_key(
+    conversation_id: Optional[str],
+    thread_id: Optional[str],
+    run_id: str,
+) -> str:
+    """Python counterpart to `_THREAD_KEY_SQL` resolving a run's canonical conversation group key."""
+    if conversation_id and conversation_id.strip():
+        return conversation_id.strip()
+    if thread_id and thread_id.strip() and thread_id.strip() not in ("unspecified", "nexus_primary"):
+        return thread_id.strip()
+    return f"run:{run_id}"
+
+
 def list_run_records(
     limit: int = 50,
     agent: Optional[str] = None,
@@ -786,6 +818,7 @@ def list_run_records(
                 "status": r["status"],
                 "source": r["source"],
                 "thread_id": r["thread_id"] or "unspecified",
+                "thread_key": resolve_run_thread_key(r["conversation_id"], r["thread_id"], r["run_id"]),
                 "conversation_id": r["conversation_id"],
                 "conversation_title": r["conversation_title"],
                 "agent_name": r["agent_name"],
@@ -855,6 +888,7 @@ def get_run_record(run_id: str) -> dict[str, Any] | None:
             "status": row["status"],
             "source": row["source"],
             "thread_id": row["thread_id"] or "unspecified",
+            "thread_key": resolve_run_thread_key(row["conversation_id"], row["thread_id"], exact_id),
             "conversation_id": row["conversation_id"],
             "conversation_title": row["conversation_title"],
             "agent_name": row["agent_name"],
@@ -871,6 +905,259 @@ def get_run_record(run_id: str) -> dict[str, Any] | None:
             "trace_events": trace_events,
             "metadata": meta,
         }
+
+
+def list_audit_conversations(
+    limit: int = 40,
+    offset: int = 0,
+    query: Optional[str] = None,
+    hide_empty: bool = True,
+) -> dict[str, Any]:
+    """Return paginated conversation/thread groups ordered newest-first for infinite-scroll `/audit` browsing.
+
+    Groups live chat threads by `conversation_id`, historical/deleted multi-turn threads by UUID `thread_id`,
+    and standalone ungrouped runs under `'run:<run_id>'`. Performs search and empty-stub hiding server-side in SQLite
+    so every thread in `chats.db` stays browsable without truncating at a fixed client-side run limit.
+    """
+    safe_limit = max(1, min(200, int(limit)))
+    safe_offset = max(0, int(offset))
+    clean_q = str(query or "").strip()
+
+    with _get_conn() as conn:
+        # Optional case-insensitive search predicate shared by both count and page queries
+        search_params: list[Any] = []
+        search_sql = ""
+        if clean_q:
+            like_val = f"%{clean_q}%"
+            search_sql = (
+                " AND (lower(COALESCE(c.title, '')) LIKE lower(?) "
+                "OR lower(COALESCE(r.input_query, '')) LIKE lower(?) "
+                "OR lower(COALESCE(r.run_id, '')) LIKE lower(?) "
+                "OR lower(COALESCE(r.conversation_id, '')) LIKE lower(?) "
+                "OR lower(COALESCE(r.thread_id, '')) LIKE lower(?))"
+            )
+            search_params = [like_val, like_val, like_val, like_val, like_val]
+
+        # Count individual empty interrupted stubs matching the optional search scope
+        # (includes stubs hidden inside multi-turn threads like server-reload interruptions).
+        empty_hidden_count = int(
+            conn.execute(
+                f"""
+                SELECT COUNT(*)
+                FROM runs r
+                LEFT JOIN conversations c ON c.id = r.conversation_id
+                WHERE {_EMPTY_INTERRUPTED_SQL} {search_sql}
+                """,
+                tuple(search_params),
+            ).fetchone()[0]
+        )
+
+        # Single-pass window CTE (`ROW_NUMBER()` + `COUNT(*) OVER ()`) avoids correlated subqueries
+        # over computed `thread_key` values (~14x faster on 1,850+ runs: ~60ms vs ~920ms).
+        filter_sql = f"WHERE (NOT {_EMPTY_INTERRUPTED_SQL})" if hide_empty else "WHERE 1=1"
+        full_where = f"{filter_sql} {search_sql}"
+
+        page_rows = conn.execute(
+            f"""
+            WITH scoped AS (
+                SELECT
+                    r.run_id,
+                    r.timestamp,
+                    r.status,
+                    r.source,
+                    r.conversation_id,
+                    r.thread_id,
+                    substr(COALESCE(r.input_query, ''), 1, 200) AS query_head,
+                    CASE WHEN trim(COALESCE(r.input_query, '')) != '' THEN 1 ELSE 0 END AS has_query,
+                    r.cost_usd,
+                    r.latency_seconds,
+                    r.subagents_count,
+                    c.id AS live_conv_id,
+                    c.title AS conversation_title,
+                    {_THREAD_KEY_SQL} AS thread_key
+                FROM runs r
+                LEFT JOIN conversations c ON c.id = r.conversation_id
+                {full_where}
+            ),
+            ranked AS (
+                SELECT
+                    *,
+                    ROW_NUMBER() OVER (PARTITION BY thread_key ORDER BY timestamp DESC) AS rn_desc,
+                    ROW_NUMBER() OVER (PARTITION BY thread_key, has_query ORDER BY timestamp ASC) AS rn_q_asc
+                FROM scoped
+            ),
+            grouped AS (
+                SELECT
+                    thread_key,
+                    MAX(conversation_id) AS conversation_id,
+                    MAX(conversation_title) AS conversation_title,
+                    MAX(CASE WHEN live_conv_id IS NOT NULL THEN 1 ELSE 0 END) AS has_live_conversation,
+                    COUNT(*) AS runs_count,
+                    MAX(timestamp) AS latest_timestamp,
+                    MIN(timestamp) AS first_timestamp,
+                    COALESCE(SUM(cost_usd), 0.0) AS total_cost_usd,
+                    COALESCE(SUM(latency_seconds), 0.0) AS total_latency_seconds,
+                    COALESCE(SUM(subagents_count), 0) AS total_subagents_count,
+                    MAX(CASE WHEN status = 'error' THEN 1 ELSE 0 END) AS has_error,
+                    MAX(CASE WHEN status = 'interrupted' THEN 1 ELSE 0 END) AS has_interrupted,
+                    MAX(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS has_running,
+                    MAX(CASE WHEN rn_desc = 1 THEN run_id END) AS latest_run_id,
+                    MAX(CASE WHEN rn_desc = 1 THEN source END) AS source,
+                    MAX(CASE WHEN has_query = 1 AND rn_q_asc = 1 THEN query_head END) AS first_query
+                FROM ranked
+                GROUP BY thread_key
+            )
+            SELECT *, COUNT(*) OVER () AS total_count
+            FROM grouped
+            ORDER BY latest_timestamp DESC
+            LIMIT ? OFFSET ?
+            """,
+            tuple(search_params + [safe_limit, safe_offset]),
+        ).fetchall()
+
+        total_count = int(page_rows[0]["total_count"]) if page_rows else 0
+        if not page_rows and safe_offset > 0:
+            total_count = int(
+                conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM (
+                        SELECT {_THREAD_KEY_SQL} AS thread_key
+                        FROM runs r
+                        LEFT JOIN conversations c ON c.id = r.conversation_id
+                        {full_where}
+                        GROUP BY thread_key
+                    )
+                    """,
+                    tuple(search_params),
+                ).fetchone()[0]
+            )
+
+        items: list[dict[str, Any]] = []
+        for row in page_rows:
+            conv_title = (row["conversation_title"] or "").strip()
+            first_q = (row["first_query"] or "").strip().replace("\n", " ")
+            # Prefer a real conversation title over the placeholder `"New Chat"`, falling back to the opening query
+            if conv_title and conv_title.lower() != "new chat":
+                display_title = conv_title
+            elif first_q:
+                display_title = first_q[:140] + ("…" if len(first_q) > 140 else "")
+            else:
+                display_title = f"(empty thread #{row['latest_run_id']})"
+
+            items.append({
+                "thread_key": row["thread_key"],
+                "conversation_id": row["conversation_id"],
+                "conversation_title": row["conversation_title"],
+                "title": display_title,
+                "has_live_conversation": bool(row["has_live_conversation"]),
+                "source": row["source"] or "chat",
+                "runs_count": int(row["runs_count"] or 0),
+                "latest_run_id": row["latest_run_id"],
+                "latest_timestamp": row["latest_timestamp"],
+                "first_timestamp": row["first_timestamp"],
+                "total_cost_usd": round(float(row["total_cost_usd"] or 0.0), 6),
+                "total_latency_seconds": round(float(row["total_latency_seconds"] or 0.0), 2),
+                "total_subagents_count": int(row["total_subagents_count"] or 0),
+                "has_error": bool(row["has_error"]),
+                "has_interrupted": bool(row["has_interrupted"]),
+                "has_running": bool(row["has_running"]),
+            })
+
+        next_offset = safe_offset + len(items)
+        return {
+            "items": items,
+            "total_count": total_count,
+            "empty_hidden_count": empty_hidden_count,
+            "has_more": next_offset < total_count,
+            "next_offset": next_offset,
+        }
+
+
+def get_audit_conversation_runs(thread_key: str) -> list[dict[str, Any]]:
+    """Load ALL runs belonging to one `thread_key` in chronological `ASC` order with batch-fetched `trace_events`."""
+    clean_key = str(thread_key or "").strip()
+    if not clean_key or "/" in clean_key or "\\" in clean_key or ".." in clean_key:
+        raise ValueError(f"Invalid thread_key '{thread_key}'")
+
+    with _get_conn() as conn:
+        if clean_key.startswith("run:"):
+            target_run_id = clean_key[4:]
+            rows = conn.execute(
+                """
+                SELECT r.*, c.title AS conversation_title
+                FROM runs r
+                LEFT JOIN conversations c ON c.id = r.conversation_id
+                WHERE r.run_id = ?
+                ORDER BY r.timestamp ASC
+                """,
+                (target_run_id,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT r.*, c.title AS conversation_title
+                FROM runs r
+                LEFT JOIN conversations c ON c.id = r.conversation_id
+                WHERE r.conversation_id = ? OR r.thread_id = ?
+                ORDER BY r.timestamp ASC
+                """,
+                (clean_key, clean_key),
+            ).fetchall()
+
+        if not rows:
+            return []
+
+        run_ids = [r["run_id"] for r in rows]
+        placeholders = ",".join("?" for _ in run_ids)
+        # Single batched indexed scan avoids N+1 SQLite queries on multi-turn threads (e.g. 33-turn conversations)
+        evt_rows = conn.execute(
+            f"""
+            SELECT run_id, event_json
+            FROM trace_events
+            WHERE run_id IN ({placeholders})
+            ORDER BY run_id ASC, seq ASC
+            """,
+            tuple(run_ids),
+        ).fetchall()
+
+        events_by_run: dict[str, list[dict[str, Any]]] = {rid: [] for rid in run_ids}
+        for er in evt_rows:
+            try:
+                events_by_run[er["run_id"]].append(json.loads(er["event_json"]))
+            except Exception:
+                continue
+
+        snapshots: list[dict[str, Any]] = []
+        for row in rows:
+            exact_id = row["run_id"]
+            evs = events_by_run.get(exact_id, [])
+            meta = json.loads(row["metadata_json"]) if row["metadata_json"] else {}
+            tool_calls = json.loads(row["tool_calls_json"]) if row["tool_calls_json"] else []
+            snapshots.append({
+                "run_id": exact_id,
+                "timestamp": row["timestamp"],
+                "ended_at": row["ended_at"],
+                "status": row["status"],
+                "source": row["source"],
+                "thread_id": row["thread_id"] or "unspecified",
+                "thread_key": resolve_run_thread_key(row["conversation_id"], row["thread_id"], exact_id),
+                "conversation_id": row["conversation_id"],
+                "conversation_title": row["conversation_title"],
+                "agent_name": row["agent_name"],
+                "domain": row["domain"],
+                "confidence": row["confidence"],
+                "reasoning": row["reasoning"],
+                "input_query": row["input_query"] or "",
+                "output_response": row["output_response"] or "",
+                "cost_usd": row["cost_usd"],
+                "latency_seconds": row["latency_seconds"],
+                "tool_calls": tool_calls,
+                "subagents_count": row["subagents_count"] or 0,
+                "trace_events_count": len(evs) or (row["trace_events_count"] or 0),
+                "trace_events": evs,
+                "metadata": meta,
+            })
+        return snapshots
 
 
 def get_latest_run_record() -> dict[str, Any] | None:
