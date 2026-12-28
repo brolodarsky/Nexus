@@ -8,7 +8,7 @@ Covers:
 4. `stdio` JSON-RPC safety (`NEXUS_STDIO_MCP=1` routes Loguru to `stderr`, tool `print()` stays off `stdout`).
 5. `mcp.call_tool(...)` and `mcp.read_resource("nexus://instructions/master")` execution.
 6. Unit tests for newly promoted tools (`read_webpage`, `get_youtube_transcript`, `modify_emails`,
-   `trash_emails`, `create_email_draft`, `send_self_email`, `render_resume_documents`, `ingest_phone_chat`, `export_agent_conversation`).
+   `trash_emails`, `create_email_draft`, `send_self_email`, `render_resume_documents`, `ingest_phone_chat`).
 """
 import asyncio
 import importlib.util
@@ -17,7 +17,6 @@ import json
 import os
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,20 +30,22 @@ from nexus.shared_tools import shared as shared_mod
 
 
 def test_unified_mcp_and_agent_tool_parity() -> None:
-    """`FastMCP` and `NexusAgent` (`TOOLS`) expose the exact same 41 tools, with legacy splits removed."""
+    """`FastMCP` and `NexusAgent` (`TOOLS`) expose the exact same 40 tools, with legacy splits removed."""
     agent_names = [t.name for t in TOOLS]
     mcp_tools = mcp._tool_manager.list_tools()
     mcp_names = [t.name for t in mcp_tools]
 
-    assert len(CORE_TOOLS) == 40
-    assert len(TOOLS) == 41
+    assert len(CORE_TOOLS) == 39
+    assert len(TOOLS) == 40
     assert agent_names == mcp_names
 
     # Retired tools/modules must not exist
     assert "run_shared_tool_cli" not in agent_names
+    assert "export_agent_conversation" not in agent_names
     assert importlib.util.find_spec("nexus.core.tool_catalog") is None
     assert importlib.util.find_spec("nexus.shared_tools.generate_podcast") is None
     assert importlib.util.find_spec("nexus.shared_tools.medical_xml_parser") is None
+    assert importlib.util.find_spec("nexus.shared_tools.export_conversation") is None
 
     # Newly promoted unified tools must all be present
     expected_promoted = {
@@ -56,7 +57,6 @@ def test_unified_mcp_and_agent_tool_parity() -> None:
         "send_self_email",
         "render_resume_documents",
         "ingest_phone_chat",
-        "export_agent_conversation",
         "get_hitl_outcomes",
         "search_contacts",
         "create_contact",
@@ -71,7 +71,7 @@ def test_unified_mcp_and_agent_tool_parity() -> None:
 
 
 def test_slimmed_tool_descriptions_budget() -> None:
-    """All 41 unified tool descriptions stay compact (< 20,000 chars) after docstring slimming."""
+    """All 40 unified tool descriptions stay compact (< 20,000 chars) after docstring slimming."""
     total_desc_chars = sum(len(t.description) for t in TOOLS)
     assert total_desc_chars < 20_000
 
@@ -197,13 +197,13 @@ def test_promoted_gmail_mutation_and_draft_tools(monkeypatch: pytest.MonkeyPatch
     assert self_res["format"] == "html+text"
 
 
-def test_promoted_resume_adb_and_export_tools(
+def test_promoted_resume_and_adb_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify `render_resume_documents`, `ingest_phone_chat` SystemExit safety, and `export_agent_conversation` Vault guard."""
+    """Verify `render_resume_documents` and `ingest_phone_chat` SystemExit safety."""
     from nexus.shared_tools.resume_engine import service as resume_service
-    from nexus.shared_tools import ingest_phone, export_conversation
+    from nexus.shared_tools import ingest_phone
 
     vault_dir = tmp_path / "Vault"
     (vault_dir / "0. Inbox").mkdir(parents=True, exist_ok=True)
@@ -224,34 +224,6 @@ def test_promoted_resume_adb_and_export_tools(
     monkeypatch.setattr(ingest_phone, "check_device", fake_exit)
     adb_out = shared_mod.ingest_phone_chat.invoke({"screens": 1})
     assert adb_out.startswith("Error: Android ADB capture failed (exit 1)")
-
-    # Verify export_agent_conversation lists recent conversations and blocks path traversal outside Vault
-    monkeypatch.setattr(
-        export_conversation,
-        "list_conversations",
-        lambda limit=15: [{"id": "conv-123", "created_at": "2026-11-27", "messages": 4, "preview": "Test"}],
-    )
-    list_out = shared_mod.export_agent_conversation.invoke({"list_recent": True})
-    assert "conv-123" in list_out
-
-    monkeypatch.setattr(
-        export_conversation,
-        "load_conversation_source",
-        lambda source="latest": ("Test Session", [SimpleNamespace(role="user", content="hi")], "local"),
-    )
-    monkeypatch.setattr(export_conversation, "coalesce_conversation_turns", lambda msgs: ["turn1"])
-    monkeypatch.setattr(export_conversation, "format_turns_to_markdown", lambda **kwargs: "# Exported Transcript")
-
-    traversal_out = shared_mod.export_agent_conversation.invoke(
-        {"source": "latest", "output_note_path": "../../evil.md"}
-    )
-    assert "outside the Vault" in traversal_out
-
-    ok_export = shared_mod.export_agent_conversation.invoke(
-        {"source": "latest", "output_note_path": "0. Inbox/Exported.md"}
-    )
-    assert "Exported 1 steps" in ok_export
-    assert (vault_dir / "0. Inbox" / "Exported.md").exists()
 
 
 def test_promoted_pdf_tools_delegate_and_catch_errors(monkeypatch: pytest.MonkeyPatch) -> None:

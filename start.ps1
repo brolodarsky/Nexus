@@ -74,10 +74,10 @@ $uvicornErr = Join-Path $LOGS_DIR "uvicorn_err.log"
 # --port 8000: Default HTTP port for the FastAPI engine.
 # --reload: Automatically reloads the worker process when Python source files change.
 # --reload-dir: Scopes file watching strictly to `src/nexus` (ignoring tests/, scripts/, gui/, and Vault/).
-# --reload-exclude: Prevents standalone CLI scripts (e.g. export_conversation.py) and SQLite WAL/DB files from killing in-flight chat turns.
+# --reload-exclude: Prevents SQLite WAL/DB files from killing in-flight chat turns.
 # --timeout-graceful-shutdown: Gives active SSE streams up to 30s to finish before terminating the worker.
 # -RedirectStandardOutput / -RedirectStandardError: Captures Uvicorn startup traces and error stacks to disk for inspection.
-$backendArgs = '-m uvicorn nexus.api.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir src/nexus --reload-exclude \"*.db*\" --reload-exclude \"*.sqlite*\" --reload-exclude export_conversation.py --timeout-graceful-shutdown 30'
+$backendArgs = '-m uvicorn nexus.api.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir src/nexus --reload-exclude \"*.db*\" --reload-exclude \"*.sqlite*\" --timeout-graceful-shutdown 30'
 $backend = Start-Process -FilePath $VENV_PYTHON `
     -ArgumentList $backendArgs `
     -WorkingDirectory $PROJECT_ROOT `

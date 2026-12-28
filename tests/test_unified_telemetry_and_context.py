@@ -348,7 +348,6 @@ def test_modular_instructions_and_subagent_capability_profiles(monkeypatch: pyte
         "transcribe_media",
         "render_resume_documents",
         "ingest_phone_chat",
-        "export_agent_conversation",
         "spawn_subagent",
     }
 
