@@ -253,7 +253,9 @@ def read_raw_vault_text_with_hitl(
         return None
 
 
-# `prehydrated=True` marks instructions injected into `spawn_subagent` before Turn 1 so Turn 1 writes pass immediately.
+# `prehydrated=True` marks instructions injected into `spawn_subagent` before Turn 1 (forces full-file coverage).
+# `prior_turn=True` marks reads completed in an earlier turn/external call without forcing partial slices to full-file.
+# `has_context_banner=False` disables Pillar 1 assumptions for native IDE `read_file` slices lacking `[Document Context]`.
 def record_read_instructions(
     rel_vault_path: str,
     full_content: str,
@@ -261,6 +263,8 @@ def record_read_instructions(
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
     prehydrated: bool = False,
+    prior_turn: bool = False,
+    has_context_banner: bool = True,
     scope_id: Optional[str] = None,
 ) -> None:
     """Records which section, frontmatter, and inline heading rules were exposed to the active agent scope."""
@@ -270,7 +274,7 @@ def record_read_instructions(
 
     rel_low = norm_rel.lower()
     effective_scope = (scope_id or "").strip() or get_active_instruction_scope_id()
-    batch_tag = "__prehydrated__" if prehydrated else (get_instruction_batch_id() or "__direct__")
+    batch_tag = "__prehydrated__" if (prehydrated or prior_turn) else (get_instruction_batch_id() or "__direct__")
 
     lines = full_content.splitlines()
     total_lines = len(lines)
@@ -288,9 +292,9 @@ def record_read_instructions(
     if Path(norm_rel).name.lower() == SECTION_INSTRUCTIONS_FILENAME.lower() and is_full_read:
         keys_to_record.append((rel_low, "section_instructions", _digest(full_content)))
 
-    # Both full reads and sliced reads (via Pillar 1 banner) expose frontmatter `instructions:`.
-    fm_instructions, _ = vault_reader.extract_frontmatter_instructions(full_content)
-    if fm_instructions:
+    # Native IDE slices lack Pillar 1 banners, so frontmatter is seen only on full reads, bannered reads, or reads spanning L1..fm_end_line.
+    fm_instructions, fm_end_line = vault_reader.extract_frontmatter_instructions(full_content)
+    if fm_instructions and (is_full_read or has_context_banner or (s_1idx == 1 and e_1idx >= fm_end_line)):
         keys_to_record.append((rel_low, "frontmatter_instructions", _digest("\n".join(fm_instructions))))
 
     # Record inline heading rules exposed either across the whole file or inside/above a partial slice.
@@ -301,11 +305,12 @@ def record_read_instructions(
             if rule:
                 keys_to_record.append((rel_low, f"heading_rule:{heading['text'].lower()}", _digest(rule)))
     else:
-        # Pillar 1 injects every enclosing ancestor heading rule above `s_1idx`.
-        for heading in vault_reader.extract_heading_context_for_line(full_content, s_1idx, inclusive=False):
-            rule = heading.get("inline_rule")
-            if rule:
-                keys_to_record.append((rel_low, f"heading_rule:{heading['text'].lower()}", _digest(rule)))
+        # Pillar 1 injects enclosing ancestor heading rules above `s_1idx` only for bannered Nexus reads.
+        if has_context_banner:
+            for heading in vault_reader.extract_heading_context_for_line(full_content, s_1idx, inclusive=False):
+                rule = heading.get("inline_rule")
+                if rule:
+                    keys_to_record.append((rel_low, f"heading_rule:{heading['text'].lower()}", _digest(rule)))
 
         # Record headings inside `[s_1idx..e_1idx]` only when their inline rule also fits cleanly within `e_1idx`.
         for heading in all_headings:
@@ -313,7 +318,7 @@ def record_read_instructions(
             if not rule:
                 continue
             rule_end = heading.get("rule_end_line") or heading["line"]
-            if s_1idx <= heading["line"] < e_1idx and rule_end <= e_1idx:
+            if s_1idx <= heading["line"] <= e_1idx and rule_end <= e_1idx:
                 keys_to_record.append((rel_low, f"heading_rule:{heading['text'].lower()}", _digest(rule)))
 
     if not keys_to_record:
@@ -322,7 +327,7 @@ def record_read_instructions(
     with _SEEN_RULES_LOCK:
         scope_rules = _SEEN_RULES.setdefault(effective_scope, {})
         for rule_key in keys_to_record:
-            # Preserve an earlier turn's tag; upgrade only when pre-hydrating a fresh subagent before Turn 1.
+            # Preserve an earlier turn's tag; upgrade when pre-hydrating or hydrating a completed prior external read.
             if rule_key not in scope_rules or batch_tag == "__prehydrated__":
                 scope_rules[rule_key] = batch_tag
 
@@ -361,13 +366,16 @@ def _hydrate_external_seen_reads(scope_id: str, vault_path: Optional[Path] = Non
             continue
         s_line = int(row.get("start_line") or 0) or None
         e_line = int(row.get("end_line") or 0) or None
-        # `prehydrated=True` marks the read as seen prior to any active batch so first MCP writes pass cleanly.
+        # `prior_turn=True` avoids batch self-blocking while preserving exact partial-slice bounds;
+        # `has_context_banner=False` prevents native IDE slices from claiming unseen frontmatter/ancestor rules.
         record_read_instructions(
             rel_path,
             raw_text,
             start_line=s_line,
             end_line=e_line,
-            prehydrated=True,
+            prehydrated=False,
+            prior_turn=True,
+            has_context_banner=False,
             scope_id=scope_id,
         )
 

@@ -11,7 +11,7 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 from nexus.adapters.bridge import (
     PROJECT_ROOT,
@@ -19,6 +19,7 @@ from nexus.adapters.bridge import (
     check_vault_write_guard,
     consume_undelivered_outcomes,
     consume_undelivered_section_injections,
+    record_external_mcp_call_claim,
     record_external_read,
     record_external_session,
 )
@@ -40,6 +41,7 @@ _READ_TOOL_NAMES = frozenset({"read_file", "view_file", "read"})
 _PATH_ARG_KEYS = ("Path", "path", "file_path", "TargetFile", "AbsolutePath", "filePath")
 _START_LINE_KEYS = ("StartLine", "start_line")
 _END_LINE_KEYS = ("EndLine", "end_line")
+_BYTE_OFFSET_KEYS = ("ByteOffset", "byte_offset")
 
 
 # Signature: `(raw_args: Any) -> Dict[str, Any]` normalizes dict or JSON-string tool arguments.
@@ -83,6 +85,43 @@ def _extract_optional_int(args: Dict[str, Any], keys: Sequence[str]) -> Optional
     return None
 
 
+# Signature: `(args: Dict[str, Any], keys: Sequence[str]) -> Optional[int]` extracts optional non-negative byte offsets.
+def _extract_optional_nonneg_int(args: Dict[str, Any], keys: Sequence[str]) -> Optional[int]:
+    """Parse an optional non-negative integer offset (e.g. `ByteOffset=0` or `46080`) from `args`."""
+    for key in keys:
+        val = args.get(key)
+        if val is None or val == "":
+            continue
+        try:
+            parsed = int(val)
+            if parsed >= 0:
+                return parsed
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+# Signature: `(tool_name: str, args: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]`
+# Extracts the underlying Nexus MCP tool name + arguments across wrapped (`call_mcp_tool`) and direct tool schemas.
+def _extract_mcp_target(tool_name: str, args: Dict[str, Any]) -> Tuple[Optional[str], Dict[str, Any]]:
+    """Unwrap `(mcp_tool_name, mcp_tool_args)` from a harness MCP `PreToolUse` event."""
+    if tool_name in ("call_mcp_tool", "mcp_tool_use"):
+        raw_name = args.get("ToolName") or args.get("tool_name")
+        clean_name = str(raw_name).strip().lower() if isinstance(raw_name, str) and raw_name.strip() else None
+        raw_inner = args.get("Arguments") if "Arguments" in args else args.get("arguments")
+        return clean_name, _coerce_args(raw_inner)
+
+    if tool_name.startswith("nexus_nexus_"):
+        return tool_name[len("nexus_nexus_") :] or None, args
+    if tool_name.startswith("mcp_nexus_"):
+        return tool_name[len("mcp_nexus_") :] or None, args
+    if tool_name.startswith("nexus_"):
+        return tool_name[len("nexus_") :] or None, args
+    if tool_name.startswith("mcp_"):
+        parts = tool_name.split("_", 2)
+        if len(parts) == 3 and parts[2]:
+            return parts[2], args
+    return None, args
 # Signature: `(tool_name: str, args: Dict[str, Any]) -> bool` detects MCP tool invocations across harnesses.
 def _is_mcp_tool_call(tool_name: str, args: Dict[str, Any]) -> bool:
     """Return True if the tool call targets an MCP tool (generic `call_mcp_tool`, `mcp_*`, or `nexus_*`)."""
@@ -152,7 +191,22 @@ def handle_hook_event(
 
     if event_name == "PreToolUse":
         if conversation_id and _is_mcp_tool_call(tool_name, tool_args):
-            record_external_session(conversation_id, source_harness=harness, db_path=db_path)
+            mcp_target_name, mcp_target_args = _extract_mcp_target(tool_name, tool_args)
+            if mcp_target_name:
+                record_external_mcp_call_claim(
+                    conversation_id,
+                    mcp_target_name,
+                    mcp_target_args,
+                    source_harness=harness,
+                    db_path=db_path,
+                )
+            else:
+                record_external_session(
+                    conversation_id,
+                    source_harness=harness,
+                    db_path=db_path,
+                    update_mcp_cursor=True,
+                )
             return {"decision": "allow"}
 
         if tool_name in _WRITE_TOOL_NAMES:
@@ -168,38 +222,55 @@ def handle_hook_event(
         return {"decision": "allow"}
 
     if event_name == "PostToolUse":
-        if payload.get("error"):
-            return {}
-
         if tool_name in _READ_TOOL_NAMES:
             target_path = _extract_path(tool_args)
             if not target_path:
                 return {}
             start_line = _extract_optional_int(tool_args, _START_LINE_KEYS)
             end_line = _extract_optional_int(tool_args, _END_LINE_KEYS)
-
-            # Record seen read rules under the active conversation ID (or `"mcp_session"` fallback).
+            byte_offset = _extract_optional_nonneg_int(tool_args, _BYTE_OFFSET_KEYS)
             effective_scope = conversation_id or "mcp_session"
-            record_external_read(
-                effective_scope,
-                target_path,
-                start_line=start_line,
-                end_line=end_line,
-                project_root=project_root,
-                cwd=cwd_str,
-                db_path=db_path,
-            )
 
+            # Check pending HITL overlay BEFORE dropping host read errors so newly staged `create_file`
+            # and `move_file` destination notes stay readable even before approval writes them to disk.
             overlay = build_pending_read_overlay(
                 target_path,
                 start_line=start_line,
                 end_line=end_line,
+                byte_offset=byte_offset,
+                harness=harness,
                 project_root=project_root,
                 cwd=cwd_str,
                 db_path=db_path,
             )
             if overlay:
+                record_external_read(
+                    effective_scope,
+                    target_path,
+                    start_line=start_line,
+                    end_line=end_line,
+                    byte_offset=byte_offset,
+                    harness=harness,
+                    project_root=project_root,
+                    cwd=cwd_str,
+                    db_path=db_path,
+                )
                 return {"overwriteResult": overlay}
+
+            if payload.get("error"):
+                return {}
+
+            record_external_read(
+                effective_scope,
+                target_path,
+                start_line=start_line,
+                end_line=end_line,
+                byte_offset=byte_offset,
+                harness=harness,
+                project_root=project_root,
+                cwd=cwd_str,
+                db_path=db_path,
+            )
         return {}
 
     return {}

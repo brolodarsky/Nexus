@@ -1066,6 +1066,14 @@ export default function HitlPage() {
                             <span className="text-[11px] font-mono text-accent-amber/90 font-semibold">
                               #{tx.id}
                             </span>
+                            {(tx.contributor_conversation_ids?.length ?? 0) > 1 && (
+                              <span
+                                className="px-1 py-0.2 rounded border border-accent-cyan/35 bg-accent-cyan/10 text-accent-cyan text-[9.5px] font-mono font-semibold shrink-0"
+                                title={`Co-staged across ${tx.contributor_conversation_ids!.length} conversations: ${tx.contributor_conversation_ids!.join(", ")}`}
+                              >
+                                +{tx.contributor_conversation_ids!.length - 1} conv
+                              </span>
+                            )}
                           </div>
                           <span className="text-[10px] text-text-muted shrink-0">
                             {new Date(tx.created_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}
@@ -1281,6 +1289,16 @@ export default function HitlPage() {
                             ↗
                           </Link>
                         )}
+                      </span>
+                    )}
+
+                    {/* Co-contributor badge shown only when multiple conversations stacked edits onto this card */}
+                    {(selectedTx.contributor_conversation_ids?.length ?? 0) > 1 && (
+                      <span
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-accent-cyan/35 bg-accent-cyan/10 text-accent-cyan font-mono font-semibold text-[10px] shrink-0"
+                        title={`Co-staged across ${selectedTx.contributor_conversation_ids!.length} conversations: ${selectedTx.contributor_conversation_ids!.join(", ")}`}
+                      >
+                        +{selectedTx.contributor_conversation_ids!.length - 1} conv
                       </span>
                     )}
 

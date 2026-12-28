@@ -28,7 +28,7 @@ from mcp.server.fastmcp import FastMCP
 import nexus.core.hitl_queue as hitl_queue_mod
 from nexus.adapters.bridge import (
     EXTERNAL_AGENT_ROLE,
-    resolve_active_external_session,
+    claim_external_mcp_session,
 )
 from nexus.agent.graph import TOOLS
 from nexus.core.cache_gc import prune_ephemeral_caches
@@ -246,7 +246,15 @@ def _register_langchain_tool(mcp_server: FastMCP, lc_tool: BaseTool) -> None:
                 ext_agent_id = os.environ.get("NEXUS_AGENT_ID", "").strip() or "external:mcp"
                 ext_agent_role = os.environ.get("NEXUS_AGENT_ROLE", "").strip() or EXTERNAL_AGENT_ROLE
             else:
-                active_ext = resolve_active_external_session(db_path=hitl_queue_mod.DB_PATH)
+                try:
+                    caller_args = dict(inspect.signature(raw_fn).bind_partial(*args, **kwargs).arguments)
+                except Exception:
+                    caller_args = dict(kwargs)
+                active_ext = claim_external_mcp_session(
+                    lc_tool.name,
+                    caller_args,
+                    db_path=hitl_queue_mod.DB_PATH,
+                )
                 if active_ext is not None:
                     session_id = active_ext["conversation_id"]
                     ext_agent_id = active_ext["agent_id"]

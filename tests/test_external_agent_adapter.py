@@ -322,7 +322,7 @@ def test_mcp_provenance_cursor_and_fallbacks(
 
     # 3. Expired cursor falls back to `"mcp_session"` with `"External Agent"`
     with bridge._connect(db) as conn:
-        conn.execute("UPDATE external_adapter_sessions SET updated_at = 0 WHERE adapter_key = 'active'")
+        conn.execute("UPDATE external_adapter_sessions SET updated_at = 0")
     asyncio.run(
         mcp.call_tool(
             "create_file",
@@ -757,3 +757,227 @@ def test_external_adapter_on_read_section_injection_and_suppression(adapter_env:
             imported_modules.add(node.module)
     for mod in imported_modules:
         assert not mod.startswith(("nexus.core", "nexus.shared_tools", "langchain"))
+
+
+def test_concurrent_multi_conversation_mcp_call_claims_and_readonly_preinvocation_isolation(
+    adapter_env: dict[str, Path],
+) -> None:
+    """Per-call `PreToolUse` claims keep concurrent FastMCP writes isolated even after another tab's `PreInvocation`."""
+    root = adapter_env["root"]
+    db = adapter_env["db"]
+    note_a = adapter_env["vault"] / "A.md"
+    note_b = adapter_env["vault"] / "B.md"
+    shared_note = adapter_env["vault"] / "Shared.md"
+    note_a.write_text("alpha\n", encoding="utf-8")
+    note_b.write_text("beta\n", encoding="utf-8")
+    shared_note.write_text("one\ntwo\n", encoding="utf-8")
+
+    args_a = {"file_path": "A.md", "target": "alpha", "replacement": "alpha-2", "reasoning": "Conv A"}
+    args_b = {"file_path": "B.md", "target": "beta", "replacement": "beta-2", "reasoning": "Conv B"}
+
+    # Conv A & Conv B fire PreToolUse MCP claims; Conv C starts an unrelated read-only PreInvocation before MCP executes.
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-a",
+            "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "nexus_nexus", "ToolName": "modify_file", "Arguments": args_a}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-b",
+            "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "nexus_nexus", "ToolName": "modify_file", "Arguments": args_b}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    hook_cli.handle_hook_event(
+        {"hookEventName": "PreInvocation", "conversationId": "conv-c", "invocationNum": 0},
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+
+    # Execute MCP calls out of order (B then A) -> each gets its own exact conversation_id!
+    asyncio.run(mcp.call_tool("modify_file", args_b))
+    asyncio.run(mcp.call_tool("modify_file", args_a))
+
+    tx_a = hq.get_pending_for_file("Vault/A.md")
+    tx_b = hq.get_pending_for_file("Vault/B.md")
+    assert tx_a is not None and tx_a["conversation_id"] == "conv-a"
+    assert tx_b is not None and tx_b["conversation_id"] == "conv-b"
+
+    # Co-staged edit on Shared.md notifies BOTH conversations on next PreInvocation(inv=0)
+    shared_a = {"file_path": "Shared.md", "target": "one", "replacement": "one-A", "reasoning": "A edit"}
+    shared_b = {"file_path": "Shared.md", "target": "two", "replacement": "two-B", "reasoning": "B edit"}
+    for conv_id, call_args in (("conv-a", shared_a), ("conv-b", shared_b)):
+        hook_cli.handle_hook_event(
+            {
+                "hookEventName": "PreToolUse",
+                "conversationId": conv_id,
+                "toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "nexus_nexus", "ToolName": "modify_file", "Arguments": call_args}},
+            },
+            harness="antigravity",
+            project_root=root,
+            db_path=db,
+        )
+        asyncio.run(mcp.call_tool("modify_file", call_args))
+
+    tx_shared = hq.get_pending_for_file("Vault/Shared.md")
+    assert tx_shared is not None
+    hq.commit_transaction(tx_shared["id"], root)
+
+    out_a = hook_cli.handle_hook_event(
+        {"hookEventName": "PreInvocation", "conversationId": "conv-a", "invocationNum": 0},
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    out_b = hook_cli.handle_hook_event(
+        {"hookEventName": "PreInvocation", "conversationId": "conv-b", "invocationNum": 0},
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    assert f"Ticket #{tx_shared['id']} [APPROVED]" in out_a["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert f"Ticket #{tx_shared['id']} [APPROVED]" in out_b["injectSteps"][0]["systemMessage"]["systemMessage"]
+
+
+def test_native_sliced_and_byte_truncated_reads_do_not_bypass_unseen_rules(adapter_env: dict[str, Path]) -> None:
+    """Partial/byte-truncated native reads must never falsely satisfy unseen frontmatter or bottom heading rules."""
+    root = adapter_env["root"]
+    db = adapter_env["db"]
+
+    lines = [
+        "---",
+        "instructions:",
+        "  - Obey frontmatter contract.",
+        "---",
+        "# Top Section",
+        "*Top inline rule.*",
+    ]
+    while len(lines) < 38:
+        lines.append(f"Spacer line {len(lines)}")
+    lines.extend(["# Bottom Section", "*Bottom inline rule.*", "Bottom body line"])
+    note = adapter_env["vault"] / "Sliced.md"
+    note.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    full_text = note.read_text(encoding="utf-8")
+
+    conv_id = "conv-slice-1"
+    # Reading only lines 38-45 exposes Bottom Section rule, NOT frontmatter instructions.
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": conv_id,
+            "toolCall": {"name": "read_file", "args": {"Path": str(note), "StartLine": 38, "EndLine": 45}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    blocked = ig.check_write_instruction_gate(
+        "Sliced.md",
+        working_base=full_text,
+        target_text="Bottom body line",
+        vault_path=adapter_env["vault"],
+        scope_id=conv_id,
+    )
+    assert blocked is not None
+    assert "Obey frontmatter contract." in blocked
+    assert "Bottom inline rule." not in blocked
+
+    # Byte-truncation test: >46,080-byte file read without ByteOffset leaves bottom heading unseen.
+    big_lines = ["# Big Top", "intro"]
+    filler = "x" * 100
+    for idx in range(520):
+        big_lines.append(f"row {idx:04d} {filler}")
+    big_lines.extend(["# Big Bottom", "*Big bottom rule.*", "target tail"])
+    big_note = adapter_env["vault"] / "Big.md"
+    big_text = "\n".join(big_lines) + "\n"
+    big_note.write_text(big_text, encoding="utf-8")
+    assert len(big_text.encode("utf-8")) > bridge.ANTIGRAVITY_READ_BYTE_LIMIT
+
+    conv_big = "conv-big-1"
+    hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": conv_big,
+            "toolCall": {"name": "read_file", "args": {"Path": str(big_note)}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    big_blocked = ig.check_write_instruction_gate(
+        "Big.md",
+        working_base=big_text,
+        target_text="target tail",
+        vault_path=adapter_env["vault"],
+        scope_id=conv_big,
+    )
+    assert big_blocked is not None and "Big bottom rule." in big_blocked
+
+    # Pending overlay pagination surfaces ByteOffset continuation
+    hq.add_transaction(
+        agent_name="External Agent",
+        action_type="modify",
+        target_file="Vault/Big.md",
+        original_content=big_text,
+        proposed_content=big_text,
+        reasoning="Test byte pagination",
+    )
+    page1 = bridge.build_pending_read_overlay(
+        str(big_note),
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    assert page1 is not None and "ByteOffset=46080" in page1
+    page2 = bridge.build_pending_read_overlay(
+        str(big_note),
+        byte_offset=46080,
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    assert page2 is not None and "target tail" in page2
+
+
+def test_post_tool_use_rescues_pending_create_and_move_destination_on_host_read_error(
+    adapter_env: dict[str, Path],
+) -> None:
+    """`PostToolUse` returns staged HITL overlay even when host `read_file` reports file-not-found."""
+    root = adapter_env["root"]
+    db = adapter_env["db"]
+    staged_path = adapter_env["vault"] / "0. Inbox" / "StagedNew.md"
+    assert not staged_path.exists()
+
+    tx_id = hq.add_transaction(
+        agent_name="External Agent",
+        action_type="create",
+        target_file="Vault/0. Inbox/StagedNew.md",
+        original_content=None,
+        proposed_content="# Newly Staged\nHello from queue\n",
+        reasoning="Stage brand new note",
+    )
+    res = hook_cli.handle_hook_event(
+        {
+            "hookEventName": "PostToolUse",
+            "conversationId": "conv-rescue-1",
+            "error": "File does not exist",
+            "toolCall": {"name": "read_file", "args": {"Path": str(staged_path)}},
+        },
+        harness="antigravity",
+        project_root=root,
+        db_path=db,
+    )
+    assert "overwriteResult" in res
+    assert f"Tx #{tx_id}" in res["overwriteResult"]
+    assert "Hello from queue" in res["overwriteResult"]
+    seen = bridge.get_external_seen_reads("conv-rescue-1", db_path=db)
+    assert any(r["rel_path"] == "0. Inbox/StagedNew.md" for r in seen)

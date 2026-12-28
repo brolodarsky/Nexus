@@ -10,6 +10,7 @@ IMPORTANT PERFORMANCE CONSTRAINT:
 
 from contextlib import contextmanager
 import hashlib
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -25,6 +26,10 @@ DEFAULT_DB_PATH: Path = PROJECT_ROOT / "src" / "nexus" / "hitl.db"
 EXTERNAL_AGENT_ROLE: str = "External Agent"
 # TTL window (seconds) during which a recorded external session cursor remains valid for MCP provenance.
 ACTIVE_SESSION_TTL_SECONDS: int = 900
+# TTL window (seconds) during which a `PreToolUse` MCP call claim waits for `FastMCP` to pop it.
+MCP_CALL_CLAIM_TTL_SECONDS: int = 60
+# Native Antigravity `read_file` inline byte ceiling per call (`ByteOffset` continues past this boundary).
+ANTIGRAVITY_READ_BYTE_LIMIT: int = 46_080
 # Filename & machine-detectable marker shared with `nexus.core.instruction_guard` (duplicated here to stay pure stdlib).
 SECTION_INSTRUCTIONS_FILENAME: str = "Section Instructions.md"
 AUTO_HYDRATED_SECTION_MARKER: str = "[Auto-Hydrated Section Instructions — Read Once Per Section]"
@@ -84,6 +89,25 @@ def ensure_adapter_schema(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_external_sec_inj_pending ON external_section_injections (scope_id, delivered)"
+    )
+    # external_mcp_call_claims: Short-lived FIFO queue matching each `PreToolUse` MCP call in a specific
+    # external conversation to its execution inside a shared long-lived stdio `FastMCP` server process.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS external_mcp_call_claims (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tool_name TEXT NOT NULL,
+            args_sha256 TEXT NOT NULL,
+            conversation_id TEXT NOT NULL,
+            source_harness TEXT NOT NULL,
+            agent_id TEXT NOT NULL,
+            agent_role TEXT NOT NULL,
+            created_at REAL NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_external_mcp_claims_lookup ON external_mcp_call_claims (tool_name, created_at, id)"
     )
 
 
@@ -178,14 +202,31 @@ def check_vault_write_guard(
     )
 
 
-# Signature: `(conversation_id: str, source_harness: str, agent_role: str, db_path: Optional[Path]) -> None`
+# Signature: `(args: Optional[Dict[str, Any]]) -> str` hashes non-None tool args deterministically for claim matching.
+def _canonical_mcp_args_sha256(args: Optional[Dict[str, Any]]) -> str:
+    """Compute a 24-char SHA-256 fingerprint of non-null MCP arguments (order-independent)."""
+    cleaned: Dict[str, Any] = {}
+    if isinstance(args, dict):
+        for k, v in args.items():
+            if v is not None:
+                cleaned[str(k)] = v
+    canonical = json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:24]
+
+
+# Signature: `(conversation_id: str, source_harness: str, agent_role: str, db_path: Optional[Path], update_mcp_cursor: bool) -> None`
 def record_external_session(
     conversation_id: str,
     source_harness: str = "external",
     agent_role: str = EXTERNAL_AGENT_ROLE,
     db_path: Optional[Path] = None,
+    update_mcp_cursor: bool = False,
 ) -> None:
-    """Persist the active external harness conversation cursor so stdio MCP calls inherit real session provenance."""
+    """Persist the active external harness conversation cursor so stdio MCP calls inherit real session provenance.
+
+    Always refreshes `'active'` (used by standalone CLI fallbacks); updates `'active_mcp'` only when
+    `update_mcp_cursor=True` so a read-only `PreInvocation` in another tab never hijacks an in-flight MCP call.
+    """
     clean_conv = (conversation_id or "").strip()
     if not clean_conv:
         return
@@ -193,23 +234,138 @@ def record_external_session(
     clean_harness = re.sub(r"[^a-z0-9_-]+", "_", (source_harness or "external").strip().lower()) or "external"
     agent_id = f"external:{clean_harness}"
     eff_role = (agent_role or "").strip() or EXTERNAL_AGENT_ROLE
+    now = time.time()
+
+    keys_to_update = ("active", "active_mcp") if update_mcp_cursor else ("active",)
+    with _connect(db_path) as conn:
+        for adapter_key in keys_to_update:
+            conn.execute(
+                """
+                INSERT INTO external_adapter_sessions (
+                    adapter_key, conversation_id, source_harness, agent_id, agent_role, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(adapter_key) DO UPDATE SET
+                    conversation_id = excluded.conversation_id,
+                    source_harness = excluded.source_harness,
+                    agent_id = excluded.agent_id,
+                    agent_role = excluded.agent_role,
+                    updated_at = excluded.updated_at
+                """,
+                (adapter_key, clean_conv, clean_harness, agent_id, eff_role, now),
+            )
+
+
+# Signature: `(conversation_id: str, tool_name: str, tool_args: Optional[Dict[str, Any]], ...) -> None`
+def record_external_mcp_call_claim(
+    conversation_id: str,
+    tool_name: str,
+    tool_args: Optional[Dict[str, Any]] = None,
+    source_harness: str = "external",
+    agent_role: str = EXTERNAL_AGENT_ROLE,
+    db_path: Optional[Path] = None,
+) -> None:
+    """Enqueue a per-call provenance claim emitted by `PreToolUse` before a shared `FastMCP` worker runs."""
+    clean_conv = (conversation_id or "").strip()
+    clean_tool = (tool_name or "").strip().lower()
+    if not clean_conv or not clean_tool:
+        return
+
+    clean_harness = re.sub(r"[^a-z0-9_-]+", "_", (source_harness or "external").strip().lower()) or "external"
+    agent_id = f"external:{clean_harness}"
+    eff_role = (agent_role or "").strip() or EXTERNAL_AGENT_ROLE
+    args_hash = _canonical_mcp_args_sha256(tool_args)
+    now = time.time()
+    cutoff = now - MCP_CALL_CLAIM_TTL_SECONDS
 
     with _connect(db_path) as conn:
+        conn.execute("DELETE FROM external_mcp_call_claims WHERE created_at < ?", (cutoff,))
         conn.execute(
             """
-            INSERT INTO external_adapter_sessions (
-                adapter_key, conversation_id, source_harness, agent_id, agent_role, updated_at
+            INSERT INTO external_mcp_call_claims (
+                tool_name, args_sha256, conversation_id, source_harness, agent_id, agent_role, created_at
             )
-            VALUES ('active', ?, ?, ?, ?, ?)
-            ON CONFLICT(adapter_key) DO UPDATE SET
-                conversation_id = excluded.conversation_id,
-                source_harness = excluded.source_harness,
-                agent_id = excluded.agent_id,
-                agent_role = excluded.agent_role,
-                updated_at = excluded.updated_at
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (clean_conv, clean_harness, agent_id, eff_role, time.time()),
+            (clean_tool, args_hash, clean_conv, clean_harness, agent_id, eff_role, now),
         )
+        for adapter_key in ("active", "active_mcp"):
+            conn.execute(
+                """
+                INSERT INTO external_adapter_sessions (
+                    adapter_key, conversation_id, source_harness, agent_id, agent_role, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(adapter_key) DO UPDATE SET
+                    conversation_id = excluded.conversation_id,
+                    source_harness = excluded.source_harness,
+                    agent_id = excluded.agent_id,
+                    agent_role = excluded.agent_role,
+                    updated_at = excluded.updated_at
+                """,
+                (adapter_key, clean_conv, clean_harness, agent_id, eff_role, now),
+            )
+
+
+# Signature: `(tool_name: str, tool_args: Optional[Dict[str, Any]], db_path: Optional[Path], ttl_seconds: int) -> Optional[Dict[str, str]]`
+def claim_external_mcp_session(
+    tool_name: str,
+    tool_args: Optional[Dict[str, Any]] = None,
+    db_path: Optional[Path] = None,
+    ttl_seconds: int = ACTIVE_SESSION_TTL_SECONDS,
+) -> Optional[Dict[str, str]]:
+    """Pop the matching `PreToolUse` provenance claim for `(tool_name, tool_args)` or fall back to active cursor."""
+    target_db = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
+    if not target_db.exists():
+        return None
+
+    clean_tool = (tool_name or "").strip().lower()
+    args_hash = _canonical_mcp_args_sha256(tool_args)
+    cutoff = time.time() - MCP_CALL_CLAIM_TTL_SECONDS
+
+    matched: Optional[Dict[str, str]] = None
+    if clean_tool:
+        with _connect(target_db) as conn:
+            conn.execute("DELETE FROM external_mcp_call_claims WHERE created_at < ?", (cutoff,))
+            exact_row = conn.execute(
+                """
+                SELECT id, conversation_id, source_harness, agent_id, agent_role
+                FROM external_mcp_call_claims
+                WHERE tool_name = ? AND args_sha256 = ?
+                ORDER BY id ASC
+                LIMIT 1
+                """,
+                (clean_tool, args_hash),
+            ).fetchone()
+            chosen = exact_row
+            if chosen is None:
+                # Fallback when harness arg serialization differs slightly (e.g. default values injected by FastMCP):
+                # only claim if all pending claims for this tool belong to a single unambiguous conversation.
+                tool_rows = conn.execute(
+                    """
+                    SELECT id, conversation_id, source_harness, agent_id, agent_role
+                    FROM external_mcp_call_claims
+                    WHERE tool_name = ?
+                    ORDER BY id ASC
+                    """,
+                    (clean_tool,),
+                ).fetchall()
+                if len(tool_rows) == 1 or (
+                    tool_rows and len({str(r["conversation_id"]) for r in tool_rows}) == 1
+                ):
+                    chosen = tool_rows[0]
+            if chosen is not None:
+                conn.execute("DELETE FROM external_mcp_call_claims WHERE id = ?", (int(chosen["id"]),))
+                matched = {
+                    "conversation_id": str(chosen["conversation_id"]),
+                    "source_harness": str(chosen["source_harness"]),
+                    "agent_id": str(chosen["agent_id"]),
+                    "agent_role": str(chosen["agent_role"]),
+                }
+
+    if matched is not None:
+        return matched
+    return resolve_active_external_session(db_path=target_db, ttl_seconds=ttl_seconds)
 
 
 # Signature: `(db_path: Optional[Path], ttl_seconds: int) -> Optional[Dict[str, str]]`
@@ -217,31 +373,34 @@ def resolve_active_external_session(
     db_path: Optional[Path] = None,
     ttl_seconds: int = ACTIVE_SESSION_TTL_SECONDS,
 ) -> Optional[Dict[str, str]]:
-    """Return the active external session provenance if recorded within `ttl_seconds`, else `None`."""
+    """Return the active external session provenance (preferring `'active_mcp'` over `'active'`) if within TTL."""
     target_db = Path(db_path) if db_path is not None else DEFAULT_DB_PATH
     if not target_db.exists():
         return None
 
+    max_age = max(0, int(ttl_seconds))
+    now = time.time()
     with _connect(target_db) as conn:
-        row = conn.execute(
-            """
-            SELECT conversation_id, source_harness, agent_id, agent_role, updated_at
-            FROM external_adapter_sessions
-            WHERE adapter_key = 'active'
-            LIMIT 1
-            """
-        ).fetchone()
-        if row is None:
-            return None
-        age = time.time() - float(row["updated_at"])
-        if age > max(0, int(ttl_seconds)):
-            return None
-        return {
-            "conversation_id": str(row["conversation_id"]),
-            "source_harness": str(row["source_harness"]),
-            "agent_id": str(row["agent_id"]),
-            "agent_role": str(row["agent_role"]),
-        }
+        for adapter_key in ("active_mcp", "active"):
+            row = conn.execute(
+                """
+                SELECT conversation_id, source_harness, agent_id, agent_role, updated_at
+                FROM external_adapter_sessions
+                WHERE adapter_key = ?
+                LIMIT 1
+                """,
+                (adapter_key,),
+            ).fetchone()
+            if row is None:
+                continue
+            if (now - float(row["updated_at"])) <= max_age:
+                return {
+                    "conversation_id": str(row["conversation_id"]),
+                    "source_harness": str(row["source_harness"]),
+                    "agent_id": str(row["agent_id"]),
+                    "agent_role": str(row["agent_role"]),
+                }
+    return None
 
 
 # Signature: `(conn: sqlite3.Connection, vault_target: str) -> Optional[Dict[str, Any]]`
@@ -319,12 +478,81 @@ def _find_ancestor_section_instructions_stdlib(
     return ancestors
 
 
+# Signature: `(text: str, start_line: Optional[int], end_line: Optional[int], byte_offset: Optional[int], byte_limit: Optional[int]) -> Tuple[int, int, bool]`
+# Computes exact 1-indexed line bounds actually visible inside a host harness's line + UTF-8 byte window.
+def _compute_effective_line_bounds_for_bytes(
+    text: str,
+    start_line: Optional[int],
+    end_line: Optional[int],
+    byte_offset: Optional[int],
+    byte_limit: Optional[int],
+) -> Tuple[int, int, bool]:
+    """Return `(rec_start_line, rec_end_line, is_complete_file)` for a native line/byte-sliced read.
+
+    `(0, 0, True)` is returned ONLY when the caller received the complete file with zero truncation.
+    """
+    raw_lines = text.splitlines(keepends=True)
+    total_lines = len(raw_lines)
+    if total_lines == 0:
+        return 0, 0, True
+
+    s_1idx = max(1, int(start_line)) if start_line is not None else 1
+    e_1idx = min(total_lines, max(s_1idx, int(end_line))) if end_line is not None else total_lines
+    if s_1idx > total_lines:
+        return 0, 0, False
+
+    selected_lines = raw_lines[s_1idx - 1 : e_1idx]
+    total_bytes = len("".join(selected_lines).encode("utf-8"))
+
+    # Fast path: no ByteOffset and selected range fits inside byte_limit (or harness has no inline cap).
+    if byte_offset is None and (byte_limit is None or total_bytes <= byte_limit):
+        if s_1idx == 1 and e_1idx >= total_lines:
+            return 0, 0, True
+        return s_1idx, e_1idx, False
+
+    eff_offset = max(0, int(byte_offset or 0))
+    eff_limit = byte_limit if byte_limit is not None else ANTIGRAVITY_READ_BYTE_LIMIT
+    win_end = eff_offset + eff_limit
+    if eff_offset >= total_bytes:
+        return 0, 0, False
+
+    full_covered: List[int] = []
+    partial_covered: List[int] = []
+    pos = 0
+    for idx, line_str in enumerate(selected_lines):
+        line_len = len(line_str.encode("utf-8"))
+        line_start = pos
+        line_end = pos + line_len
+        pos = line_end
+        ln = s_1idx + idx
+        if line_start >= eff_offset and line_end <= win_end:
+            full_covered.append(ln)
+        if line_end > eff_offset and line_start < win_end:
+            partial_covered.append(ln)
+
+    chosen = full_covered if full_covered else partial_covered
+    if not chosen:
+        return 0, 0, False
+
+    is_complete = (
+        s_1idx == 1
+        and e_1idx >= total_lines
+        and eff_offset == 0
+        and win_end >= total_bytes
+    )
+    if is_complete:
+        return 0, 0, True
+    return chosen[0], chosen[-1], False
+
+
 # Signature: `(scope_id: str, raw_path: str, start_line: Optional[int], end_line: Optional[int], ...) -> bool`
 def record_external_read(
     scope_id: str,
     raw_path: str,
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
+    byte_offset: Optional[int] = None,
+    harness: str = "external",
     project_root: Path = PROJECT_ROOT,
     cwd: Optional[str] = None,
     db_path: Optional[Path] = None,
@@ -339,32 +567,38 @@ def record_external_read(
         return False
 
     rel_no_prefix = vault_rel[len("Vault/") :] if vault_rel.startswith("Vault/") else vault_rel
-    s_line = max(0, int(start_line)) if start_line is not None else 0
-    e_line = max(0, int(end_line)) if end_line is not None else 0
+    byte_limit = ANTIGRAVITY_READ_BYTE_LIMIT if (harness or "").strip().lower() == "antigravity" else None
     now = time.time()
 
     with _connect(db_path) as conn:
         text = _read_effective_vault_text(vault_rel, abs_path, conn)
         if text is not None:
-            digest = _digest_text(text)
-            conn.execute(
-                """
-                INSERT INTO external_seen_rules (
-                    scope_id, rel_path_lower, rel_path, start_line, end_line, content_digest, seen_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(scope_id, rel_path_lower, start_line, end_line, content_digest)
-                DO UPDATE SET
-                    rel_path = excluded.rel_path,
-                    seen_at = excluded.seen_at
-                """,
-                (clean_scope, rel_no_prefix.lower(), rel_no_prefix, s_line, e_line, digest, now),
+            rec_s_line, rec_e_line, is_complete_file = _compute_effective_line_bounds_for_bytes(
+                text,
+                start_line=start_line,
+                end_line=end_line,
+                byte_offset=byte_offset,
+                byte_limit=byte_limit,
             )
-            # If the agent explicitly read a full `Section Instructions.md`, suppress any pending injection for it.
+            digest = _digest_text(text)
+            if is_complete_file or (rec_s_line > 0 and rec_e_line > 0):
+                conn.execute(
+                    """
+                    INSERT INTO external_seen_rules (
+                        scope_id, rel_path_lower, rel_path, start_line, end_line, content_digest, seen_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(scope_id, rel_path_lower, start_line, end_line, content_digest)
+                    DO UPDATE SET
+                        rel_path = excluded.rel_path,
+                        seen_at = excluded.seen_at
+                    """,
+                    (clean_scope, rel_no_prefix.lower(), rel_no_prefix, rec_s_line, rec_e_line, digest, now),
+                )
+            # Suppress pending injection ONLY when the external agent received the complete `Section Instructions.md`.
             if (
                 Path(rel_no_prefix).name.lower() == SECTION_INSTRUCTIONS_FILENAME.lower()
-                and s_line == 0
-                and e_line == 0
+                and is_complete_file
             ):
                 conn.execute(
                     """
@@ -583,11 +817,13 @@ def clear_external_seen_reads(
         )
 
 
-# Signature: `(raw_path: str, start_line: Optional[int], end_line: Optional[int], ...) -> Optional[str]`
+# Signature: `(raw_path: str, start_line: Optional[int], end_line: Optional[int], byte_offset: Optional[int], harness: str, ...) -> Optional[str]`
 def build_pending_read_overlay(
     raw_path: str,
     start_line: Optional[int] = None,
     end_line: Optional[int] = None,
+    byte_offset: Optional[int] = None,
+    harness: str = "external",
     project_root: Path = PROJECT_ROOT,
     cwd: Optional[str] = None,
     db_path: Optional[Path] = None,
@@ -649,6 +885,29 @@ def build_pending_read_overlay(
         return f"{banner}\nShowing lines {s_1idx}-{e_1idx} of {total_lines} (requested range past EOF)\n"
 
     numbered = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(s_1idx, e_1idx + 1))
+    encoded = numbered.encode("utf-8")
+    total_b = len(encoded)
+    should_paginate = byte_offset is not None or (
+        (harness or "").strip().lower() == "antigravity" and total_b > ANTIGRAVITY_READ_BYTE_LIMIT
+    )
+    if should_paginate:
+        eff_offset = max(0, int(byte_offset or 0))
+        if eff_offset >= total_b:
+            return (
+                f"{banner}\nPartial staged read (lines {s_1idx}-{e_1idx} of {total_lines}). "
+                f"ByteOffset={eff_offset} is past end ({total_b} bytes).\n"
+            )
+        end_b = min(total_b, eff_offset + ANTIGRAVITY_READ_BYTE_LIMIT)
+        # Back up across UTF-8 continuation bytes (`10xxxxxx`) so multibyte characters never split mid-codepoint.
+        while end_b < total_b and end_b > eff_offset and (encoded[end_b] & 0xC0) == 0x80:
+            end_b -= 1
+        chunk_text = encoded[eff_offset:end_b].decode("utf-8", errors="ignore")
+        if eff_offset > 0 or end_b < total_b:
+            cont_hint = f"; call again with ByteOffset={end_b} to continue." if end_b < total_b else "."
+            return (
+                f"{banner}\nPartial staged read (lines {s_1idx}-{e_1idx} of {total_lines}). "
+                f"Showing bytes {eff_offset}-{end_b} of {total_b}{cont_hint}\n{chunk_text}"
+            )
     return f"{banner}\nShowing lines {s_1idx}-{e_1idx} of {total_lines}\n{numbered}"
 
 

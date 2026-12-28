@@ -17,8 +17,9 @@ from collections import defaultdict
 # LangGraph's `ContextThreadPoolExecutor` (`ToolNode`) while keeping parallel subagent branches isolated.
 from contextvars import ContextVar, Token
 from pathlib import Path
-from datetime import datetime
-from typing import List, Dict, Any, Optional, Sequence
+from datetime import datetime, timezone
+import time
+from typing import List, Dict, Any, Optional, Sequence, Tuple
 
 from nexus.core.trace import resolve_thread_run_id
 
@@ -201,10 +202,11 @@ def init_db():
                 destination_file TEXT,
                 run_id TEXT,
                 source_file TEXT,
-                source_sha256 TEXT
+                source_sha256 TEXT,
+                contributors_json TEXT
             )
         ''')
-        # Idempotent schema migration: add provenance, destination_file, rejection_reason, resolved_at, run_id, and archive source columns
+        # Idempotent schema migration: add provenance, destination_file, rejection_reason, resolved_at, run_id, archive source, and contributor ledger columns
         cursor.execute("PRAGMA table_info(transactions)")
         existing_cols = {row["name"] for row in cursor.fetchall()}
         for col_name, col_type in (
@@ -218,6 +220,7 @@ def init_db():
             ("run_id", "TEXT"),
             ("source_file", "TEXT"),
             ("source_sha256", "TEXT"),
+            ("contributors_json", "TEXT"),
         ):
             if col_name not in existing_cols:
                 cursor.execute(f"ALTER TABLE transactions ADD COLUMN {col_name} {col_type}")
@@ -335,7 +338,7 @@ def get_pending_for_file(target_file: str) -> Optional[Dict[str, Any]]:
                 (f"%/{basename}", f"%/{basename}"),
             )
             row = cursor.fetchone()
-        return dict(row) if row else None
+        return _enrich_transaction_dict(row) if row else None
 
 
 def _merge_reasoning(existing_reasoning: Optional[str], new_reasoning: Optional[str]) -> str:
@@ -351,6 +354,127 @@ def _merge_reasoning(existing_reasoning: Optional[str], new_reasoning: Optional[
     if not new_r.startswith("• "):
         new_r = f"• {new_r}"
     return f"{old_r}\n{new_r}"
+
+
+# Signature: `(conversation_id: Optional[str], thread_id: Optional[str]) -> Optional[str]`
+# Extracts the owning root conversation ID from either `conversation_id` or a `<conv>:<subagent>` `thread_id`.
+def _resolve_root_conv_from_pair(
+    conversation_id: Optional[str],
+    thread_id: Optional[str],
+) -> Optional[str]:
+    """Resolve the canonical root conversation ID from `(conversation_id, thread_id)`."""
+    raw_conv = (conversation_id or "").strip()
+    if raw_conv:
+        return raw_conv
+    # Subagent threads use `<conv_id>:subagent-<n>`; split on `:` to recover the parent conversation ID.
+    raw_thread = (thread_id or "").strip()
+    if raw_thread:
+        return raw_thread.split(":", 1)[0].strip() or None
+    return None
+
+
+# Signature: `(tx: Dict[str, Any]) -> List[Dict[str, Any]]`
+# Parses `contributors_json` chronologically, synthesizing a 1-element fallback from legacy/single-row columns.
+def _parse_contributors(tx: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Return ordered contributor records for `tx` (falling back to top-level provenance columns)."""
+    raw_json = tx.get("contributors_json")
+    parsed: List[Dict[str, Any]] = []
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            loaded = json.loads(raw_json)
+            if isinstance(loaded, list):
+                parsed = [dict(item) for item in loaded if isinstance(item, dict)]
+        except json.JSONDecodeError:
+            parsed = []
+
+    if parsed:
+        return parsed
+
+    return [
+        {
+            "conversation_id": _resolve_root_conv_from_pair(tx.get("conversation_id"), tx.get("thread_id")),
+            "thread_id": tx.get("thread_id"),
+            "agent_id": tx.get("agent_id"),
+            "agent_role": tx.get("agent_role") or tx.get("agent_name"),
+            "agent_name": tx.get("agent_name"),
+            "run_id": tx.get("run_id"),
+            "action_type": tx.get("action_type"),
+            "destination_file": tx.get("destination_file"),
+            "reasoning": tx.get("reasoning"),
+            "base_content": tx.get("original_content"),
+            "proposed_content": tx.get("proposed_content"),
+            "source_file": tx.get("source_file"),
+            "source_sha256": tx.get("source_sha256"),
+            "created_at": tx.get("created_at"),
+        }
+    ]
+
+
+# Signature: `(tx: Dict[str, Any]) -> List[str]` returns ordered, deduplicated contributing root conversation IDs.
+def _extract_contributor_conversation_ids(tx: Dict[str, Any]) -> List[str]:
+    """Return deduplicated root `conversation_id`s across all contributors on `tx` (oldest -> newest)."""
+    ordered: List[str] = []
+    for entry in _parse_contributors(tx):
+        root_conv = _resolve_root_conv_from_pair(entry.get("conversation_id"), entry.get("thread_id"))
+        if root_conv and root_conv not in ordered:
+            ordered.append(root_conv)
+    top_conv = _resolve_root_conv_from_pair(tx.get("conversation_id"), tx.get("thread_id"))
+    if top_conv and top_conv not in ordered:
+        ordered.append(top_conv)
+    return ordered
+
+
+# Signature: `(row: Any) -> Dict[str, Any]` converts a SQLite row to a dict enriched with `contributor_conversation_ids`.
+def _enrich_transaction_dict(row: Any) -> Dict[str, Any]:
+    """Materialize a `transactions` row dict with derived `contributor_conversation_ids`."""
+    data = dict(row)
+    data["contributor_conversation_ids"] = _extract_contributor_conversation_ids(data)
+    return data
+
+
+# Signature: `(raw_json: Optional[str], fallback_tx: Optional[Dict[str, Any]] = None) -> Optional[str]`
+# Strips multi-KB `base_content`/`proposed_content` snapshots once a ticket leaves `'pending'` while retaining lineage.
+def _compact_contributors_for_resolved(
+    raw_json: Optional[str],
+    fallback_tx: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    """Compact `contributors_json` for resolved rows, keeping contributor IDs/metadata for rollback fan-out."""
+    entries: List[Dict[str, Any]] = []
+    if isinstance(raw_json, str) and raw_json.strip():
+        try:
+            loaded = json.loads(raw_json)
+            if isinstance(loaded, list):
+                entries = [dict(item) for item in loaded if isinstance(item, dict)]
+        except json.JSONDecodeError:
+            entries = []
+    if not entries and fallback_tx is not None:
+        entries = _parse_contributors(fallback_tx)
+    if not entries:
+        return None
+
+    compacted: List[Dict[str, Any]] = []
+    for item in entries:
+        slim = {k: v for k, v in item.items() if k not in ("base_content", "proposed_content")}
+        compacted.append(slim)
+    return json.dumps(compacted, ensure_ascii=False)
+
+
+# Signature: `(raw_json: Optional[str], fallback_tx: Dict[str, Any]) -> str`
+# Marks all contributors `rebased=True` and strips stale pre-rebase text snapshots so outcome fan-out survives.
+def _mark_contributors_rebased(
+    raw_json: Optional[str],
+    fallback_tx: Dict[str, Any],
+) -> str:
+    """Flag contributor entries as rebased so future cancellation knows a disk rebase intervened."""
+    source_tx = dict(fallback_tx)
+    if raw_json is not None:
+        source_tx["contributors_json"] = raw_json
+    marked: List[Dict[str, Any]] = []
+    for item in _parse_contributors(source_tx):
+        slim = {k: v for k, v in item.items() if k not in ("base_content", "proposed_content")}
+        slim["rebased"] = True
+        marked.append(slim)
+    return json.dumps(marked, ensure_ascii=False)
 
 
 def add_transaction(
@@ -403,6 +527,8 @@ def add_transaction(
     norm_dest = _normalize_target_file(destination_file) if destination_file else None
     clean_source = (source_file or "").strip().replace("\\", "/") or None
     clean_source_sha = (source_sha256 or "").strip().lower() or None
+    root_conv_id = _resolve_root_conv_from_pair(eff_convo_id, eff_thread_id)
+    now_utc_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     with get_file_mutation_lock(norm_target):
         with get_db_connection() as conn:
             cursor = conn.cursor()
@@ -422,9 +548,15 @@ def add_transaction(
                 newest = existing_rows[-1]
                 tx_id = int(newest["id"])
 
-                # Explicit move, delete, or binary archive takes precedence; otherwise preserve earliest pending 'create'
+                # Preserve pending `move` when a subsequent `modify` edits the moved note; explicit move/delete/archive take precedence.
+                prior_is_move = (
+                    newest.get("action_type") in ("move", "move_file")
+                    or oldest.get("action_type") in ("move", "move_file")
+                )
                 if action_type in ("delete", "delete_file", "move", "move_file", "archive_asset"):
                     baseline_action = action_type
+                elif prior_is_move and action_type == "modify":
+                    baseline_action = "move"
                 elif oldest["action_type"] == "create":
                     baseline_action = "create"
                 else:
@@ -440,10 +572,61 @@ def add_transaction(
                 merged_thread_id = eff_thread_id or newest.get("thread_id") or oldest.get("thread_id")
                 merged_agent_id = eff_agent_id or newest.get("agent_id") or oldest.get("agent_id")
                 merged_agent_role = eff_agent_role or newest.get("agent_role") or oldest.get("agent_role")
-                merged_dest = norm_dest or newest.get("destination_file")
+                # Keep destination_file strictly on `move` cards so stacked deletes/modifies never retain a stale destination.
+                if baseline_action in ("move", "move_file"):
+                    merged_dest = norm_dest or newest.get("destination_file") or oldest.get("destination_file")
+                else:
+                    merged_dest = None
                 merged_run_id = eff_run_id or newest.get("run_id") or oldest.get("run_id")
                 merged_source = clean_source or newest.get("source_file") or oldest.get("source_file")
                 merged_source_sha = clean_source_sha or newest.get("source_sha256") or oldest.get("source_sha256")
+
+                # Collect prior contributors chronologically across all existing pending rows so none are ever dropped.
+                contributors: List[Dict[str, Any]] = []
+                for row in existing_rows:
+                    contributors.extend(_parse_contributors(row))
+                step_base = newest.get("proposed_content")
+                if (
+                    contributors
+                    and root_conv_id
+                    and _resolve_root_conv_from_pair(
+                        contributors[-1].get("conversation_id"), contributors[-1].get("thread_id")
+                    ) == root_conv_id
+                    and (contributors[-1].get("run_id") or None) == (eff_run_id or None)
+                    and not contributors[-1].get("rebased")
+                ):
+                    # Coalesce consecutive edits from the same conversation+run into one contributor step.
+                    contributors[-1]["proposed_content"] = proposed_content
+                    contributors[-1]["reasoning"] = _merge_reasoning(contributors[-1].get("reasoning"), reasoning)
+                    contributors[-1]["action_type"] = action_type
+                    contributors[-1]["destination_file"] = merged_dest
+                    contributors[-1]["thread_id"] = eff_thread_id or contributors[-1].get("thread_id")
+                    contributors[-1]["agent_id"] = eff_agent_id or contributors[-1].get("agent_id")
+                    contributors[-1]["agent_role"] = eff_agent_role or contributors[-1].get("agent_role")
+                    contributors[-1]["agent_name"] = eff_agent_name or contributors[-1].get("agent_name")
+                    contributors[-1]["source_file"] = clean_source or contributors[-1].get("source_file")
+                    contributors[-1]["source_sha256"] = clean_source_sha or contributors[-1].get("source_sha256")
+                    contributors[-1]["created_at"] = now_utc_str
+                else:
+                    contributors.append(
+                        {
+                            "conversation_id": root_conv_id,
+                            "thread_id": eff_thread_id,
+                            "agent_id": eff_agent_id,
+                            "agent_role": eff_agent_role,
+                            "agent_name": eff_agent_name,
+                            "run_id": eff_run_id,
+                            "action_type": action_type,
+                            "destination_file": merged_dest,
+                            "reasoning": reasoning,
+                            "base_content": step_base,
+                            "proposed_content": proposed_content,
+                            "source_file": clean_source,
+                            "source_sha256": clean_source_sha,
+                            "created_at": now_utc_str,
+                        }
+                    )
+                contributors_json = json.dumps(contributors, ensure_ascii=False)
 
                 cursor.execute(
                     '''
@@ -462,6 +645,7 @@ def add_transaction(
                         run_id = ?,
                         source_file = ?,
                         source_sha256 = ?,
+                        contributors_json = ?,
                         created_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     ''',
@@ -480,6 +664,7 @@ def add_transaction(
                         merged_run_id,
                         merged_source,
                         merged_source_sha,
+                        contributors_json,
                         tx_id,
                     ),
                 )
@@ -495,12 +680,35 @@ def add_transaction(
                 conn.commit()
                 return tx_id
 
+            initial_contributors = json.dumps(
+                [
+                    {
+                        "conversation_id": root_conv_id,
+                        "thread_id": eff_thread_id,
+                        "agent_id": eff_agent_id,
+                        "agent_role": eff_agent_role,
+                        "agent_name": eff_agent_name,
+                        "run_id": eff_run_id,
+                        "action_type": action_type,
+                        "destination_file": norm_dest,
+                        "reasoning": reasoning,
+                        "base_content": original_content,
+                        "proposed_content": proposed_content,
+                        "source_file": clean_source,
+                        "source_sha256": clean_source_sha,
+                        "created_at": now_utc_str,
+                    }
+                ],
+                ensure_ascii=False,
+            )
+
             cursor.execute(
                 '''
                 INSERT INTO transactions
                 (agent_name, action_type, target_file, original_content, proposed_content, reasoning, status,
-                 conversation_id, thread_id, agent_id, agent_role, destination_file, run_id, source_file, source_sha256)
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?)
+                 conversation_id, thread_id, agent_id, agent_role, destination_file, run_id, source_file, source_sha256,
+                 contributors_json)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''',
                 (
                     eff_agent_name,
@@ -517,6 +725,7 @@ def add_transaction(
                     eff_run_id,
                     clean_source,
                     clean_source_sha,
+                    initial_contributors,
                 ),
             )
             tx_id = cursor.lastrowid
@@ -531,13 +740,13 @@ def get_pending_transactions() -> List[Dict[str, Any]]:
         rows = conn.execute(
             "SELECT * FROM transactions WHERE status = 'pending' ORDER BY created_at ASC, id ASC"
         ).fetchall()
-        return [dict(row) for row in rows]
+        return [_enrich_transaction_dict(row) for row in rows]
 
 
 def get_transaction(tx_id: int) -> Optional[Dict[str, Any]]:
     with get_db_connection() as conn:
         row = conn.execute('SELECT * FROM transactions WHERE id = ?', (tx_id,)).fetchone()
-        return dict(row) if row else None
+        return _enrich_transaction_dict(row) if row else None
 
 
 def update_transaction_status(tx_id: int, status: str):
@@ -552,14 +761,7 @@ def update_transaction_status(tx_id: int, status: str):
 # Signature: `(tx: Dict[str, Any]) -> Optional[str]` extracts the parent conversation UUID from a transaction row.
 def _resolve_root_conversation_id(tx: Dict[str, Any]) -> Optional[str]:
     """Resolve the owning root conversation ID so subagent tickets route notices back to the parent chat."""
-    raw_conv = (tx.get("conversation_id") or "").strip()
-    if raw_conv:
-        return raw_conv
-    # Subagent threads use `<conv_id>:subagent-<n>`; split on `:` to recover the parent conversation ID.
-    raw_thread = (tx.get("thread_id") or "").strip()
-    if raw_thread:
-        return raw_thread.split(":", 1)[0] or None
-    return None
+    return _resolve_root_conv_from_pair(tx.get("conversation_id"), tx.get("thread_id"))
 
 
 # Signature: `(tx: Dict[str, Any], outcome: str, *, detail: Optional[str] = None, forced: bool = False, conn: Optional[sqlite3.Connection] = None) -> int`
@@ -572,74 +774,108 @@ def record_hitl_outcome(
     forced: bool = False,
     conn: Optional[sqlite3.Connection] = None,
 ) -> int:
-    """Append an HITL lifecycle outcome row (`approved`, `rejected`, `rolled_back`, `rebased`, `stale_base`, `rebase_conflict`).
+    """Append HITL lifecycle outcome row(s) (`approved`, `rejected`, `rolled_back`, `rebased`, `stale_base`, `rebase_conflict`).
 
-    When `conn` is supplied, inserts inside the caller's open SQLite transaction without committing or closing
-    so commit/rollback state transitions and outcome logging remain atomic and deadlock-free.
+    Fans out one row per distinct contributing root `conversation_id` so every conversation that stacked
+    edits onto a shared pending card receives its outcome notice. When `conn` is supplied, inserts inside
+    the caller's open SQLite transaction without committing or closing.
     """
     tx_id = int(tx["tx_id"] if "tx_id" in tx and "id" not in tx else tx["id"])
     action_type = str(tx.get("action_type") or "modify")
     target_file = str(tx.get("target_file") or "")
     dest_file = tx.get("destination_file")
-    conv_id = _resolve_root_conversation_id(tx)
-    thread_id = tx.get("thread_id")
-    agent_id = tx.get("agent_id")
-    agent_role = tx.get("agent_role") or tx.get("agent_name")
-    run_id = tx.get("run_id")
     clean_detail = (detail or "").strip() or None
     forced_int = 1 if forced else 0
 
-    def _insert(active_conn: sqlite3.Connection) -> int:
+    # Group contributors by root conversation ID (preserving first-seen order; refreshing metadata with latest entry per conv).
+    recipients_by_conv: Dict[str, Dict[str, Optional[str]]] = {}
+    for entry in _parse_contributors(tx):
+        entry_root = _resolve_root_conv_from_pair(entry.get("conversation_id"), entry.get("thread_id"))
+        if not entry_root:
+            continue
+        recipients_by_conv[entry_root] = {
+            "conversation_id": entry_root,
+            "thread_id": entry.get("thread_id") or tx.get("thread_id"),
+            "agent_id": entry.get("agent_id") or tx.get("agent_id"),
+            "agent_role": entry.get("agent_role") or entry.get("agent_name") or tx.get("agent_role") or tx.get("agent_name"),
+            "run_id": entry.get("run_id") or tx.get("run_id"),
+        }
+
+    recipients: List[Dict[str, Optional[str]]] = list(recipients_by_conv.values())
+    if not recipients:
+        # Preserve single-row fallback for CLI/test tickets without any root conversation ID.
+        recipients = [
+            {
+                "conversation_id": None,
+                "thread_id": tx.get("thread_id"),
+                "agent_id": tx.get("agent_id"),
+                "agent_role": tx.get("agent_role") or tx.get("agent_name"),
+                "run_id": tx.get("run_id"),
+            }
+        ]
+
+    if len(recipients) > 1:
+        co_note = f"(co-staged across {len(recipients)} conversations)"
+        if not clean_detail:
+            clean_detail = co_note
+        elif co_note not in clean_detail:
+            clean_detail = f"{clean_detail} {co_note}"
+
+    def _insert_all(active_conn: sqlite3.Connection) -> int:
         cur = active_conn.cursor()
-        cur.execute(
-            '''
-            INSERT INTO hitl_outcomes (
-                tx_id, outcome, action_type, target_file, destination_file,
-                conversation_id, thread_id, agent_id, agent_role, run_id, detail, forced
+        last_id = 0
+        for rec in recipients:
+            cur.execute(
+                '''
+                INSERT INTO hitl_outcomes (
+                    tx_id, outcome, action_type, target_file, destination_file,
+                    conversation_id, thread_id, agent_id, agent_role, run_id, detail, forced
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''',
+                (
+                    tx_id,
+                    outcome,
+                    action_type,
+                    target_file,
+                    dest_file,
+                    rec["conversation_id"],
+                    rec["thread_id"],
+                    rec["agent_id"],
+                    rec["agent_role"],
+                    rec["run_id"],
+                    clean_detail,
+                    forced_int,
+                ),
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ''',
-            (
-                tx_id,
-                outcome,
-                action_type,
-                target_file,
-                dest_file,
-                conv_id,
-                thread_id,
-                agent_id,
-                agent_role,
-                run_id,
-                clean_detail,
-                forced_int,
-            ),
-        )
-        return int(cur.lastrowid)
+            last_id = int(cur.lastrowid)
+        return last_id
 
     if conn is not None:
-        return _insert(conn)
+        return _insert_all(conn)
 
     with get_db_connection() as local_conn:
-        row_id = _insert(local_conn)
+        row_id = _insert_all(local_conn)
         local_conn.commit()
         return row_id
 
 
 # Signature: `(tx_id: int, reason: Optional[str] = None) -> Dict[str, Any]` atomically rejects a pending card and logs the outcome.
 def reject_transaction(tx_id: int, reason: Optional[str] = None) -> Dict[str, Any]:
-    """Mark a pending transaction `'rejected'`, save optional `rejection_reason`, and queue an HITL outcome notice."""
+    """Mark a pending transaction `'rejected'`, save optional `rejection_reason`, and queue HITL outcome notice(s)."""
     tx = _require_pending(tx_id)
     clean_reason = (reason or "").strip() or None
+    compacted = _compact_contributors_for_resolved(tx.get("contributors_json"), tx)
 
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
             '''
             UPDATE transactions
-            SET status = 'rejected', rejection_reason = ?, resolved_at = CURRENT_TIMESTAMP
+            SET status = 'rejected', rejection_reason = ?, resolved_at = CURRENT_TIMESTAMP, contributors_json = ?
             WHERE id = ?
             ''',
-            (clean_reason, tx_id),
+            (clean_reason, compacted, tx_id),
         )
         record_hitl_outcome(tx, "rejected", detail=clean_reason, conn=conn)
         conn.commit()
@@ -778,43 +1014,240 @@ def format_hitl_outcomes_notice(outcomes: Sequence[Dict[str, Any]], *, max_items
     return "\n".join(lines)
 
 
+# Signature: `(tx_dict: Dict[str, Any], kept: List[Dict[str, Any]]) -> Optional[Tuple[str, List[Dict[str, Any]]]]`
+# Replays surviving contributor steps onto `original_content`, using 3-way merge when an earlier contributor was removed.
+def _try_unstack_kept_contributors(
+    tx_dict: Dict[str, Any],
+    kept: List[Dict[str, Any]],
+) -> Optional[Tuple[str, List[Dict[str, Any]]]]:
+    """Attempt lossless removal of cancelled contributor hunk(s) from a shared pending card."""
+    if tx_dict.get("action_type") in ("delete", "delete_file", "archive_asset"):
+        return None
+
+    all_entries = _parse_contributors(tx_dict)
+    if any(bool(item.get("rebased")) for item in all_entries):
+        return None
+
+    current: Optional[str] = tx_dict.get("original_content")
+    updated_kept: List[Dict[str, Any]] = []
+
+    for idx, entry in enumerate(kept):
+        e_base = entry.get("base_content")
+        e_prop = entry.get("proposed_content")
+        if e_prop is None:
+            return None
+
+        if current is None:
+            # Creating a brand-new note is only reconstructable when the surviving entry itself started from `None`.
+            if idx == 0 and e_base is None:
+                new_prop = str(e_prop)
+            else:
+                return None
+        elif e_base is not None and _content_matches(current, str(e_base)):
+            # Exact chain: covers trailing contributor cancellation with zero merge overhead.
+            new_prop = str(e_prop)
+        elif e_base is not None:
+            # Non-adjacent chain: subtract earlier contributor's diff via conservative diff3 merge.
+            merged = three_way_merge(
+                _normalize_eol(str(e_base)),
+                _normalize_eol(current),
+                _normalize_eol(str(e_prop)),
+            )
+            if merged is None:
+                return None
+            new_prop = merged
+        else:
+            return None
+
+        rebuilt_entry = dict(entry)
+        rebuilt_entry["base_content"] = current
+        rebuilt_entry["proposed_content"] = new_prop
+        updated_kept.append(rebuilt_entry)
+        current = new_prop
+
+    if current is None:
+        return None
+    return current, updated_kept
+
+
 def cancel_pending_transactions_for_conversation(conversation_id: str) -> List[int]:
-    """Cancels all staged pending transactions for a conversation thread (including its `:subagent-*` children).
-    
-    Used by Stop & Revert and conversation deletion to guarantee that no unapproved file mutations
-    (edits, creations, moves, or deletions) remain in the HITL review queue.
-    
-    Parameters:
-      conversation_id: Unique UUID of the active conversation thread.
-      
-    Returns:
-      List of transaction IDs whose status was transitioned from 'pending' to 'cancelled'.
+    """Cancels or surgically unstacks staged pending transactions for a conversation (including `:subagent-*` children).
+
+    For tickets solely owned by `conversation_id`, transitions `status` to `'cancelled'`.
+    For shared multi-conversation tickets, attempts to reconstruct the surviving contributors' edits cleanly
+    (falling back to cancelling + notifying surviving contributors if edits overlap or cannot be unstacked).
     """
     clean_conv = (conversation_id or "").strip()
     if not clean_conv:
         return []
 
     subagent_prefix = f"{clean_conv}:%"
+    like_conv = f"%{clean_conv}%"
     with get_db_connection() as conn:
-        cursor = conn.cursor()
-        # Match direct conversation_id, exact thread_id, or child subagent thread_id (`<conv_id>:subagent-*`).
-        cursor.execute(
+        candidates = conn.execute(
             """
-            SELECT id FROM transactions
-            WHERE (conversation_id = ? OR thread_id = ? OR thread_id LIKE ?) AND status = 'pending'
+            SELECT id, target_file FROM transactions
+            WHERE status = 'pending' AND (
+                conversation_id = ?
+                OR thread_id = ?
+                OR thread_id LIKE ?
+                OR contributors_json LIKE ?
+            )
             ORDER BY id ASC
             """,
-            (clean_conv, clean_conv, subagent_prefix),
+            (clean_conv, clean_conv, subagent_prefix, like_conv),
+        ).fetchall()
+
+    cancelled_ids: List[int] = []
+    for cand in candidates:
+        cand_id = int(cand["id"])
+        cand_target = str(cand["target_file"])
+        with get_file_mutation_lock(cand_target):
+            with get_db_connection() as conn:
+                row = conn.execute(
+                    "SELECT * FROM transactions WHERE id = ? AND status = 'pending'",
+                    (cand_id,),
+                ).fetchone()
+                if row is None:
+                    continue
+                tx_dict = dict(row)
+                contributors = _parse_contributors(tx_dict)
+                kept: List[Dict[str, Any]] = []
+                removed: List[Dict[str, Any]] = []
+                for entry in contributors:
+                    entry_root = _resolve_root_conv_from_pair(entry.get("conversation_id"), entry.get("thread_id"))
+                    if entry_root == clean_conv:
+                        removed.append(entry)
+                    else:
+                        kept.append(entry)
+
+                # Guard against `LIKE '%conv%'` substring false positives.
+                if not removed:
+                    continue
+
+                if not kept:
+                    compacted = _compact_contributors_for_resolved(tx_dict.get("contributors_json"), tx_dict)
+                    conn.execute(
+                        "UPDATE transactions SET status = 'cancelled', resolved_at = CURRENT_TIMESTAMP, contributors_json = ? WHERE id = ?",
+                        (compacted, cand_id),
+                    )
+                    conn.commit()
+                    cancelled_ids.append(cand_id)
+                    continue
+
+                unstacked = _try_unstack_kept_contributors(tx_dict, kept)
+                if unstacked is not None:
+                    rebuilt_content, updated_kept = unstacked
+                    kept_is_move = any(c.get("action_type") in ("move", "move_file") for c in updated_kept)
+                    if kept_is_move:
+                        rebuilt_action = "move"
+                    elif tx_dict.get("original_content") is None:
+                        rebuilt_action = "create"
+                    else:
+                        rebuilt_action = str(updated_kept[-1].get("action_type") or "modify")
+
+                    if rebuilt_action in ("move", "move_file"):
+                        rebuilt_dest = next(
+                            (c.get("destination_file") for c in reversed(updated_kept) if c.get("destination_file")),
+                            tx_dict.get("destination_file"),
+                        )
+                    else:
+                        rebuilt_dest = None
+
+                    rebuilt_reasoning = ""
+                    for entry in updated_kept:
+                        rebuilt_reasoning = _merge_reasoning(rebuilt_reasoning, entry.get("reasoning"))
+
+                    last_kept = updated_kept[-1]
+                    conn.execute(
+                        """
+                        UPDATE transactions
+                        SET agent_name = ?,
+                            action_type = ?,
+                            proposed_content = ?,
+                            reasoning = ?,
+                            conversation_id = ?,
+                            thread_id = ?,
+                            agent_id = ?,
+                            agent_role = ?,
+                            destination_file = ?,
+                            run_id = ?,
+                            contributors_json = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            last_kept.get("agent_name") or last_kept.get("agent_role") or tx_dict.get("agent_name"),
+                            rebuilt_action,
+                            rebuilt_content,
+                            rebuilt_reasoning,
+                            last_kept.get("conversation_id"),
+                            last_kept.get("thread_id"),
+                            last_kept.get("agent_id"),
+                            last_kept.get("agent_role"),
+                            rebuilt_dest,
+                            last_kept.get("run_id"),
+                            json.dumps(updated_kept, ensure_ascii=False),
+                            cand_id,
+                        ),
+                    )
+                    conn.commit()
+                    continue
+
+                # Overlapping or non-unstackable shared card: cancel cleanly and notify surviving sibling conversation(s).
+                compacted = _compact_contributors_for_resolved(tx_dict.get("contributors_json"), tx_dict)
+                conn.execute(
+                    "UPDATE transactions SET status = 'cancelled', resolved_at = CURRENT_TIMESTAMP, contributors_json = ? WHERE id = ?",
+                    (compacted, cand_id),
+                )
+                notify_tx = dict(tx_dict)
+                notify_tx["contributors_json"] = json.dumps(kept, ensure_ascii=False)
+                notify_tx["conversation_id"] = kept[-1].get("conversation_id")
+                record_hitl_outcome(
+                    notify_tx,
+                    "rejected",
+                    detail=(
+                        f"Cancelled because sibling conversation {clean_conv[:8]}… reverted overlapping staged "
+                        f"edits on this file; re-stage your changes if still needed."
+                    ),
+                    conn=conn,
+                )
+                conn.commit()
+                cancelled_ids.append(cand_id)
+
+    return cancelled_ids
+
+
+# Signature: `(tx_id: int, caller_conversation_id: Optional[str] = None) -> None`
+# Cancels an uncommitted staged `create` and notifies any other co-contributing conversations.
+def discard_pending_creation(tx_id: int, caller_conversation_id: Optional[str] = None) -> None:
+    """Discard a pending uncommitted `create` transaction cleanly as `'cancelled'` with outcome notices for siblings."""
+    caller_root = _resolve_root_conv_from_pair(caller_conversation_id, None)
+    with get_db_connection() as conn:
+        row = conn.execute("SELECT * FROM transactions WHERE id = ? AND status = 'pending'", (tx_id,)).fetchone()
+        if row is None:
+            return
+        tx_dict = dict(row)
+        compacted = _compact_contributors_for_resolved(tx_dict.get("contributors_json"), tx_dict)
+        conn.execute(
+            "UPDATE transactions SET status = 'cancelled', resolved_at = CURRENT_TIMESTAMP, contributors_json = ? WHERE id = ?",
+            (compacted, tx_id),
         )
-        tx_ids = [row["id"] for row in cursor.fetchall()]
-        if tx_ids:
-            placeholders = ",".join("?" for _ in tx_ids)
-            cursor.execute(
-                f"UPDATE transactions SET status = 'cancelled', resolved_at = CURRENT_TIMESTAMP WHERE id IN ({placeholders})",
-                tx_ids,
+        other_contributors = [
+            entry
+            for entry in _parse_contributors(tx_dict)
+            if (r := _resolve_root_conv_from_pair(entry.get("conversation_id"), entry.get("thread_id"))) and r != caller_root
+        ]
+        if other_contributors:
+            notify_tx = dict(tx_dict)
+            notify_tx["contributors_json"] = json.dumps(other_contributors, ensure_ascii=False)
+            notify_tx["conversation_id"] = other_contributors[-1].get("conversation_id")
+            record_hitl_outcome(
+                notify_tx,
+                "rejected",
+                detail="Pending staged file creation was discarded before approval.",
+                conn=conn,
             )
-            conn.commit()
-        return tx_ids
+        conn.commit()
 
 
 def cleanup_hitl_for_conversation(conversation_id: str) -> Dict[str, int]:
@@ -866,12 +1299,25 @@ def prune_hitl_history(
             "deleted_outcomes": 0,
             "deleted_revisions": 0,
             "deleted_transactions": 0,
+            "deleted_adapter_rows": 0,
             "dry_run": bool(dry_run),
         }
 
     # SQLite `datetime('now', '-N days')` matches `CURRENT_TIMESTAMP` UTC `'YYYY-MM-DD HH:MM:SS'` strings lexicographically.
     modifier = f"-{days} days"
+    cutoff_epoch = time.time() - (days * 86400.0)
+    claims_cutoff_epoch = time.time() - 60.0
+    del_adapter = 0
     with get_db_connection() as conn:
+        existing_tables = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        adapter_specs = (
+            ("external_seen_rules", "seen_at", cutoff_epoch),
+            ("external_section_injections", "queued_at", cutoff_epoch),
+            ("external_mcp_call_claims", "created_at", claims_cutoff_epoch),
+        )
         if dry_run:
             del_outcomes = int(
                 conn.execute(
@@ -904,6 +1350,14 @@ def prune_hitl_history(
                     (modifier, modifier),
                 ).fetchone()[0]
             )
+            for table_name, ts_col, cutoff in adapter_specs:
+                if table_name in existing_tables:
+                    del_adapter += int(
+                        conn.execute(
+                            f"SELECT COUNT(*) FROM {table_name} WHERE {ts_col} < ?",
+                            (cutoff,),
+                        ).fetchone()[0]
+                    )
         else:
             cur_out = conn.execute(
                 "DELETE FROM hitl_outcomes WHERE COALESCE(delivered_at, created_at) < datetime('now', ?)",
@@ -931,6 +1385,13 @@ def prune_hitl_history(
                 (modifier,),
             )
             del_transactions = int(cur_tx.rowcount or 0)
+            for table_name, ts_col, cutoff in adapter_specs:
+                if table_name in existing_tables:
+                    cur_ad = conn.execute(
+                        f"DELETE FROM {table_name} WHERE {ts_col} < ?",
+                        (cutoff,),
+                    )
+                    del_adapter += int(cur_ad.rowcount or 0)
             conn.commit()
 
     return {
@@ -938,6 +1399,7 @@ def prune_hitl_history(
         "deleted_outcomes": del_outcomes,
         "deleted_revisions": del_revisions,
         "deleted_transactions": del_transactions,
+        "deleted_adapter_rows": del_adapter,
         "dry_run": bool(dry_run),
     }
 
@@ -1196,6 +1658,7 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
     """
     tx = _require_pending(tx_id)
     action_type = tx.get("action_type", "")
+    compacted_contributors = _compact_contributors_for_resolved(tx.get("contributors_json"), tx)
 
     if action_type in ("delete", "delete_file"):
         path = _resolve_commit_path(tx["target_file"], root)
@@ -1225,8 +1688,8 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
             if path.exists():
                 path.unlink()
             cursor.execute(
-                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (tx_id,),
+                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP, contributors_json = ? WHERE id = ?",
+                (compacted_contributors, tx_id),
             )
             record_hitl_outcome(
                 tx,
@@ -1301,8 +1764,8 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                     src_path.unlink()
 
             cursor.execute(
-                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (tx_id,),
+                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP, contributors_json = ? WHERE id = ?",
+                (compacted_contributors, tx_id),
             )
             record_hitl_outcome(
                 tx,
@@ -1394,8 +1857,8 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
                 raise
 
             cursor.execute(
-                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (tx_id,),
+                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP, contributors_json = ? WHERE id = ?",
+                (compacted_contributors, tx_id),
             )
             detail_msg = (
                 f"Binary asset archived ({live_size:,} B, sha256={live_sha256[:12]}...)."
@@ -1446,8 +1909,8 @@ def commit_transaction(tx_id: int, root: Path, force: bool = False) -> Dict[str,
             # Phase 3: Mutate disk atomically, then flip status and commit the ledger in one SQLite transaction
             _atomic_write(path, tx["proposed_content"])
             cursor.execute(
-                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
-                (tx_id,),
+                "UPDATE transactions SET status = 'approved', resolved_at = CURRENT_TIMESTAMP, contributors_json = ? WHERE id = ?",
+                (compacted_contributors, tx_id),
             )
             record_hitl_outcome(
                 tx,
@@ -1769,16 +2232,18 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
             record_hitl_outcome(tx, "rebase_conflict", detail=err_msg)
             raise MergeConflictError(err_msg)
         rebase_msg = "Rebased deletion baseline onto current disk content"
+        rebased_contributors = _mark_contributors_rebased(tx.get("contributors_json"), tx)
         with get_db_connection() as conn:
             conn.execute(
                 '''
                 UPDATE transactions
-                SET original_content = ?, reasoning = ?
+                SET original_content = ?, reasoning = ?, contributors_json = ?
                 WHERE id = ?
                 ''',
                 (
                     _normalize_eol(current),
                     _merge_reasoning(tx.get("reasoning"), "Rebased deletion baseline onto human edits made after staging."),
+                    rebased_contributors,
                     tx_id,
                 ),
             )
@@ -1812,17 +2277,19 @@ def rebase_transaction(tx_id: int, root: Path) -> Dict[str, Any]:
         raise MergeConflictError(err_msg)
 
     rebase_msg = "Rebased onto current disk content"
+    rebased_contributors = _mark_contributors_rebased(tx.get("contributors_json"), tx)
     with get_db_connection() as conn:
         conn.execute(
             '''
             UPDATE transactions
-            SET original_content = ?, proposed_content = ?, reasoning = ?
+            SET original_content = ?, proposed_content = ?, reasoning = ?, contributors_json = ?
             WHERE id = ?
             ''',
             (
                 _normalize_eol(current),
                 merged,
                 _merge_reasoning(tx.get("reasoning"), "Rebased onto human edits made after staging."),
+                rebased_contributors,
                 tx_id,
             ),
         )

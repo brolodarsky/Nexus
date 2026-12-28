@@ -24,6 +24,9 @@ export interface Transaction {
   run_id?: string | null;          // 8-char execution run ID linking this ticket to `runs` & `/audit`
   rejection_reason?: string | null; // Optional human feedback attached when rejecting the card
   resolved_at?: string | null;      // ISO-8601 UTC timestamp when approved, rejected, or rolled back
+  source_file?: string | null;      // Allowlisted `logs/` staging path for `archive_asset` transactions
+  source_sha256?: string | null;    // SHA-256 checksum verified during `archive_asset` commit
+  contributor_conversation_ids?: string[]; // Deduplicated root conversation IDs that stacked edits onto this card
 }
 
 // Asynchronous HITL lifecycle event row recorded in `hitl_outcomes` for agent feedback

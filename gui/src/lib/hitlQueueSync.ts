@@ -19,6 +19,17 @@ function normNullable(value?: string | null): string | null {
   return value ?? null;
 }
 
+// Compares optional string arrays element-by-element (treating `undefined` as empty `[]`).
+function areStringArraysEqual(a?: string[], b?: string[]): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Compares two `Transaction` objects across all semantically relevant fields so background polls
  * only trigger React state updates (and Monaco/Markdown re-diffs) when a ticket genuinely changed.
@@ -46,7 +57,10 @@ export function isSameHitlTransaction(a: Transaction, b: Transaction): boolean {
     normNullable(a.agent_role) === normNullable(b.agent_role) &&
     normNullable(a.run_id) === normNullable(b.run_id) &&
     normNullable(a.rejection_reason) === normNullable(b.rejection_reason) &&
-    normNullable(a.resolved_at) === normNullable(b.resolved_at)
+    normNullable(a.resolved_at) === normNullable(b.resolved_at) &&
+    normNullable(a.source_file) === normNullable(b.source_file) &&
+    normNullable(a.source_sha256) === normNullable(b.source_sha256) &&
+    areStringArraysEqual(a.contributor_conversation_ids, b.contributor_conversation_ids)
   );
 }
 

@@ -949,3 +949,69 @@ def test_on_read_section_instructions_autoinjection_dedup_batch_and_invalidation
         assert "Outer v2 disk." not in hitl_inv_read
     finally:
         reset_hitl_execution_context(tok)
+
+
+def test_move_file_and_delete_file_enforce_write_instruction_gate_on_governed_sections(
+    isolated_env: dict[str, Path],
+) -> None:
+    """`move_file` and `delete_file` block until governing `Section Instructions.md` and frontmatter are seen."""
+    vault = isolated_env["vault"]
+    eng_dir = vault / "6. Engineering"
+    eng_dir.mkdir(parents=True, exist_ok=True)
+    (eng_dir / "Section Instructions.md").write_text("# Eng Rules\n- Keep ADR history intact.\n", encoding="utf-8")
+    note = eng_dir / "Governed.md"
+    note.write_text("---\ninstructions:\n  - Do not delete without approval.\n---\n# Governed\nBody.\n", encoding="utf-8")
+
+    # Also create a separate governed destination folder
+    arch_dir = vault / "Archive"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    (arch_dir / "Section Instructions.md").write_text("# Archive Rules\n- Tag archived notes.\n", encoding="utf-8")
+
+    tok = set_hitl_execution_context(conversation_id="conv-movedel-gate", thread_id="conv-movedel-gate")
+    try:
+        # 1. `move_file` blocks on source rules (Try 1), then destination rules (Try 2), then succeeds (Try 3)
+        mv1 = shared_module.move_file.invoke(
+            {
+                "source_path": "6. Engineering/Governed.md",
+                "destination_path": "Archive/Governed.md",
+                "reasoning": "Archive test",
+            }
+        )
+        assert mv1.startswith("⚠️ Write Blocked")
+        assert "Keep ADR history intact." in mv1
+        assert "Do not delete without approval." in mv1
+
+        mv2 = shared_module.move_file.invoke(
+            {
+                "source_path": "6. Engineering/Governed.md",
+                "destination_path": "Archive/Governed.md",
+                "reasoning": "Archive test",
+            }
+        )
+        assert mv2.startswith("⚠️ Write Blocked")
+        assert "Tag archived notes." in mv2
+
+        mv3 = shared_module.move_file.invoke(
+            {
+                "source_path": "6. Engineering/Governed.md",
+                "destination_path": "Archive/Governed.md",
+                "reasoning": "Archive test",
+            }
+        )
+        assert "✅ File move staged to HITL queue" in mv3
+
+        # 2. `delete_file` blocks on unseen governed note (Try 1), then succeeds (Try 2)
+        clear_seen_instructions("conv-movedel-gate")
+        del1 = shared_module.delete_file.invoke(
+            {"file_path": "6. Engineering/Governed.md", "reasoning": "Delete test"}
+        )
+        assert del1.startswith("⚠️ Write Blocked")
+        assert "Keep ADR history intact." in del1
+        assert "Do not delete without approval." in del1
+
+        del2 = shared_module.delete_file.invoke(
+            {"file_path": "6. Engineering/Governed.md", "reasoning": "Delete test"}
+        )
+        assert "✅ File deletion staged to HITL queue" in del2
+    finally:
+        reset_hitl_execution_context(tok)

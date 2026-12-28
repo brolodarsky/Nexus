@@ -1073,6 +1073,11 @@ def modify_file(
 
         # Check if there is already a pending HITL edit for this file so we stack on top of `proposed_content`
         pending_tx = get_pending_for_file(hitl_target_file)
+        if pending_tx and pending_tx.get("action_type") in ("delete", "delete_file"):
+            return (
+                f"Error: `{hitl_target_file}` is currently staged for deletion in HITL Transaction #{pending_tx['id']}. "
+                f"Reject the pending deletion before modifying it."
+            )
         working_base = (
             pending_tx["proposed_content"]
             if (pending_tx and pending_tx.get("proposed_content") is not None)
@@ -1083,11 +1088,12 @@ def modify_file(
             if (pending_tx and pending_tx.get("original_content") is not None)
             else disk_content
         )
-        action_type = (
-            "create"
-            if (pending_tx and pending_tx.get("action_type") == "create" and baseline_original is None)
-            else "modify"
-        )
+        if pending_tx and pending_tx.get("action_type") in ("move", "move_file"):
+            action_type = "move"
+        elif pending_tx and pending_tx.get("action_type") == "create" and baseline_original is None:
+            action_type = "create"
+        else:
+            action_type = "modify"
 
         gate_targets: List[str] = []
         if has_section:
@@ -1366,6 +1372,30 @@ def move_file(
                 else disk_content
             )
 
+            # Write-time instruction hydration gate: verify governing source note & destination section rules are seen.
+            from nexus.core.instruction_guard import check_write_instruction_gate
+
+            rel_src_for_gate = hitl_source_file[len("Vault/") :] if hitl_source_file.startswith("Vault/") else hitl_source_file
+            src_working_base = None if str(content_to_move or "").startswith("[Binary file") else content_to_move
+            gate_msg = check_write_instruction_gate(
+                rel_src_for_gate,
+                working_base=src_working_base,
+                target_text=None,
+                is_create=False,
+                vault_path=VAULT_PATH,
+            )
+            if gate_msg is not None:
+                return gate_msg
+            dest_gate_msg = check_write_instruction_gate(
+                clean_dst,
+                working_base=None,
+                target_text=None,
+                is_create=True,
+                vault_path=VAULT_PATH,
+            )
+            if dest_gate_msg is not None:
+                return dest_gate_msg
+
             tx_id = add_transaction(
                 agent_name="nexus_agent",
                 action_type="move",
@@ -1395,7 +1425,13 @@ def delete_file(
         file_path: Vault-relative path or unique filename to delete.
         reasoning: Concise justification for HITL review.
     """
-    from nexus.core.hitl_queue import add_transaction, get_file_mutation_lock, get_pending_for_file, update_transaction_status
+    from nexus.core.hitl_queue import (
+        add_transaction,
+        discard_pending_creation,
+        get_file_mutation_lock,
+        get_hitl_execution_context,
+        get_pending_for_file,
+    )
     from nexus.shared_tools.vault_reader import resolve_vault_note_path
 
     # Phase 1: Validate input parameters
@@ -1425,7 +1461,10 @@ def delete_file(
 
         # If note was staged as a pending create but never committed to disk, discard it cleanly
         if pending_tx and pending_tx.get("action_type") == "create" and resolved_path is None:
-            update_transaction_status(pending_tx["id"], "rejected")
+            discard_pending_creation(
+                int(pending_tx["id"]),
+                caller_conversation_id=get_hitl_execution_context().get("conversation_id"),
+            )
             return f"✅ Discarded pending staged note creation for `{hitl_target_file}` (Tx #{pending_tx['id']} cancelled)."
 
         if resolved_path is not None:
@@ -1443,6 +1482,21 @@ def delete_file(
             if (pending_tx and pending_tx.get("original_content") is not None)
             else disk_content
         )
+
+        # Write-time instruction hydration gate: verify governing section/frontmatter rules before staging deletion.
+        from nexus.core.instruction_guard import check_write_instruction_gate
+
+        rel_del_for_gate = hitl_target_file[len("Vault/") :] if hitl_target_file.startswith("Vault/") else hitl_target_file
+        del_working_base = None if str(baseline_original or "").startswith("[Binary file") else baseline_original
+        gate_msg = check_write_instruction_gate(
+            rel_del_for_gate,
+            working_base=del_working_base,
+            target_text=None,
+            is_create=False,
+            vault_path=VAULT_PATH,
+        )
+        if gate_msg is not None:
+            return gate_msg
 
         tx_id = add_transaction(
             agent_name="nexus_agent",
@@ -1619,6 +1673,9 @@ def get_hitl_outcomes(
     def _matches_scope(tx_row: Dict[str, Any]) -> bool:
         if not conv_filter:
             return True
+        contributors = tx_row.get("contributor_conversation_ids") or []
+        if conv_filter in contributors:
+            return True
         row_conv = (tx_row.get("conversation_id") or "").strip()
         if not row_conv:
             row_thread = (tx_row.get("thread_id") or "").strip()
@@ -1636,12 +1693,14 @@ def get_hitl_outcomes(
             dest = tx.get("destination_file")
             path_label = f"`{target}` -> `{dest}`" if dest else f"`{target}`"
             who = tx.get("agent_role") or tx.get("agent_name") or "agent"
+            co_convs = tx.get("contributor_conversation_ids") or []
+            co_tag = f" [co-staged: {len(co_convs)} convs]" if len(co_convs) > 1 else ""
             reason_raw = (tx.get("reasoning") or "").strip().replace("\n", " ")
             if len(reason_raw) > 160:
                 reason_raw = reason_raw[:157].rstrip() + "..."
             reason_suffix = f" — {reason_raw}" if reason_raw else ""
             lines.append(
-                f"- Ticket #{tx['id']} [PENDING] ({tx.get('action_type')}) {path_label} | {who} | {tx.get('created_at')}{reason_suffix}"
+                f"- Ticket #{tx['id']} [PENDING] ({tx.get('action_type')}) {path_label}{co_tag} | {who} | {tx.get('created_at')}{reason_suffix}"
             )
         return "\n".join(lines)
 

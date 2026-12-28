@@ -117,6 +117,9 @@ assert.strictEqual(isSameHitlTransaction(tx1a, tx1b), true);
 const tx1Changed = makeTx(1, { proposed_content: "Rebased content 1" });
 assert.strictEqual(isSameHitlTransaction(tx1a, tx1Changed), false);
 
+const tx1CoStaged = makeTx(1, { contributor_conversation_ids: ["conv-1", "conv-2"] });
+assert.strictEqual(isSameHitlTransaction(tx1a, tx1CoStaged), false);
+
 assert.strictEqual(
   areHitlTransactionListsEqual([tx1a, makeTx(2)], [tx1b, makeTx(2)]),
   true,

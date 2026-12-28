@@ -472,3 +472,220 @@ def test_prune_hitl_history_respects_retention_and_preserves_pending(isolated_en
     assert len(hq.get_recent_revisions(limit=10)) == 1
     assert len(hq.get_hitl_outcomes(conversation_id="conv-prune")) == 1
 
+
+# ── Multi-Contributor Provenance Fan-Out & Surgical Shared-Card Unstacking ────
+
+
+def test_multi_conversation_stacked_edits_fan_out_outcomes_and_scope_visibility(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stacked edits from two conversations retain both IDs, appear in both pending scopes, and fan out outcomes."""
+    root = isolated_env
+    monkeypatch.setattr(shared_mod, "VAULT_PATH", root / "Vault")
+    from nexus.shared_tools import vault_reader as vr_mod
+    monkeypatch.setattr(vr_mod, "VAULT_PATH", root / "Vault")
+
+    _write(root, "Tasks.md", "# Tasks\n- Task A\n- Task B\n")
+
+    # Conversation 1 (Philly) stages Task A edit
+    tok1 = hq.set_hitl_execution_context(
+        conversation_id="conv-philly",
+        thread_id="conv-philly",
+        agent_id="external:antigravity",
+        agent_role="External Agent",
+    )
+    try:
+        res1 = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "target": "- Task A",
+                "replacement": "- Task A (updated)",
+                "reasoning": "Philly update",
+            }
+        )
+        assert "staged to HITL queue" in res1
+    finally:
+        hq.reset_hitl_execution_context(tok1)
+
+    # Conversation 2 (Pilot) stacks Task B edit onto the same pending card
+    tok2 = hq.set_hitl_execution_context(
+        conversation_id="conv-pilot",
+        thread_id="conv-pilot",
+        agent_id="external:antigravity",
+        agent_role="External Agent",
+    )
+    try:
+        res2 = shared_mod.modify_file.invoke(
+            {
+                "file_path": "Tasks.md",
+                "target": "- Task B",
+                "replacement": "- Task B (updated)",
+                "reasoning": "Pilot update",
+            }
+        )
+        assert "stacked onto existing pending HITL Transaction" in res2
+    finally:
+        hq.reset_hitl_execution_context(tok2)
+
+    pending = hq.get_pending_transactions()
+    assert len(pending) == 1
+    tx_id = pending[0]["id"]
+    assert pending[0]["contributor_conversation_ids"] == ["conv-philly", "conv-pilot"]
+
+    # Both conversations see the pending ticket via `get_hitl_outcomes(scope="current", status="pending")`
+    for conv in ("conv-philly", "conv-pilot"):
+        tok = hq.set_hitl_execution_context(conversation_id=conv, thread_id=conv)
+        try:
+            out = shared_mod.get_hitl_outcomes.invoke({"scope": "current", "status": "pending"})
+            assert f"Ticket #{tx_id} [PENDING]" in out
+            assert "[co-staged: 2 convs]" in out
+        finally:
+            hq.reset_hitl_execution_context(tok)
+
+    # Approving notifies BOTH conversations
+    hq.commit_transaction(tx_id, root)
+    philly_app = hq.get_undelivered_hitl_outcomes("conv-philly")
+    pilot_app = hq.get_undelivered_hitl_outcomes("conv-pilot")
+    assert len(philly_app) == 1 and philly_app[0]["outcome"] == "approved"
+    assert len(pilot_app) == 1 and pilot_app[0]["outcome"] == "approved"
+    assert "co-staged across 2 conversations" in (philly_app[0]["detail"] or "")
+    assert "co-staged across 2 conversations" in (pilot_app[0]["detail"] or "")
+
+    # Rolling back also notifies BOTH conversations (lineage survived compaction!)
+    hq.rollback_transaction(tx_id, root)
+    philly_rb = [o for o in hq.get_hitl_outcomes(conversation_id="conv-philly") if o["outcome"] == "rolled_back"]
+    pilot_rb = [o for o in hq.get_hitl_outcomes(conversation_id="conv-pilot") if o["outcome"] == "rolled_back"]
+    assert len(philly_rb) == 1 and philly_rb[0]["tx_id"] == tx_id
+    assert len(pilot_rb) == 1 and pilot_rb[0]["tx_id"] == tx_id
+
+
+def test_cancel_pending_transactions_unstacks_shared_cards_or_notifies_on_overlap(isolated_env: Path) -> None:
+    """Cancelling one contributor unstacks cleanly when disjoint, or cancels & notifies sibling on overlap."""
+    root = isolated_env
+    base = "Line 1\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5\n"
+
+    # Subcase A: Trailing contributor cancels -> exact chain unwind keeps conv-a intact
+    _write(root, "SubA.md", base)
+    tx_a = _stage("SubA.md", base, "Line 1 A\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5\n", conversation_id="conv-a")
+    _stage("SubA.md", base, "Line 1 A\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5 B\n", conversation_id="conv-b")
+    cancelled_a = hq.cancel_pending_transactions_for_conversation("conv-b")
+    assert tx_a not in cancelled_a
+    tx_a_after = hq.get_transaction(tx_a)
+    assert tx_a_after["status"] == "pending"
+    assert tx_a_after["contributor_conversation_ids"] == ["conv-a"]
+    assert "Line 1 A" in tx_a_after["proposed_content"]
+    assert "Line 5 B" not in tx_a_after["proposed_content"]
+
+    # Subcase B: Earlier non-overlapping contributor cancels -> 3-way merge preserves conv-b's hunk
+    _write(root, "SubB.md", base)
+    tx_b = _stage("SubB.md", base, "Line 1 A\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5\n", conversation_id="conv-a")
+    _stage("SubB.md", base, "Line 1 A\n\nLine 2\n\nLine 3\n\nLine 4\n\nLine 5 B\n", conversation_id="conv-b")
+    cancelled_b = hq.cancel_pending_transactions_for_conversation("conv-a")
+    assert tx_b not in cancelled_b
+    tx_b_after = hq.get_transaction(tx_b)
+    assert tx_b_after["status"] == "pending"
+    assert tx_b_after["contributor_conversation_ids"] == ["conv-b"]
+    assert "Line 1 A" not in tx_b_after["proposed_content"]
+    assert "Line 5 B" in tx_b_after["proposed_content"]
+
+    # Subcase C: Overlapping edits -> cancels card and sends rejected outcome notice to surviving conv-b
+    _write(root, "SubC.md", "alpha\nbeta\ngamma\n")
+    tx_c = _stage("SubC.md", "alpha\nbeta\ngamma\n", "alpha\nbeta-A\ngamma\n", conversation_id="conv-a")
+    _stage("SubC.md", "alpha\nbeta\ngamma\n", "alpha\nbeta-A-then-B\ngamma\n", conversation_id="conv-b")
+    cancelled_c = hq.cancel_pending_transactions_for_conversation("conv-a")
+    assert tx_c in cancelled_c
+    assert hq.get_transaction(tx_c)["status"] == "cancelled"
+    surviving_notices = hq.get_undelivered_hitl_outcomes("conv-b")
+    assert len(surviving_notices) == 1
+    assert surviving_notices[0]["tx_id"] == tx_c
+    assert surviving_notices[0]["outcome"] == "rejected"
+    assert "reverted overlapping staged edits" in (surviving_notices[0]["detail"] or "")
+
+
+def test_stacked_move_plus_modify_preserves_move_and_stacked_delete_clears_destination(
+    isolated_env: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stacking `modify_file` onto a pending `move_file` preserves move; stacking `delete_file` clears destination."""
+    root = isolated_env
+    vault = root / "Vault"
+    monkeypatch.setattr(shared_mod, "VAULT_PATH", vault)
+    from nexus.shared_tools import vault_reader as vr_mod
+    monkeypatch.setattr(vr_mod, "VAULT_PATH", vault)
+
+    _write(root, "MoveMe.md", "Original body\n")
+    shared_mod.move_file.invoke(
+        {"source_path": "MoveMe.md", "destination_path": "Archive/MoveMe.md", "reasoning": "Archive note"}
+    )
+    shared_mod.modify_file.invoke(
+        {
+            "file_path": "MoveMe.md",
+            "target": "Original body",
+            "replacement": "Updated body",
+            "reasoning": "Polish before archive",
+        }
+    )
+    tx_move = hq.get_pending_for_file("Vault/MoveMe.md")
+    assert tx_move is not None
+    assert tx_move["action_type"] == "move"
+    assert tx_move["destination_file"] == "Vault/Archive/MoveMe.md"
+
+    hq.commit_transaction(tx_move["id"], root)
+    assert not (vault / "MoveMe.md").exists()
+    assert (vault / "Archive" / "MoveMe.md").read_text(encoding="utf-8") == "Updated body\n"
+
+    # Stacking delete_file onto a pending move_file must clear destination_file
+    _write(root, "MoveThenDel.md", "Temp\n")
+    shared_mod.move_file.invoke(
+        {"source_path": "MoveThenDel.md", "destination_path": "Archive/MoveThenDel.md", "reasoning": "Move"}
+    )
+    shared_mod.delete_file.invoke({"file_path": "MoveThenDel.md", "reasoning": "Actually delete"})
+    tx_del = hq.get_pending_for_file("Vault/MoveThenDel.md")
+    assert tx_del is not None
+    assert tx_del["action_type"] == "delete"
+    assert tx_del["destination_file"] is None
+
+
+def test_prune_hitl_history_cleans_expired_external_adapter_tables(isolated_env: Path) -> None:
+    """`prune_hitl_history()` removes expired external adapter ledger rows while keeping fresh ones."""
+    import time
+    from nexus.adapters import bridge
+
+    old_ts = time.time() - (120 * 86400.0)
+    fresh_ts = time.time()
+    old_claim_ts = time.time() - 300.0
+
+    with bridge._connect(isolated_env / "hitl.db") as conn:
+        conn.execute(
+            "INSERT INTO external_seen_rules (scope_id, rel_path_lower, rel_path, start_line, end_line, content_digest, seen_at) VALUES (?, ?, ?, 0, 0, 'aaa', ?)",
+            ("old-scope", "a.md", "a.md", old_ts),
+        )
+        conn.execute(
+            "INSERT INTO external_seen_rules (scope_id, rel_path_lower, rel_path, start_line, end_line, content_digest, seen_at) VALUES (?, ?, ?, 0, 0, 'bbb', ?)",
+            ("new-scope", "b.md", "b.md", fresh_ts),
+        )
+        conn.execute(
+            "INSERT INTO external_section_injections (scope_id, sec_rel_lower, sec_rel, content_digest, delivered, queued_at) VALUES (?, ?, ?, 'aaa', 1, ?)",
+            ("old-scope", "sec/section instructions.md", "sec/Section Instructions.md", old_ts),
+        )
+        conn.execute(
+            "INSERT INTO external_mcp_call_claims (tool_name, args_sha256, conversation_id, source_harness, agent_id, agent_role, created_at) VALUES ('modify_file', '111', 'old-conv', 'antigravity', 'external:antigravity', 'External Agent', ?)",
+            (old_claim_ts,),
+        )
+        conn.execute(
+            "INSERT INTO external_mcp_call_claims (tool_name, args_sha256, conversation_id, source_harness, agent_id, agent_role, created_at) VALUES ('modify_file', '222', 'new-conv', 'antigravity', 'external:antigravity', 'External Agent', ?)",
+            (fresh_ts,),
+        )
+
+    dry = hq.prune_hitl_history(retention_days=90, dry_run=True)
+    assert dry["deleted_adapter_rows"] == 3
+
+    pruned = hq.prune_hitl_history(retention_days=90)
+    assert pruned["deleted_adapter_rows"] == 3
+
+    with bridge._connect(isolated_env / "hitl.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM external_seen_rules").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM external_section_injections").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM external_mcp_call_claims").fetchone()[0] == 1
+

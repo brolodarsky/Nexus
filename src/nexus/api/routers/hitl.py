@@ -1,8 +1,6 @@
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from typing import List, Optional, Any, Dict
-import os
-import subprocess
+from pydantic import BaseModel, Field
+from typing import List, Optional
 
 from nexus.core.hitl_queue import (
     get_pending_transactions,
@@ -61,6 +59,7 @@ class TransactionResponse(BaseModel):
     resolved_at: Optional[str] = None
     source_file: Optional[str] = None
     source_sha256: Optional[str] = None
+    contributor_conversation_ids: List[str] = Field(default_factory=list)
 
 # Optional request payload for POST /api/hitl/{tx_id}/reject so reviewers can attach feedback for the agent.
 class RejectTransactionRequest(BaseModel):
@@ -116,12 +115,6 @@ async def approve_tx(tx_id: int, force: bool = False):
         _raise_http_for(err)
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"Failed to write file: {str(e)}")
-
-    # Optional: trigger sync_vault.py or commit script
-    # This might run in background, but for now we just try to call it if it exists.
-    # Sync script isn't strictly required for the test to pass, but good practice.
-    # We will assume scripts/sync_vault.py exists and can be run.
-    # subprocess.run(["python", "scripts/sync_vault.py"])
 
     return {"status": "success", "message": "Transaction approved and applied", **result}
 
