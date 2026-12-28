@@ -28,6 +28,7 @@ import { BrowserScreenshotLightbox } from "@/components/BrowserAuditReplay";
 import MarkdownMessage from "@/components/MarkdownMessage";
 import { ContextManifestInspector, formatCharsAndTokens } from "@/components/AgentTraceVisualizer";
 import InfoHelpTip from "@/components/audit/InfoHelpTip";
+import ExpandablePromptText from "@/components/audit/ExpandablePromptText";
 
 function formatCostCompact(cost: number): string {
   if (!Number.isFinite(cost) || cost <= 0) return "";
@@ -305,7 +306,6 @@ function DelegationChainCard({
   }, [chain.legs]);
 
   const [localSelectedLegId, setLocalSelectedLegId] = useState<string | null>(defaultLegId);
-  const [goalExpanded, setGoalExpanded] = useState<boolean>(false);
 
   const selectedLegId = controlledLegId !== undefined ? controlledLegId : localSelectedLegId;
   const activeLeg: DelegationLeg | null =
@@ -365,16 +365,13 @@ function DelegationChainCard({
             )}
           </div>
           {chain.goal && (
-            <button
-              type="button"
-              onClick={() => setGoalExpanded((p) => !p)}
-              className="text-left text-xs text-text-secondary hover:text-text-primary transition-colors cursor-pointer block w-full"
-              title="Click to toggle full goal prompt"
-            >
-              <span className={goalExpanded ? "whitespace-pre-wrap break-words" : "line-clamp-2"}>
-                {chain.goal}
-              </span>
-            </button>
+            <ExpandablePromptText
+              text={chain.goal}
+              textClassName="text-xs text-text-secondary leading-snug"
+              expandLabel="Show full goal"
+              collapseLabel="Show less"
+              copyLabel="Copy goal"
+            />
           )}
         </div>
 

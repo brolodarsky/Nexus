@@ -230,7 +230,10 @@ export default function AuditRunSidebar({
                       <span className="mt-1.5">
                         <StatusDot item={conv} />
                       </span>
-                      <span className="text-xs font-medium text-text-primary line-clamp-2 leading-snug">
+                      <span
+                        className="text-xs font-medium text-text-primary line-clamp-2 leading-snug"
+                        title={conv.title}
+                      >
                         {conv.title}
                       </span>
                     </div>

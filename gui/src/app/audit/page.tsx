@@ -26,6 +26,7 @@ import BrowserAuditReplay from "@/components/BrowserAuditReplay";
 import AuditStoryTimeline from "@/components/audit/AuditStoryTimeline";
 import AuditRunSidebar from "@/components/audit/AuditRunSidebar";
 import InfoHelpTip from "@/components/audit/InfoHelpTip";
+import ExpandablePromptText from "@/components/audit/ExpandablePromptText";
 import { extractBrowserAuditTimeline } from "@/lib/browserAudit";
 import {
   buildAuditStoryline,
@@ -586,7 +587,10 @@ export default function AuditPage() {
               <div className="flex items-start justify-between gap-3 flex-wrap">
                 <div className="min-w-0 space-y-1">
                   <div className="flex items-center gap-2 flex-wrap">
-                    <h2 className="text-base font-bold text-text-primary truncate max-w-2xl">
+                    <h2
+                      className="text-base font-bold text-text-primary truncate max-w-2xl"
+                      title={convoSummary.title}
+                    >
                       {convoSummary.title}
                     </h2>
                     <span className="text-[0.65rem] font-mono px-2 py-0.5 rounded-full bg-bg-tertiary border border-border-subtle text-text-secondary">
@@ -808,10 +812,14 @@ export default function AuditPage() {
                           role="button"
                           tabIndex={0}
                           onClick={() => {
+                            // Ignore clicks ending a text selection so highlighting inside the banner doesn't collapse the run
+                            if (window.getSelection()?.toString()) return;
                             setActiveRunIndex(runIndex);
                             setCollapsedRuns((prev) => ({ ...prev, [snap.run_id]: !prev[snap.run_id] }));
                           }}
                           onKeyDown={(e) => {
+                            // Only toggle when the banner itself has focus, not nested copy/expand buttons
+                            if (e.target !== e.currentTarget) return;
                             if (e.key === "Enter" || e.key === " ") {
                               e.preventDefault();
                               setActiveRunIndex(runIndex);
@@ -854,9 +862,12 @@ export default function AuditPage() {
                                 </span>
                               )}
                             </div>
-                            <p className="text-xs font-medium text-text-primary line-clamp-2 leading-snug">
-                              {snap.input_query?.trim() || "(empty query)"}
-                            </p>
+                            <ExpandablePromptText
+                              text={snap.input_query?.trim() || "(empty query)"}
+                              expandLabel="Show full prompt"
+                              collapseLabel="Show less"
+                              copyLabel="Copy prompt"
+                            />
                           </div>
 
                           <div className="flex items-center gap-2.5 shrink-0 font-mono text-[0.66rem] text-text-muted pt-0.5">
