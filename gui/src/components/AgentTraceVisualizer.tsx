@@ -15,6 +15,12 @@ import { BrowserScreenshotLightbox } from "@/components/BrowserAuditReplay";
 import { extractBrowserAuditStep, getBrowserActionMeta } from "@/lib/browserAudit";
 import { buildToolCallPairMap, type ToolCallPairInfo } from "@/lib/traceToolPairing";
 import { copyTextToClipboard } from "@/lib/clipboard";
+import {
+  resolveTruthfulAgentStatus,
+  getOutcomeStatusBadgeClass,
+  type AgentOutcomeStatus,
+} from "@/lib/auditStoryline";
+import AuditStoryTimeline from "@/components/audit/AuditStoryTimeline";
 
 // Deterministic character-to-token estimator matching backend `approx_token_count()` (ceil(chars / 4))
 export function estimateTokensFromChars(chars: number): number {
@@ -132,7 +138,12 @@ export interface AgentGraphNode {
   contextManifest?: ContextManifestEntry[]; // Content-addressed boot manifest from `agent_start`
   contextSummary?: ContextSummary;          // Total chars / ~tokens summary from `agent_start`
   finalResponse: string | null;   // Final output synthesis emitted by this agent
-  status: "running" | "done" | "error";
+  status: AgentOutcomeStatus;     // Truthful status ("done", "recovered", "handoff", "blocked", "timeout", "error")
+  statusLabel: string;            // Human-readable badge label matching `status`
+  toolErrorCount: number;
+  timeoutErrorCount: number;
+  endMessage: string | null;
+  completionToolStatus: string | null;
   startedAt: string | null;
   endedAt: string | null;
   inputTokens: number;
@@ -177,6 +188,11 @@ export function buildAgentExecutionGraph(events: TraceEvent[]): {
       taskPrompt: "",
       finalResponse: null,
       status: "running",
+      statusLabel: "Running",
+      toolErrorCount: 0,
+      timeoutErrorCount: 0,
+      endMessage: null,
+      completionToolStatus: null,
       startedAt: null,
       endedAt: null,
       inputTokens: 0,
@@ -284,6 +300,13 @@ export function buildAgentExecutionGraph(events: TraceEvent[]): {
       }
     } else if (evt.type === "tool_call") {
       node.toolCallsCount += 1;
+      // Track `complete_or_handoff(status=...)` so relay subagent nodes report truthful terminal states
+      if (data.tool === "complete_or_handoff" && data.args && typeof data.args === "object") {
+        const st = (data.args as Record<string, unknown>).status;
+        if (typeof st === "string" && st.trim()) {
+          node.completionToolStatus = st.trim().toLowerCase();
+        }
+      }
     } else if (evt.type === "llm_response") {
       const respText =
         typeof data.response === "string" ? data.response : evt.message;
@@ -314,12 +337,14 @@ export function buildAgentExecutionGraph(events: TraceEvent[]): {
         }
       }
     } else if (evt.type === "tool_error" || evt.type === "error") {
-      node.status = "error";
+      node.toolErrorCount += 1;
+      const errStr = typeof data.error === "string" ? data.error : evt.message || "";
+      if (/timed?\s*out|deadline_exceeded|wall-clock budget/i.test(errStr)) {
+        node.timeoutErrorCount += 1;
+      }
     } else if (evt.type === "agent_end") {
       node.endedAt = evt.timestamp;
-      if (node.status !== "error") {
-        node.status = "done";
-      }
+      node.endMessage = evt.message || null;
     }
   }
 
@@ -329,6 +354,22 @@ export function buildAgentExecutionGraph(events: TraceEvent[]): {
     nodes[0] ??
     null;
   const subagentNodes = nodes.filter((n) => n !== rootNode);
+
+  // Resolve truthful terminal status after inspecting the full event stream so recovered errors
+  // are never branded as permanent red `ERROR` and blocked/handoff legs never show green `DONE`.
+  for (const n of nodes) {
+    const resolved = resolveTruthfulAgentStatus({
+      isRoot: n === rootNode,
+      endedAt: n.endedAt,
+      hasFinalResponse: Boolean(n.finalResponse),
+      toolErrorCount: n.toolErrorCount,
+      timeoutErrorCount: n.timeoutErrorCount,
+      endMessage: n.endMessage,
+      completionToolStatus: n.completionToolStatus,
+    });
+    n.status = resolved.status;
+    n.statusLabel = resolved.label;
+  }
 
   return { nodes, rootNode, subagentNodes };
 }
@@ -381,7 +422,7 @@ const MANIFEST_ROLE_BADGE: Record<string, string> = {
  * and `llm_call` context injection manifests. Supports per-block lazy fetching (`GET /trace-blobs/{hash}`)
  * and one-click `Summon Full Context` (`POST /trace-blobs/batch`) reconstruction.
  */
-function ContextManifestInspector({
+export function ContextManifestInspector({
   manifest,
   summary,
   title = "Injected Context",
@@ -1216,7 +1257,7 @@ function TraceStepCard({
  * TraceStepList — Memoized chronological step container that pairs tool calls with their results/errors
  * and manages local DOM refs for collision-free smooth scrolling, auto-expansion, and highlight flashing.
  */
-const TraceStepList = memo(function TraceStepList({
+export const TraceStepList = memo(function TraceStepList({
   events,
   isLive = false,
   forceExpanded,
@@ -1408,14 +1449,11 @@ export const AgentGraphView = memo(function AgentGraphView({
                     </span>
                   )}
                   <span
-                    className={`px-1.5 py-0.2 rounded-full text-[0.6rem] uppercase ${rootNode.status === "done"
-                        ? "bg-emerald-500/20 text-emerald-300"
-                        : rootNode.status === "error"
-                          ? "bg-rose-500/20 text-rose-300"
-                          : "bg-cyan-500/20 text-cyan-300 animate-pulse"
-                      }`}
+                    className={`px-1.5 py-0.2 rounded-full border text-[0.6rem] uppercase ${getOutcomeStatusBadgeClass(rootNode.status)} ${
+                      isLive && rootNode.status === "running" ? "animate-pulse" : ""
+                    }`}
                   >
-                    {isLive && rootNode.status === "running" ? "running" : rootNode.status}
+                    {rootNode.statusLabel}
                   </span>
                 </div>
               </div>
@@ -1475,14 +1513,11 @@ export const AgentGraphView = memo(function AgentGraphView({
                               )}
                             </div>
                             <span
-                              className={`px-1.5 py-0.2 rounded-full text-[0.6rem] font-mono uppercase shrink-0 ${sub.status === "done"
-                                  ? "bg-emerald-500/20 text-emerald-300"
-                                  : sub.status === "error"
-                                    ? "bg-rose-500/20 text-rose-300"
-                                    : "bg-fuchsia-500/20 text-fuchsia-300 animate-pulse"
-                                }`}
+                              className={`px-1.5 py-0.2 rounded-full border text-[0.6rem] font-mono uppercase shrink-0 ${getOutcomeStatusBadgeClass(sub.status)} ${
+                                sub.status === "running" ? "animate-pulse" : ""
+                              }`}
                             >
-                              {sub.status}
+                              {sub.statusLabel}
                             </span>
                           </div>
 
@@ -1722,9 +1757,10 @@ export const ThinkingPanel = memo(function ThinkingPanel({
   defaultExpanded?: boolean;
   messageId?: number;
 }) {
-  // expanded: controls visibility of the inner graph/step visualization; initialized via defaultExpanded (default: false)
+  // expanded: controls visibility of the inner storyline/graph/step visualization; defaults to false
   const [expanded, setExpanded] = useState(defaultExpanded);
-  const [viewMode, setViewMode] = useState<"graph" | "steps" | "raw">("graph");
+  // Default to the calm "story" timeline so human readers see merged actions & relay chains first
+  const [viewMode, setViewMode] = useState<"story" | "graph" | "steps" | "raw">("story");
   // fetchedEvents holds trace arrays lazy-loaded on demand via getMessageTrace(messageId) for historical messages
   const [fetchedEvents, setFetchedEvents] = useState<TraceEvent[]>([]);
   const [isLoadingTrace, setIsLoadingTrace] = useState(false);
@@ -1834,8 +1870,18 @@ export const ThinkingPanel = memo(function ThinkingPanel({
 
         {expanded && (
           <div className="flex items-center gap-1.5 flex-wrap">
-            {/* View Mode Switcher: Graph View vs Chronological Steps vs Raw JSON */}
+            {/* View Mode Switcher: Story Timeline (default) vs Topology vs Raw Wire Steps vs Raw JSON */}
             <div className="flex items-center rounded-lg bg-bg-primary/80 p-0.5 border border-border-subtle text-[0.68rem]">
+              <button
+                type="button"
+                onClick={() => setViewMode("story")}
+                className={`px-2.5 py-1 rounded-md font-medium transition-colors ${viewMode === "story"
+                    ? "bg-accent-cyan/20 text-accent-cyan"
+                    : "text-text-muted hover:text-text-primary"
+                  }`}
+              >
+                Timeline
+              </button>
               <button
                 type="button"
                 onClick={() => setViewMode("graph")}
@@ -1844,7 +1890,7 @@ export const ThinkingPanel = memo(function ThinkingPanel({
                     : "text-text-muted hover:text-text-primary"
                   }`}
               >
-                🕸️ Graph View
+                Topology
               </button>
               <button
                 type="button"
@@ -1854,7 +1900,7 @@ export const ThinkingPanel = memo(function ThinkingPanel({
                     : "text-text-muted hover:text-text-primary"
                   }`}
               >
-                📜 All Steps ({activeEvents.length})
+                Wire ({activeEvents.length})
               </button>
               <button
                 type="button"
@@ -1864,7 +1910,7 @@ export const ThinkingPanel = memo(function ThinkingPanel({
                     : "text-text-muted hover:text-text-primary"
                   }`}
               >
-                {"{ }"} Raw JSON
+                {"{ }"}
               </button>
             </div>
 
@@ -1931,6 +1977,10 @@ export const ThinkingPanel = memo(function ThinkingPanel({
             </div>
           ) : (
             <>
+              {viewMode === "story" && (
+                <AuditStoryTimeline events={activeEvents} />
+              )}
+
               {viewMode === "graph" && (
                 <AgentGraphView events={activeEvents} isLive={isLive} />
               )}

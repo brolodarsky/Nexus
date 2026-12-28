@@ -399,6 +399,50 @@ def test_create_and_list_conversations_last_model_api():
         delete_conversation(conv_id)
 
 
+def test_run_records_join_conversation_title_and_filter_by_conv(temp_conv):
+    """Verify `list_run_records` and `get_run_record` populate `conversation_title` and support `conversation_id` filtering."""
+    from nexus.core.chats_db import finalize_run_record, get_run_record, list_run_records, update_conversation_title
+
+    update_conversation_title(temp_conv, "Ari Spotify Playlist Audit")
+    run_id = "run_title_test_1"
+    finalize_run_record(
+        run_id=run_id,
+        timestamp="2026-12-28T18:00:00+00:00",
+        ended_at="2026-12-28T18:00:10+00:00",
+        status="done",
+        source="chat",
+        thread_id=temp_conv,
+        agent_name="nexus",
+        domain=None,
+        confidence=None,
+        reasoning=None,
+        input_query="Convert Ari's playlist",
+        output_response="Done",
+        model_tier="low",
+        model_name="gemini-3.5-flash-lite",
+        input_tokens=100,
+        output_tokens=20,
+        cached_tokens=0,
+        reasoning_tokens=0,
+        cost_usd=0.001,
+        cache_savings_usd=0.0,
+        latency_seconds=10.0,
+        tool_calls=[],
+        subagents_count=0,
+        trace_events=[],
+        metadata={},
+    )
+
+    filtered = list_run_records(limit=20, conversation_id=temp_conv)
+    assert len(filtered) >= 1
+    row = next(r for r in filtered if r["run_id"] == run_id)
+    assert row["conversation_title"] == "Ari Spotify Playlist Audit"
+
+    snap = get_run_record(run_id)
+    assert snap is not None
+    assert snap["conversation_title"] == "Ari Spotify Playlist Audit"
+
+
 def test_reconcile_interrupted_runs_recovers_stranded_chat_turn(temp_conv):
     """Verify orphaned running turns are finalized as interrupted and recover subagent output + trace into Chat."""
     log_message(

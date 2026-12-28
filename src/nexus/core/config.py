@@ -71,8 +71,10 @@ class EngineSettings(BaseSettings):
     anthropic_thinking_max_tokens: int = 16384
     # Wall-clock execution timeouts (seconds) preventing hung external sockets/APIs from freezing worker threads:
     # - nexus_tool_timeout: Maximum wait for a single non-subagent tool batch (e.g. fetch_emails, web_search, CLI tools).
+    # - nexus_browser_task_timeout: Maximum total wall-clock budget for a multi-relay `run_browser_task` execution.
     # - nexus_subagent_timeout: Maximum total wall-clock budget for a single `spawn_subagent` worker loop.
     nexus_tool_timeout: int = 120
+    nexus_browser_task_timeout: int = 360
     nexus_subagent_timeout: int = 900
     # Subagent ReAct loop circuit breakers (`spawn_subagent` in `src/nexus/agent/subagent.py`):
     # Both fields live on `EngineSettings` (`pydantic_settings.BaseSettings`) and can be overridden in `.env`

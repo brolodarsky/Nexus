@@ -115,8 +115,10 @@ export interface RunSummary {
   filename: string;                 // JSON filename on disk in logs/runs/
   timestamp: string;                // ISO-8601 UTC execution timestamp
   status?: string;                  // Run lifecycle status ("running", "done", "error", "interrupted")
+  source?: string | null;           // Execution origin ("chat", "telegram", "mcp", "cli", "eval")
   thread_id: string;                // Conversation/LangGraph thread UUID
   conversation_id?: string | null;  // Linked Chat conversation UUID (null for CLI/eval runs)
+  conversation_title?: string | null; // Joined human title from `conversations.title` for sidebar grouping
   agent_name: string;               // Root agent name (e.g. "nexus")
   domain: string | null;            // Domain classification if applicable
   input_query: string;              // Full user query text
@@ -136,8 +138,10 @@ export interface RunSnapshot {
   run_id: string;
   timestamp: string;
   status?: string;
+  source?: string | null;
   thread_id: string;
   conversation_id?: string | null;
+  conversation_title?: string | null;
   agent_name: string;
   domain: string | null;
   confidence: number | null;
@@ -292,10 +296,18 @@ export async function autoGenerateConversationTitle(
   );
 }
 
-// Fetches recent structured run summaries from logs/runs/
-export async function getAgentRuns(limit = 50, agent?: string): Promise<RunSummary[]> {
+// Fetches recent structured run summaries from SQLite `runs` (supports legacy string `agent` arg or options object)
+export async function getAgentRuns(
+  limit = 80,
+  agentOrOptions?: string | { agent?: string; conversationId?: string }
+): Promise<RunSummary[]> {
   const params = new URLSearchParams({ limit: String(limit) });
-  if (agent) params.set("agent", agent);
+  if (typeof agentOrOptions === "string") {
+    if (agentOrOptions) params.set("agent", agentOrOptions);
+  } else if (agentOrOptions) {
+    if (agentOrOptions.agent) params.set("agent", agentOrOptions.agent);
+    if (agentOrOptions.conversationId) params.set("conversation_id", agentOrOptions.conversationId);
+  }
   return apiFetch<RunSummary[]>(`/api/agents/runs?${params.toString()}`);
 }
 

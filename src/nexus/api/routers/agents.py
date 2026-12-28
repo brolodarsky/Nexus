@@ -1250,12 +1250,16 @@ async def get_trace_blobs_batch_endpoint(req: TraceBlobBatchRequest):
 
 
 @router.get("/runs")
-async def get_agent_runs(limit: int = 50, agent: Optional[str] = None):
+async def get_agent_runs(
+    limit: int = 80,
+    agent: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+):
     """
-    Returns recent structured run snapshots from SQLite `runs`.
-    Supports filtering by agent name and custom limit.
+    Returns recent structured run snapshots from SQLite `runs` with joined conversation titles.
+    Supports filtering by agent name, conversation/thread UUID, and custom limit.
     """
-    return list_runs(limit=limit, agent=agent)
+    return list_runs(limit=limit, agent=agent, conversation_id=conversation_id)
 
 
 @router.get("/runs/{run_id}")

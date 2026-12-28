@@ -511,9 +511,13 @@ def reconcile_interrupted_runs(exclude_run_ids: Optional[set[str]] = None) -> li
     return reconciled
 
 
-def list_runs(limit: int = 50, agent: Optional[str] = None) -> list[dict[str, Any]]:
+def list_runs(
+    limit: int = 50,
+    agent: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
     """Lists recent run summaries ordered from newest to oldest from SQLite `runs`."""
-    return list_run_records(limit=limit, agent=agent)
+    return list_run_records(limit=limit, agent=agent, conversation_id=conversation_id)
 
 
 def _enrich_snapshot_with_subagents(snapshot: dict[str, Any]) -> dict[str, Any]:

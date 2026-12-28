@@ -714,3 +714,121 @@ def test_v182_budget_defaults_slice_snapshot_guard_and_untrusted_popup_skip(
     ext_out = tools["browser_step"].invoke({"tab_id": 77, "click_ref": "f0_ext"})
     assert "OUTSIDE SANDBOX" in ext_out
     assert nav_calls == []
+
+
+def test_parent_tool_batch_timeout_cancels_detached_browser_relay_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `_invoke_tool_node_resilient` times out, detached `run_browser_task` must abort immediately without spawning zombie legs."""
+    import time
+    from langchain_core.tools import tool as lc_tool
+    from langgraph.prebuilt import ToolNode
+    from nexus.agent.runtime import _invoke_tool_node_resilient
+
+    legs_started: list[int] = []
+    read_calls = {"n": 0}
+
+    def fake_read_tabs(**_kw: Any) -> dict[str, Any]:
+        read_calls["n"] += 1
+        # Simulate a slow blocking browser RPC exceeding the parent batch timeout
+        time.sleep(0.30)
+        return {
+            "ok": True,
+            "bridge_version": "1.8.2",
+            "data": {
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "tabs": [
+                    {
+                        "tab_id": 505,
+                        "title": "Slow Tab",
+                        "url": "https://portal.example.com/slow",
+                        "ok": True,
+                        "char_count": 100,
+                        "cache_delta": "initial",
+                        "markdown": "# Slow",
+                    }
+                ],
+            },
+        }
+
+    def fake_invoke_llm(*, llm: Any, messages: list[Any], **_kw: Any) -> AIMessage:
+        return AIMessage(
+            content="",
+            tool_calls=[{"id": f"tc_{len(legs_started)}", "name": "browser_step", "args": {"tab_id": 505}}],
+        )
+
+    def fake_next_tracer(label: str, thread_id: Any = None):
+        if "leg" in label:
+            legs_started.append(len(legs_started) + 1)
+        tr = MagicMock()
+        return len(legs_started), f"subagent-{len(legs_started)}", tr
+
+    fake_base_llm = MagicMock()
+    fake_base_llm.bind_tools.return_value = MagicMock()
+    monkeypatch.setattr(bw, "get_chat_model", lambda **_kw: fake_base_llm)
+    monkeypatch.setattr(bw, "_invoke_llm_with_resilience", fake_invoke_llm)
+    monkeypatch.setattr(bw, "_next_subagent_tracer", fake_next_tracer)
+    monkeypatch.setattr(
+        bw,
+        "list_tabs",
+        lambda **_kw: {
+            "ok": True,
+            "data": {"tabs": [{"tab_id": 505, "title": "Slow", "url": "https://portal.example.com/slow", "active": True}]},
+        },
+    )
+    monkeypatch.setattr(bw, "read_tabs", fake_read_tabs)
+
+    @lc_tool
+    def run_browser_task_stub(goal: str) -> str:
+        """Stub delegating to execute_browser_task inside ToolNode."""
+        return bw.execute_browser_task(goal, tab_ids=[505], visual_mode="off", max_relays=4, steps_per_relay=4)
+
+    from types import SimpleNamespace
+
+    node = SimpleNamespace(
+        invoke=lambda state_in: {
+            "messages": [
+                run_browser_task_stub.invoke({"goal": state_in["messages"][-1].tool_calls[0]["args"]["goal"]})
+            ]
+        }
+    )
+    ai = AIMessage(content="", tool_calls=[{"id": "call_bt", "name": "run_browser_task_stub", "args": {"goal": "Slow scroll"}}])
+    res = _invoke_tool_node_resilient(node, {"messages": [ai]}, timeout_seconds=0.12)
+    msgs = res.get("messages", [])
+    assert len(msgs) == 1
+    assert msgs[0].status == "error"
+    assert "timed out" in str(msgs[0].content).lower()
+
+    # Wait past the slow RPC so the worker finishes its unwinding check; it MUST NOT start a 2nd read or 2nd leg
+    time.sleep(0.35)
+    assert read_calls["n"] == 1
+    assert len(legs_started) == 1
+
+
+def test_graph_traced_tool_node_uses_browser_task_timeout_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`traced_tool_node` must pass `nexus_browser_task_timeout + 15` (not 120s) for `run_browser_task` batches."""
+    from nexus.agent import graph
+
+    captured_timeout: dict[str, Any] = {}
+
+    def fake_invoke_resilient(node: Any, state: Any, timeout_seconds: Any = None) -> dict[str, Any]:
+        captured_timeout["value"] = timeout_seconds
+        return {"messages": []}
+
+    monkeypatch.setattr(graph, "_invoke_tool_node_resilient", fake_invoke_resilient)
+    monkeypatch.setattr(graph, "is_thread_cancelled", lambda _tid: False)
+    monkeypatch.setattr(graph.settings, "nexus_browser_task_timeout", 360)
+
+    state = {
+        "messages": [
+            AIMessage(
+                content="",
+                tool_calls=[{"id": "c1", "name": "run_browser_task", "args": {"goal": "Extract list"}}],
+            )
+        ]
+    }
+    graph.traced_tool_node(state)
+    assert captured_timeout["value"] == 375.0

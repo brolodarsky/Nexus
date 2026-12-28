@@ -367,6 +367,19 @@ const ChatHeader = memo(function ChatHeader({
                         </span>
                       </button>
 
+                      {/* 1-click deep-link into the Storyline Audit Log filtered to this conversation */}
+                      <a
+                        href={`/audit?conv=${encodeURIComponent(activeConvId)}`}
+                        role="menuitem"
+                        onClick={() => setIsMenuOpen(false)}
+                        className="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium text-text-secondary hover:text-accent-cyan hover:bg-accent-cyan/10 transition-colors text-left"
+                      >
+                        <svg className="w-3.5 h-3.5 text-text-muted shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                        </svg>
+                        <span>Open in Audit Log ↗</span>
+                      </a>
+
                       {/* Archive / Unarchive conversation action */}
                       {(isArchived ? onUnarchiveChat : onArchiveChat) && (
                         <>

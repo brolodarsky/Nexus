@@ -33,6 +33,7 @@ from nexus.agent.runtime import (
     _next_subagent_tracer,
     get_active_turn_provider,
     is_thread_cancelled,
+    is_tool_batch_cancelled,
     resolve_subagent_tools,
 )
 from nexus.agent.sanitization import extract_message_text, extract_message_thinking
@@ -411,6 +412,9 @@ def spawn_subagent(
             # Cancellation guard: abort subagent immediately if the parent turn was stopped by user
             if is_thread_cancelled(parent_convo) or is_thread_cancelled(parent_thread):
                 raise InterruptedError(f"Subagent #{serial} execution stopped by user via Stop & Revert.")
+            # Cooperative batch-timeout guard: exit immediately if enclosing ToolNode timed out and detached us
+            if is_tool_batch_cancelled():
+                raise TimeoutError(f"Subagent #{serial} aborted because parent tool batch timed out.")
 
             # Wall-clock deadline guard: fail cleanly with partial context if a subagent runs past its budget
             remaining_s = deadline - time.time()

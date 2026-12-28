@@ -158,6 +158,7 @@ export interface BrowserTimelineSummary {
   groups: BrowserRelayGroup[];
   screenshotCount: number;
   relayCount: number;
+  distinctRelayLegCount: number; // Unique (task_id, leg) count across relay legs (immune to interleaved Head Agent reads)
   changedCount: number;
   unchangedCount: number;
   blockedCount: number;
@@ -573,10 +574,15 @@ export function extractBrowserAuditTimeline(events: TraceEvent[]): BrowserTimeli
   }
 
   // Group chronologically by relay leg (or agent node for direct browser tool calls)
+  // Track distinct `(task_id, leg)` tuples separately so interleaved direct reads never inflate relay leg counts
+  const distinctRelayLegs = new Set<string>();
   const groups: BrowserRelayGroup[] = [];
   for (const step of steps) {
     const leg = typeof step.audit.leg === "number" ? step.audit.leg : null;
     const maxRelays = typeof step.audit.max_relays === "number" ? step.audit.max_relays : null;
+    if (leg !== null) {
+      distinctRelayLegs.add(`${step.audit.task_id || step.agentId}::${leg}`);
+    }
     const groupId = leg !== null ? `leg-${leg}-${step.audit.task_id || step.agentId}` : `agent-${step.agentId}`;
     const lastGroup = groups[groups.length - 1];
     if (lastGroup && lastGroup.id === groupId) {
@@ -584,7 +590,7 @@ export function extractBrowserAuditTimeline(events: TraceEvent[]): BrowserTimeli
     } else {
       groups.push({
         id: groupId,
-        label: leg !== null ? `Relay Leg ${leg}${maxRelays ? `/${maxRelays}` : ""}` : step.agentLabel,
+        label: leg !== null ? `Relay Leg ${leg}${maxRelays ? `/${maxRelays}` : ""}` : `${step.agentLabel} (Direct)`,
         leg,
         maxRelays,
         agentId: step.agentId,
@@ -598,6 +604,7 @@ export function extractBrowserAuditTimeline(events: TraceEvent[]): BrowserTimeli
     groups,
     screenshotCount,
     relayCount,
+    distinctRelayLegCount: distinctRelayLegs.size,
     changedCount,
     unchangedCount,
     blockedCount,

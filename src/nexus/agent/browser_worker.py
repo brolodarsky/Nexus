@@ -47,6 +47,7 @@ from nexus.agent.runtime import (
     _next_subagent_tracer,
     get_active_turn_provider,
     is_thread_cancelled,
+    is_tool_batch_cancelled,
 )
 from nexus.agent.sanitization import extract_message_text
 from nexus.core.config import settings
@@ -1515,11 +1516,35 @@ def execute_browser_task(
     worker_llm = worker_base_llm.bind_tools(worker_tools)
 
     t0 = time.time()
+    # Enforce an internal wall-clock deadline matching `settings.nexus_browser_task_timeout`
+    # so multi-relay loops wrap up cleanly before the outer `ToolNode` timeout fires.
+    task_timeout_s = float(getattr(settings, "nexus_browser_task_timeout", 360) or 360)
+    deadline = t0 + task_timeout_s
     final_status: str = "handoff"
     legs_run = 0
     total_steps = 0
+    aborted_by_parent_timeout = False
 
     for leg_idx in range(1, eff_max_relays + 1):
+        # Stop BEFORE allocating a tracer or emitting `agent_start` for a new relay leg if cancelled or expired
+        if is_tool_batch_cancelled():
+            aborted_by_parent_timeout = True
+            state.leg_summary = "Aborted: parent tool batch timed out."
+            state.handoff_batons.append(
+                {"leg": leg_idx, "status": "blocked", "summary": state.leg_summary, "remaining_steps": ""}
+            )
+            final_status = "blocked"
+            break
+        if is_thread_cancelled(parent_convo) or is_thread_cancelled(parent_thread):
+            raise InterruptedError("Browser worker cancelled by user via Stop & Revert.")
+        if time.time() >= deadline:
+            final_status = "handoff" if state.findings else "blocked"
+            state.leg_summary = f"Reached browser task wall-clock budget ({int(task_timeout_s)}s)."
+            state.handoff_batons.append(
+                {"leg": leg_idx, "status": final_status, "summary": state.leg_summary, "remaining_steps": ""}
+            )
+            break
+
         legs_run = leg_idx
         state.current_leg = leg_idx
         state.current_max_relays = eff_max_relays
@@ -1573,6 +1598,26 @@ def execute_browser_task(
             while browser_steps_in_leg < eff_steps_per_relay and llm_turns_in_leg < max_llm_turns_in_leg:
                 if is_thread_cancelled(parent_convo) or is_thread_cancelled(parent_thread):
                     raise InterruptedError("Browser worker cancelled by user via Stop & Revert.")
+                if is_tool_batch_cancelled():
+                    aborted_by_parent_timeout = True
+                    final_status = "blocked"
+                    state.leg_summary = "Aborted: parent tool batch timed out."
+                    state.handoff_batons.append(
+                        {"leg": leg_idx, "status": "blocked", "summary": state.leg_summary, "remaining_steps": ""}
+                    )
+                    state.persist_to_cache(parent_convo)
+                    local_tracer.agent_end("Aborted: parent tool batch timed out")
+                    break
+                if time.time() >= deadline:
+                    aborted_by_parent_timeout = True
+                    final_status = "handoff" if state.findings else "blocked"
+                    state.leg_summary = f"Reached browser task wall-clock budget ({int(task_timeout_s)}s)."
+                    state.handoff_batons.append(
+                        {"leg": leg_idx, "status": final_status, "summary": state.leg_summary, "remaining_steps": ""}
+                    )
+                    state.persist_to_cache(parent_convo)
+                    local_tracer.agent_end(f"Stopped at {int(task_timeout_s)}s wall-clock budget")
+                    break
 
                 llm_turns_in_leg += 1
                 prospective_step = browser_steps_in_leg + 1
@@ -1710,6 +1755,22 @@ def execute_browser_task(
                     else:
                         local_tracer.tool_result(tc_name, t_text, call_id=tc_id, metadata=step_meta)
                     leg_messages.append(t_msg)
+
+                    # Re-check cooperative parent timeout right after each blocking browser call
+                    # so a timed-out `read_tabs` never triggers another tool call or baton LLM turn.
+                    if is_tool_batch_cancelled():
+                        aborted_by_parent_timeout = True
+                        final_status = "blocked"
+                        state.leg_summary = "Aborted: parent tool batch timed out."
+                        state.handoff_batons.append(
+                            {"leg": leg_idx, "status": "blocked", "summary": state.leg_summary, "remaining_steps": ""}
+                        )
+                        state.persist_to_cache(parent_convo)
+                        local_tracer.agent_end("Aborted: parent tool batch timed out")
+                        break
+
+                if aborted_by_parent_timeout:
+                    break
 
                 if state.stuck_aborted:
                     final_status = "blocked"
@@ -1850,6 +1911,17 @@ def execute_browser_task(
         except InterruptedError:
             local_tracer.agent_end("Stopped by user")
             raise
+        except TimeoutError as exc:
+            # Raised by `_invoke_llm_with_resilience` / `_cooperative_sleep` on cooperative batch timeout
+            aborted_by_parent_timeout = True
+            final_status = "blocked"
+            state.leg_summary = str(exc) or "Aborted: parent tool batch timed out."
+            state.handoff_batons.append(
+                {"leg": leg_idx, "status": "blocked", "summary": state.leg_summary, "remaining_steps": ""}
+            )
+            state.persist_to_cache(parent_convo)
+            local_tracer.agent_end(f"Aborted: {exc}")
+            break
         except Exception as exc:
             state.leg_summary = f"Leg {leg_idx} failed: {exc}"
             state.handoff_batons.append(
@@ -1863,7 +1935,7 @@ def execute_browser_task(
             reset_hitl_execution_context(sub_ctx_token)
             reset_trace_thread_id(trace_token)
 
-        if final_status in ("completed", "blocked"):
+        if aborted_by_parent_timeout or final_status in ("completed", "blocked"):
             break
 
     elapsed_s = time.time() - t0

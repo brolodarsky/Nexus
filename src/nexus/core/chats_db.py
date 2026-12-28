@@ -742,28 +742,36 @@ def finalize_run_record(
         conn.commit()
 
 
-def list_run_records(limit: int = 50, agent: Optional[str] = None) -> list[dict[str, Any]]:
-    """Query indexed `runs` summaries newest-first without scanning JSON files on disk."""
+def list_run_records(
+    limit: int = 50,
+    agent: Optional[str] = None,
+    conversation_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Query indexed `runs` summaries newest-first with joined `conversations.title` metadata."""
     with _get_conn() as conn:
+        # Dynamic parameterized WHERE fragments prevent SQL injection while supporting optional filters
+        clauses: list[str] = []
+        params: list[Any] = []
         if agent:
-            rows = conn.execute(
-                """
-                SELECT * FROM runs
-                WHERE lower(agent_name) = lower(?)
-                ORDER BY timestamp DESC
-                LIMIT ?
-                """,
-                (agent, max(1, int(limit))),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                """
-                SELECT * FROM runs
-                ORDER BY timestamp DESC
-                LIMIT ?
-                """,
-                (max(1, int(limit)),),
-            ).fetchall()
+            clauses.append("lower(r.agent_name) = lower(?)")
+            params.append(agent)
+        if conversation_id:
+            clauses.append("(r.conversation_id = ? OR r.thread_id = ?)")
+            params.extend([conversation_id, conversation_id])
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        # LEFT JOIN preserves headless CLI/eval/MCP runs whose `conversation_id` is NULL
+        rows = conn.execute(
+            f"""
+            SELECT r.*, c.title AS conversation_title
+            FROM runs r
+            LEFT JOIN conversations c ON c.id = r.conversation_id
+            {where_sql}
+            ORDER BY r.timestamp DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        ).fetchall()
 
         summaries: list[dict[str, Any]] = []
         for r in rows:
@@ -779,6 +787,7 @@ def list_run_records(limit: int = 50, agent: Optional[str] = None) -> list[dict[
                 "source": r["source"],
                 "thread_id": r["thread_id"] or "unspecified",
                 "conversation_id": r["conversation_id"],
+                "conversation_title": r["conversation_title"],
                 "agent_name": r["agent_name"],
                 "domain": r["domain"],
                 "input_query": full_query,
@@ -799,13 +808,26 @@ def get_run_record(run_id: str) -> dict[str, Any] | None:
     """Load one complete run record and its ordered `trace_events` from SQLite by `run_id`."""
     with _get_conn() as conn:
         row = conn.execute(
-            "SELECT * FROM runs WHERE run_id = ? LIMIT 1",
+            """
+            SELECT r.*, c.title AS conversation_title
+            FROM runs r
+            LEFT JOIN conversations c ON c.id = r.conversation_id
+            WHERE r.run_id = ?
+            LIMIT 1
+            """,
             (run_id,),
         ).fetchone()
         if not row:
             # Support partial ID prefix matching cleanly
             row = conn.execute(
-                "SELECT * FROM runs WHERE run_id LIKE ? ORDER BY timestamp DESC LIMIT 1",
+                """
+                SELECT r.*, c.title AS conversation_title
+                FROM runs r
+                LEFT JOIN conversations c ON c.id = r.conversation_id
+                WHERE r.run_id LIKE ?
+                ORDER BY r.timestamp DESC
+                LIMIT 1
+                """,
                 (f"%{run_id}%",),
             ).fetchone()
         if not row:
@@ -834,6 +856,7 @@ def get_run_record(run_id: str) -> dict[str, Any] | None:
             "source": row["source"],
             "thread_id": row["thread_id"] or "unspecified",
             "conversation_id": row["conversation_id"],
+            "conversation_title": row["conversation_title"],
             "agent_name": row["agent_name"],
             "domain": row["domain"],
             "confidence": row["confidence"],

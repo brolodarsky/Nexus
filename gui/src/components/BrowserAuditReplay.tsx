@@ -381,8 +381,14 @@ export default function BrowserAuditReplay({
         <div className="glass-card px-3 py-2.5">
           <div className="text-[0.62rem] font-mono uppercase text-text-muted">Relay Legs</div>
           <div className="text-sm font-bold text-amber-300 font-mono mt-0.5">
-            {timeline.groups.length} leg{timeline.groups.length === 1 ? "" : "s"}
-            {timeline.relayCount > 0 ? ` (${timeline.relayCount} 🔁)` : ""}
+            {timeline.distinctRelayLegCount > 0 ? (
+              <>
+                {timeline.distinctRelayLegCount} leg{timeline.distinctRelayLegCount === 1 ? "" : "s"}
+                {timeline.relayCount > 0 ? ` (${timeline.relayCount} 🔁)` : ""}
+              </>
+            ) : (
+              <span className="text-text-secondary text-xs font-normal">Direct (0 relays)</span>
+            )}
           </div>
         </div>
         <div className="glass-card px-3 py-2.5">

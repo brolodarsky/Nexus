@@ -252,14 +252,18 @@ def traced_tool_node(state: NexusAgentState) -> dict:
     if is_thread_cancelled(thread_id):
         raise InterruptedError(f"Tool execution for thread '{thread_id}' stopped by user.")
 
-    # Use subagent timeout budget if this batch includes `spawn_subagent`, otherwise use per-tool timeout
+    # Use subagent timeout budget if this batch includes `spawn_subagent`, dedicated multi-relay budget for
+    # `run_browser_task`, and standard per-tool timeout for single deterministic calls.
     messages = state.get("messages", [])
     last_ai = messages[-1] if messages else None
     pending_calls = getattr(last_ai, "tool_calls", None) or []
     has_subagent = any(tc.get("name") == "spawn_subagent" for tc in pending_calls)
+    has_browser_task = any(tc.get("name") == "run_browser_task" for tc in pending_calls)
     batch_timeout = (
         float(getattr(settings, "nexus_subagent_timeout", 900) or 900) + 30.0
         if has_subagent
+        else float(getattr(settings, "nexus_browser_task_timeout", 360) or 360) + 15.0
+        if has_browser_task
         else float(getattr(settings, "nexus_tool_timeout", 120) or 120)
     )
 

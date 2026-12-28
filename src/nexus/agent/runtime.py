@@ -245,6 +245,21 @@ def is_thread_cancelled(thread_id: Optional[str]) -> bool:
         return event.is_set() if event else False
 
 
+# Per-batch cooperative cancellation event propagated via `ContextVar` into timeout wrapper threads.
+# When `_invoke_tool_node_resilient` hits `FuturesTimeoutError`, setting this event signals any detached
+# worker loop (`run_browser_task`, `spawn_subagent`, LLM retry backoff) to exit immediately instead of running blind.
+_current_tool_batch_cancel_event: contextvars.ContextVar[Optional[threading.Event]] = contextvars.ContextVar(
+    "_current_tool_batch_cancel_event",
+    default=None,
+)
+
+
+def is_tool_batch_cancelled() -> bool:
+    """Return True when the enclosing `_invoke_tool_node_resilient` batch timed out and detached this worker thread."""
+    ev = _current_tool_batch_cancel_event.get()
+    return ev.is_set() if ev is not None else False
+
+
 # ── Core & Subagent Capability-Attenuated Tool Sets ──────────────────────────
 
 # Literal union constraining subagent tool-binding profiles:
@@ -552,6 +567,9 @@ def _cooperative_sleep(seconds: float, thread_ids: Sequence[Optional[str]]) -> N
     """
     deadline = time.time() + max(0.0, seconds)
     while time.time() < deadline:
+        # Check cooperative parent tool-batch timeout cancellation so detached workers never sleep past timeout
+        if is_tool_batch_cancelled():
+            raise TimeoutError("Parent tool batch timed out; aborting detached worker.")
         # Check cancellation across all associated thread and conversation UUIDs
         for tid in thread_ids:
             if tid and is_thread_cancelled(tid):
@@ -598,6 +616,9 @@ def _invoke_llm_with_resilience(
     has_stripped_signatures = False
 
     while True:
+        # Abort immediately if the enclosing tool batch timed out and detached this worker thread
+        if is_tool_batch_cancelled():
+            raise TimeoutError("Parent tool batch timed out; aborting detached worker.")
         # Pre-inference cancellation check: abort immediately if user pressed Stop & Revert
         for tid in thread_ids:
             if tid and is_thread_cancelled(tid):
@@ -749,18 +770,28 @@ def _invoke_tool_node_resilient(
     batch_token = set_instruction_batch_id(uuid.uuid4().hex)
     try:
         if timeout_seconds is not None and timeout_seconds > 0:
-            # Copy ContextVars into the timeout wrapper thread so trace_thread_id, HITL context, and batch_id propagate
-            ctx = contextvars.copy_context()
-            executor = ThreadPoolExecutor(max_workers=1)
-            future = executor.submit(ctx.run, node.invoke, state_or_input)
+            # Bind a fresh `threading.Event` into `_current_tool_batch_cancel_event` before `copy_context()`
+            # so any detached thread spawned by `executor.submit` observes timeout cancellation cooperatively.
+            batch_cancel_event = threading.Event()
+            cancel_token = _current_tool_batch_cancel_event.set(batch_cancel_event)
+            executor: Optional[ThreadPoolExecutor] = None
             try:
+                # Copy ContextVars into the timeout wrapper thread so trace_thread_id, HITL context, batch_id, and cancel event propagate
+                ctx = contextvars.copy_context()
+                executor = ThreadPoolExecutor(max_workers=1)
+                future = executor.submit(ctx.run, node.invoke, state_or_input)
                 res = future.result(timeout=timeout_seconds)
                 executor.shutdown(wait=False)
                 return res
             except FuturesTimeoutError:
-                # Never call `shutdown(wait=True)` on timeout, or the caller blocks until the hung tool exits
-                executor.shutdown(wait=False, cancel_futures=True)
+                # Signal detached workers immediately before shutting down non-blockingly so zombie legs stop
+                batch_cancel_event.set()
+                if executor is not None:
+                    # Never call `shutdown(wait=True)` on timeout, or the caller blocks until the hung tool exits
+                    executor.shutdown(wait=False, cancel_futures=True)
                 return {"messages": _build_timeout_tool_messages(state_or_input, timeout_seconds)}
+            finally:
+                _current_tool_batch_cancel_event.reset(cancel_token)
         return node.invoke(state_or_input)
     except RuntimeError as exc:
         if "cannot schedule new futures after" not in str(exc).lower():
