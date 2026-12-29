@@ -126,6 +126,12 @@ def test_mcp_stdio_safety_and_resource(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "Unified Tools" in rendered_text
     assert "{shared_tools}" not in rendered_text
 
+    # Verify frontend diagnostics resource resolves cleanly off stdout without expanding TOOLS
+    diag_resources = asyncio.run(mcp.read_resource("nexus://diagnostics/frontend"))
+    diag_text = "".join(getattr(part, "content", "") for part in diag_resources)
+    assert "# Nexus Frontend & Runtime Diagnostics" in diag_text
+    assert captured_stdout.getvalue() == ""
+
 
 def test_promoted_gmail_mutation_and_draft_tools(monkeypatch: pytest.MonkeyPatch) -> None:
     """`modify_emails`, `trash_emails`, and `create_email_draft` delegate cleanly with multi-account fallback."""

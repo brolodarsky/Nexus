@@ -164,6 +164,7 @@ This repository distinguishes between capabilities and constraints that define h
 | Script | Purpose | Usage |
 |---|---|---|
 | `audit_agent_health.py` | Deterministically audits subagent breaker rates, normal vs. synthesis KV-cache integrity, truncation/rework signals, and token percentiles from SQLite `chats.db` (`--db-path` override supported). | `python scripts/audit_agent_health.py [--days N] [--since YYYY-MM-DD] [--compare-since UTC_TS] [--db-path PATH] [--json]` |
+| `audit_frontend_health.py` | Aggregates live Next.js 16 `/_next/mcp` Redbox/runtime errors (source-mapped stack traces), `gui/.next/dev/logs/next-development.log`, teed `logs/nextjs.log`, and FastAPI `logs/uvicorn_err.log` / `logs/engine.log` into a compact `<8.5 KB` report. | `python scripts/audit_frontend_health.py [--port 3000] [--tail 300] [--include-info] [--json] [--fail-on-error]` |
 | `audit_run_costs.py` | Queries SQLite `runs`, calculates token costs & prompt-caching savings ($ USD), and backfills missing cost fields. | `python scripts/audit_run_costs.py [--backfill] [--top 10] [--db-path PATH]` |
 | `release.py` | Compiles `.changeset/*.md` fragments into the changelog and bumps version. | `python scripts/release.py` |
 | `sync_vault.py` | Automatically commits and pushes the nested Vault repository (The Nested Heart). | `python scripts/sync_vault.py` |
@@ -191,7 +192,7 @@ This repository distinguishes between capabilities and constraints that define h
 | `src/nexus/api/routers/hitl.py` | HITL transaction endpoints: list pending, query lifecycle outcomes (`/outcomes`), approve with stale-base guard (`?force=true` override), reject with optional agent feedback reason, 3-way rebase (`/{id}/rebase`), rollback (`/{id}/rollback`), and recent revisions (`/revisions/recent`). | Via GUI or API |
 | `src/nexus/api/routers/tools.py` | Operational tools endpoints: resume/cover letter portfolio scanning, markdown editing, headless Chromium/Word rendering, and asset streaming. | Via GUI (`/tools`) or API |
 | `resume_engine/` | PDF and DOCX document compiler with YAML frontmatter `output_filename` export overrides (preserving Vault `.md` names/Wiki-Links), flush-right trailing date alignment on `H3`/`H4` headings (PDF flexbox + DOCX right tab stops), and page geometry budget metrics. Accessible via the Control Panel Tools page (`/tools`) or headless CLI. | GUI `/tools` or `node src/nexus/shared_tools/resume_engine/render.js` |
-| `start.ps1` | Syncs `.secrets/api_token` into `gui/.env.local` and launches the full Nexus Control Panel (FastAPI + Next.js). | `.\start.ps1` |
+| `start.ps1` | Syncs `.secrets/api_token` into `gui/.env.local`, launches the full Nexus Control Panel (FastAPI + Next.js), and tees Next.js stdout/stderr (ANSI-stripped) to `logs/nextjs.log`. | `.\start.ps1` |
 
 ## Architectural Methods
 

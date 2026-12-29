@@ -1282,11 +1282,37 @@ const REMARK_PLUGINS_WITH_BREAKS: PluggableList = [
   remarkSoftBreaks,
 ];
 
+// rehypeKatexQuiet: Wraps `rehype-katex` to suppress KaTeX's unconditional `No character metrics for ...`
+// console.warn spam (katex.mjs ignores `strict: false` for missing Unicode/emoji glyph metrics in `\text{...}`).
+// Kept lazy (not called at module top level) so test harnesses that stub `rehype-katex` with objects still load cleanly.
+export function rehypeKatexQuiet(
+  options?: Parameters<typeof rehypeKatex>[0],
+  katexPlugin: typeof rehypeKatex = rehypeKatex
+): ReturnType<typeof rehypeKatex> {
+  const baseTransformer = katexPlugin(options);
+  // Preserve `rehype-katex`'s exact `(tree: Root, file: VFile) => undefined` signature for Unified's `.use(...)` typing
+  return function quietKatexTransformer(...transformerArgs: Parameters<ReturnType<typeof rehypeKatex>>) {
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      if (typeof args[0] === "string" && args[0].startsWith("No character metrics for ")) {
+        return;
+      }
+      origWarn.apply(console, args);
+    };
+    try {
+      // `baseTransformer` is a synchronous HAST visitor in `rehype-katex`; restore `console.warn` immediately in `finally`
+      return baseTransformer(...transformerArgs);
+    } finally {
+      console.warn = origWarn;
+    }
+  };
+}
+
 // REHYPE_PLUGINS: Module-level static Rehype plugin array for KaTeX mathematical typesetting
 // and lowlight/highlight.js syntax coloring on explicitly language-tagged fenced code blocks (`detect: false`
 // prevents mis-highlighting untagged prose/email fences).
 const REHYPE_PLUGINS: PluggableList = [
-  [rehypeKatex, { strict: false, throwOnError: false }],
+  [rehypeKatexQuiet, { strict: false, throwOnError: false }],
   [rehypeHighlight, { detect: false, plainText: ["text", "txt", "plain"] }],
 ];
 

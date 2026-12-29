@@ -408,6 +408,33 @@ assert.deepStrictEqual(surfaces, [
 const bTimeline = extractBrowserAuditTimeline(events);
 assert.strictEqual(bTimeline.distinctRelayLegCount, 2, `Expected 2 distinct relay legs, got ${bTimeline.distinctRelayLegCount}`);
 assert.ok(bTimeline.groups.length >= 3, "Chronological interleaved groups remain intact");
+// Every chronological group must have a globally unique `id` for React keys even when direct/leg segments repeat
+const singleRunGroupIds = new Set(bTimeline.groups.map((g) => g.id));
+assert.strictEqual(
+  singleRunGroupIds.size,
+  bTimeline.groups.length,
+  `Expected unique group IDs on interleaved run, got: ${bTimeline.groups.map((g) => g.id).join(", ")}`
+);
+
+// Concatenated multi-run timeline (mirrors `/audit` `All Runs`) must keep unique `id`s while preserving contiguous merging
+const secondRunEvents = events.flatMap((e) =>
+  e.data?.browser_audit?.leg === 1 ? [e, { ...e, id: `${e.id}-dup` }] : [e]
+);
+const multiRunTimeline = extractBrowserAuditTimeline([...events, ...secondRunEvents]);
+const multiRunGroupIds = new Set(multiRunTimeline.groups.map((g) => g.id));
+assert.strictEqual(
+  multiRunGroupIds.size,
+  multiRunTimeline.groups.length,
+  `Expected unique group IDs across concatenated runs, got: ${multiRunTimeline.groups.map((g) => g.id).join(", ")}`
+);
+assert.ok(
+  multiRunTimeline.groups.some((g) => g.id.includes("--seg-2")),
+  "Repeated non-contiguous segments must receive `--seg-2` React key suffix"
+);
+assert.ok(
+  multiRunTimeline.groups.some((g) => g.steps.length === 2 && g.id === "leg-1-taskA--seg-2"),
+  "Contiguous steps within a repeated segment must still merge via `groupKey`"
+);
 
 // 6. Multi-run `runIdPrefix` scoping & `collectNavigableStoryActions` across runs + open relay leg
 const run1Story = buildAuditStoryline(events, { runStatus: "done", runIdPrefix: "run1:" });

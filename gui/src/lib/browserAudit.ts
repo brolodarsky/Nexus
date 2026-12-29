@@ -145,7 +145,8 @@ export interface BrowserAuditTimelineStep {
 }
 
 export interface BrowserRelayGroup {
-  id: string;
+  id: string; // Globally unique React key per chronological segment (adds `--seg-N` on repeated interleaved/multi-run segments)
+  groupKey: string; // Logical relay-leg or direct-agent key used solely to merge contiguous steps
   label: string;
   leg: number | null;
   maxRelays: number | null;
@@ -576,6 +577,8 @@ export function extractBrowserAuditTimeline(events: TraceEvent[]): BrowserTimeli
   // Group chronologically by relay leg (or agent node for direct browser tool calls)
   // Track distinct `(task_id, leg)` tuples separately so interleaved direct reads never inflate relay leg counts
   const distinctRelayLegs = new Set<string>();
+  // Track occurrences per logical `groupKey` so interleaved or multi-run segments never collide as duplicate React keys
+  const groupOccurrences = new Map<string, number>();
   const groups: BrowserRelayGroup[] = [];
   for (const step of steps) {
     const leg = typeof step.audit.leg === "number" ? step.audit.leg : null;
@@ -583,13 +586,16 @@ export function extractBrowserAuditTimeline(events: TraceEvent[]): BrowserTimeli
     if (leg !== null) {
       distinctRelayLegs.add(`${step.audit.task_id || step.agentId}::${leg}`);
     }
-    const groupId = leg !== null ? `leg-${leg}-${step.audit.task_id || step.agentId}` : `agent-${step.agentId}`;
+    const groupKey = leg !== null ? `leg-${leg}-${step.audit.task_id || step.agentId}` : `agent-${step.agentId}`;
     const lastGroup = groups[groups.length - 1];
-    if (lastGroup && lastGroup.id === groupId) {
+    if (lastGroup && lastGroup.groupKey === groupKey) {
       lastGroup.steps.push(step);
     } else {
+      const occurrence = (groupOccurrences.get(groupKey) ?? 0) + 1;
+      groupOccurrences.set(groupKey, occurrence);
       groups.push({
-        id: groupId,
+        id: occurrence === 1 ? groupKey : `${groupKey}--seg-${occurrence}`,
+        groupKey,
         label: leg !== null ? `Relay Leg ${leg}${maxRelays ? `/${maxRelays}` : ""}` : `${step.agentLabel} (Direct)`,
         leg,
         maxRelays,

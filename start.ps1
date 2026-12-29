@@ -63,6 +63,8 @@ if (-not (Test-Path $LOGS_DIR)) {
 }
 $uvicornLog = Join-Path $LOGS_DIR "uvicorn.log"
 $uvicornErr = Join-Path $LOGS_DIR "uvicorn_err.log"
+# Tee Next.js dev server stdout/stderr here so agents can inspect HTTP 4xx/5xx & [browser] lines
+$nextjsLog  = Join-Path $LOGS_DIR "nextjs.log"
 
 # ArgumentList escaping directive:
 # We pass -ArgumentList as a single escaped string with literal quotes (`\"*.db*\"` and `\"*.sqlite*\"`).
@@ -170,12 +172,45 @@ if ($lanIp) {
 Write-Host "  → Press Ctrl+C to shut down" -ForegroundColor DarkGray
 Write-Host ""
 
+$nextLogStream = $null
+$nextLogWriter = $null
 try {
     Set-Location $GUI_DIR
+    # Keep ANSI terminal colors active in our live console even though stdout/stderr are piped for teeing
+    $env:FORCE_COLOR = "1"
+    # Open `logs/nextjs.log` with ReadWrite sharing so external readers never hit Windows file-locking errors
+    $nextLogStream = [System.IO.FileStream]::new(
+        $nextjsLog,
+        [System.IO.FileMode]::Create,
+        [System.IO.FileAccess]::Write,
+        [System.IO.FileShare]::ReadWrite
+    )
+    # UTF-8 without BOM (`$false`) and AutoFlush (`$true`) ensure lines hit disk immediately for tailing
+    $nextLogWriter = [System.IO.StreamWriter]::new($nextLogStream, (New-Object System.Text.UTF8Encoding($false)))
+    $nextLogWriter.AutoFlush = $true
+
     # -H 0.0.0.0: Binds the Next.js dev server to all network interfaces so mobile browsers over LAN or Tailscale can connect
     # -p 3000: Specifies the frontend HTTP port
-    npx next dev -H 0.0.0.0 -p 3000
+    # `2>&1` merges stderr into the pipeline so PowerShell ErrorRecord wrappers get unwrapped cleanly
+    & npx.cmd next dev -H 0.0.0.0 -p 3000 2>&1 | ForEach-Object {
+        $line = if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            $_.Exception.Message
+        } else {
+            [string]$_
+        }
+        # Mirror colored output to the interactive terminal and write ANSI-stripped text to `logs/nextjs.log`
+        [Console]::WriteLine($line)
+        $cleanLine = $line -replace '\x1b\[[0-9;]*[A-Za-z]', ''
+        $nextLogWriter.WriteLine($cleanLine)
+    }
 } finally {
+    # Flush and close the Next.js tee writer/stream before terminating the backend process tree
+    if ($nextLogWriter) {
+        try { $nextLogWriter.Flush(); $nextLogWriter.Dispose() } catch {}
+    }
+    if ($nextLogStream) {
+        try { $nextLogStream.Dispose() } catch {}
+    }
     # Clean up backend when frontend exits
     # NOTE: taskkill /T kills the entire process tree. This is critical
     # because uvicorn --reload spawns child workers that survive if only

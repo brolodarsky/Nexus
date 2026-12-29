@@ -356,5 +356,44 @@ const { preprocessObsidianMarkdown, MARKDOWN_COMPONENTS, remarkSoftBreaks, remar
     );
   }
 
+  // Verify `rehypeKatexQuiet` suppresses KaTeX `No character metrics for ...` spam while forwarding genuine warnings
+  const { default: realRehypeKatex } = await import(
+    pathToFileURL(path.join(guiDir, "node_modules", "rehype-katex", "index.js")).href
+  );
+  const { rehypeKatexQuiet } = mod.exports;
+  assert.strictEqual(typeof rehypeKatexQuiet, "function", "rehypeKatexQuiet must be exported from MarkdownMessage.tsx");
+
+  const capturedWarnings = [];
+  const savedWarn = console.warn;
+  console.warn = (...args) => capturedWarnings.push(args.map(String).join(" "));
+  try {
+    const emojiProc = unified()
+      .use(remarkParse)
+      .use(remarkMath)
+      .use(remarkRehype)
+      .use(rehypeKatexQuiet, { strict: false, throwOnError: false }, realRehypeKatex);
+    await emojiProc.run(emojiProc.parse("$\\text{✏️ Edit ✨}$"));
+
+    // Verify genuine warnings from non-KaTeX plugins still propagate untouched
+    const warnProc = unified()
+      .use(remarkParse)
+      .use(remarkRehype)
+      .use(rehypeKatexQuiet, { strict: false, throwOnError: false }, () => () => {
+        console.warn("genuine warning");
+      });
+    await warnProc.run(warnProc.parse("hello"));
+  } finally {
+    console.warn = savedWarn;
+  }
+  assert.strictEqual(
+    capturedWarnings.filter((w) => w.startsWith("No character metrics for ")).length,
+    0,
+    `Expected zero KaTeX metric warnings, got: ${capturedWarnings.join(" | ")}`
+  );
+  assert(
+    capturedWarnings.includes("genuine warning"),
+    `Expected non-KaTeX warning to pass through, got: ${capturedWarnings.join(" | ")}`
+  );
+
   console.log("test_markdown_math.js: all assertions passed.");
 })();

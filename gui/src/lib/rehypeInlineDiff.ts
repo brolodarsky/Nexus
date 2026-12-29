@@ -24,8 +24,7 @@ import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import remarkRehype from "remark-rehype";
-import rehypeKatex from "rehype-katex";
-import { preprocessObsidianMarkdown, remarkHtmlBreaks } from "@/components/MarkdownMessage";
+import { preprocessObsidianMarkdown, rehypeKatexQuiet, remarkHtmlBreaks } from "@/components/MarkdownMessage";
 import { myersDiff, tokenizeWordsAndWhitespace } from "@/lib/markdownDiff";
 
 // Minimal structural types for Rehype HAST (Hypertext Abstract Syntax Tree) nodes
@@ -55,7 +54,7 @@ const beforeHastProcessor = unified()
   .use(remarkMath)
   .use(remarkHtmlBreaks)
   .use(remarkRehype)
-  .use(rehypeKatex, { strict: false, throwOnError: false });
+  .use(rehypeKatexQuiet, { strict: false, throwOnError: false });
 
 // hasClassName: Checks whether a HAST `element` carries a specific CSS class token (e.g. `"katex"`)
 function hasClassName(node: HastElement, targetClass: string): boolean {

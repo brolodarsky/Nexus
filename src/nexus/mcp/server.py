@@ -40,6 +40,7 @@ from nexus.core.config import EngineSettings
 from nexus.core.constants import resolve_model_config
 from nexus.core.conversation_cache import get_active_conversation_id, put_capture
 from nexus.core.engine_constitution import inject_root_instructions
+from nexus.core.frontend_diagnostics import collect_frontend_diagnostics_markdown
 from nexus.core.hitl_queue import (
     get_hitl_execution_context,
     reset_hitl_execution_context,
@@ -220,7 +221,7 @@ mcp = FastMCP(
         "IDE agents with native filesystem tools should use native tools for Engine code and local Vault reads "
         "(backed by the External Agent Adapter hook for HITL overlays and instruction sync), and route Vault writes "
         "(`modify_file`, `create_file`, `move_file`, `delete_file`, `archive_vault_asset`) through this server so changes stage into the "
-        "Nexus HITL GUI for review."
+        "Nexus HITL GUI for review. Read `nexus://diagnostics/frontend` to inspect live Next.js 16 Redbox/console and FastAPI backend errors."
     ),
 )
 
@@ -509,6 +510,14 @@ for _tool in TOOLS:
 def master_instructions_resource() -> str:
     """Return the hydrated `Vault/Master Instructions.md` constitutional prompt."""
     return inject_root_instructions()
+
+
+@mcp.resource("nexus://diagnostics/frontend")
+def frontend_diagnostics_resource() -> str:
+    """Return deduplicated live Next.js 16 Redbox errors, browser JSONL logs, terminal logs, and FastAPI errors."""
+    # Redirect any stray stdout noise to stderr so stdio JSON-RPC framing stays intact
+    with contextlib.redirect_stdout(sys.stderr):
+        return collect_frontend_diagnostics_markdown()
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
