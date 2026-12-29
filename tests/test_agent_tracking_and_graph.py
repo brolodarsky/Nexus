@@ -327,6 +327,34 @@ def test_invoke_tool_node_resilient_timeout_returns_error_tool_messages():
     assert "timed out" in last_msg.content.lower()
 
 
+def test_invoke_tool_node_resilient_standalone_without_stategraph_runtime():
+    """Verify `_invoke_tool_node_resilient` supplies a default LangGraph `Runtime()` when run outside a `StateGraph` (MCP `spawn_subagent` path)."""
+    from langchain_core.messages import AIMessage
+    from langchain_core.tools import tool
+    from langgraph.prebuilt import ToolNode
+    from nexus.agent.runtime import _invoke_tool_node_resilient
+
+    @tool
+    def echo_tool(val: str) -> str:
+        """Echo input value."""
+        return f"echo:{val}"
+
+    node = ToolNode([echo_tool], handle_tool_errors=True)
+    ai_msg = AIMessage(
+        content="",
+        tool_calls=[{"name": "echo_tool", "args": {"val": "mcp_ok"}, "id": "call_mcp_1", "type": "tool_call"}],
+    )
+
+    # Both timeout-wrapped and direct calls must succeed without `Missing required config key 'N/A' for 'tools'.`
+    out_timed = _invoke_tool_node_resilient(node, {"messages": [ai_msg]}, timeout_seconds=5.0)
+    assert out_timed["messages"][-1].content == "echo:mcp_ok"
+    assert out_timed["messages"][-1].tool_call_id == "call_mcp_1"
+
+    out_direct = _invoke_tool_node_resilient(node, {"messages": [ai_msg]})
+    assert out_direct["messages"][-1].content == "echo:mcp_ok"
+    assert out_direct["messages"][-1].tool_call_id == "call_mcp_1"
+
+
 def test_spawn_subagent_emits_error_telemetry_and_returns_report_on_failure(monkeypatch: pytest.MonkeyPatch):
     """Verify spawn_subagent catches unhandled LLM/tool failures, emits tool_error + agent_end, and returns an error report."""
     from nexus.agent import subagent as subagent_mod

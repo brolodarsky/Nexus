@@ -28,8 +28,14 @@ from typing import Any, Literal, Optional, Sequence
 # - SystemMessage: Ephemeral top-level instructions injected per LLM invocation
 # - ToolMessage: Output returned from executing a `@tool` function
 from langchain_core.messages import BaseMessage, SystemMessage, ToolMessage
+# ensure_config: Reads active LangChain RunnableConfig ContextVar (or returns an empty config dict outside graphs)
+from langchain_core.runnables.config import ensure_config
+# CONF / CONFIG_KEY_RUNTIME: LangGraph keys used to supply a standalone `Runtime` when `ToolNode` runs outside `StateGraph`
+from langgraph._internal._constants import CONF, CONFIG_KEY_RUNTIME
 # ToolNode: Prebuilt LangGraph node that executes tool calls emitted by an `AIMessage`
 from langgraph.prebuilt import ToolNode
+# Runtime: LangGraph execution runtime dataclass required by `ToolNode._func` (`context`, `store`, `stream_writer`)
+from langgraph.runtime import Runtime
 
 from nexus.agent.sanitization import _sanitize_messages_for_provider
 from nexus.core.cost import calculate_token_cost
@@ -724,6 +730,21 @@ def _invoke_llm_with_resilience(
 
 # ── Helper: Resilient ToolNode Execution with Timeout & Synchronous Fallback ─
 
+# Standalone execution guard: LangGraph's `ToolNode._func(input, config, runtime: Runtime)` requires
+# `config["configurable"]["__pregel_runtime"]`. Inside a `StateGraph` (`source="chat"`/`"telegram"`),
+# Pregel populates this automatically; when invoked directly over MCP (`spawn_subagent`), it is absent,
+# triggering `ValueError: Missing required config key 'N/A' for 'tools'.`
+def _ensure_tool_node_runtime_config() -> Optional[dict[str, Any]]:
+    """Return a `RunnableConfig` carrying a default `Runtime()` only when none is active in context."""
+    current_cfg = ensure_config()
+    configurable = current_cfg.get(CONF)
+    if isinstance(configurable, dict) and configurable.get(CONFIG_KEY_RUNTIME) is not None:
+        return None
+    merged_configurable = dict(configurable) if isinstance(configurable, dict) else {}
+    merged_configurable[CONFIG_KEY_RUNTIME] = Runtime()
+    return {**current_cfg, CONF: merged_configurable}
+
+
 def _build_timeout_tool_messages(state_or_input: dict[str, Any], timeout_seconds: float) -> list[ToolMessage]:
     """Synthesize error `ToolMessage`s for every pending tool call in the trailing `AIMessage` on timeout."""
     messages = state_or_input.get("messages", [])
@@ -766,6 +787,15 @@ def _invoke_tool_node_resilient(
     # Bind one batch UUID before `copy_context()` so parallel tool calls in a single `ToolNode` step
     # share the same batch tag and cannot bypass the write gate using a sibling read in the same turn.
     batch_token = set_instruction_batch_id(uuid.uuid4().hex)
+    # Inject a standalone `Runtime()` when running outside a LangGraph `StateGraph` (e.g. MCP `spawn_subagent`).
+    # Kept `None` when inside `StateGraph` so native Pregel runtime config and 1-arg mock stubs stay untouched.
+    runtime_cfg = _ensure_tool_node_runtime_config()
+
+    def _run_node(payload: dict[str, Any]) -> dict[str, Any]:
+        if runtime_cfg is not None:
+            return node.invoke(payload, config=runtime_cfg)
+        return node.invoke(payload)
+
     try:
         if timeout_seconds is not None and timeout_seconds > 0:
             # Bind a fresh `threading.Event` into `_current_tool_batch_cancel_event` before `copy_context()`
@@ -777,7 +807,7 @@ def _invoke_tool_node_resilient(
                 # Copy ContextVars into the timeout wrapper thread so trace_thread_id, HITL context, batch_id, and cancel event propagate
                 ctx = contextvars.copy_context()
                 executor = ThreadPoolExecutor(max_workers=1)
-                future = executor.submit(ctx.run, node.invoke, state_or_input)
+                future = executor.submit(ctx.run, _run_node, state_or_input)
                 res = future.result(timeout=timeout_seconds)
                 executor.shutdown(wait=False)
                 return res
@@ -790,7 +820,7 @@ def _invoke_tool_node_resilient(
                 return {"messages": _build_timeout_tool_messages(state_or_input, timeout_seconds)}
             finally:
                 _current_tool_batch_cancel_event.reset(cancel_token)
-        return node.invoke(state_or_input)
+        return _run_node(state_or_input)
     except RuntimeError as exc:
         if "cannot schedule new futures after" not in str(exc).lower():
             raise

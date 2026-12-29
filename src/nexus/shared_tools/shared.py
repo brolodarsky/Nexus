@@ -1790,7 +1790,8 @@ _FETCH_EMAILS_AUTO_BODY_CAP = 20
 # - summary: optional lightweight metadata dict from `list_messages()` used for graceful error fallback.
 # - service_cache: per-call cache mapping `account -> Gmail Resource` to avoid rebuilding Discovery clients.
 # - gmail_engine_mod: imported `nexus.shared_tools.gmail_engine` module reference.
-# - save_attachments: when True, stages raw attachments and non-pixel inline photos under `logs/email_attachments/<id>/`.
+# - save_attachments: when True, stages policy-allowed attachments and raster photos under `logs/email_attachments/<id>/`.
+# - save_attachments_filter: `"safe"` (default: jpeg/png/webp <= 5 MB + safe docs <= 25 MB) or `"images_only"` (jpeg/png/webp <= 5 MB only).
 # - Returns: structured dict with full body (up to `_BODY_CHAR_LIMIT`), non-text metadata, and `cache://email/<id>` key.
 def _hydrate_email_message_entry(
     msg_id: str,
@@ -1799,6 +1800,7 @@ def _hydrate_email_message_entry(
     service_cache: dict[str, object],
     gmail_engine_mod: Any,
     save_attachments: bool = False,
+    save_attachments_filter: Literal["safe", "images_only"] = "safe",
 ) -> Dict[str, Any]:
     """Fetch, cache verbatim (`cache://email/<id>` + attachment text), and format one full email entry."""
     last_exc: Optional[Exception] = None
@@ -1809,14 +1811,16 @@ def _hydrate_email_message_entry(
         try:
             if acc not in service_cache:
                 service_cache[acc] = gmail_engine_mod.get_gmail_service(account=acc)
-            # Only pass `save_attachments_dir` when explicitly requested so 3-arg test stubs remain compatible
+            # Only pass `save_attachments_dir` / `save_attachments_filter` when needed so legacy test stubs stay compatible
             if save_attachments:
-                msg = gmail_engine_mod.get_message(
-                    msg_id,
-                    account=acc,
-                    service=service_cache[acc],
-                    save_attachments_dir=gmail_engine_mod.ATTACHMENT_CACHE_DIR,
-                )
+                get_kwargs: Dict[str, Any] = {
+                    "account": acc,
+                    "service": service_cache[acc],
+                    "save_attachments_dir": gmail_engine_mod.ATTACHMENT_CACHE_DIR,
+                }
+                if save_attachments_filter != "safe":
+                    get_kwargs["save_attachments_filter"] = save_attachments_filter
+                msg = gmail_engine_mod.get_message(msg_id, **get_kwargs)
             else:
                 msg = gmail_engine_mod.get_message(msg_id, account=acc, service=service_cache[acc])
             resolved_acc = acc
@@ -1915,7 +1919,10 @@ def _hydrate_email_message_entry(
             attachment_lines = ""
             if sanitized_attachments:
                 att_summary = ", ".join(
-                    f"{a['filename']} ({a['mime_type']}, {a['size']})"
+                    (
+                        f"{a['filename']} ({a['mime_type']}, {a['size']})"
+                        + (f" [not saved: {a['skipped_reason']}]" if a.get("skipped_reason") else "")
+                    )
                     if isinstance(a, dict)
                     else str(a)
                     for a in sanitized_attachments
@@ -1981,7 +1988,8 @@ def _hydrate_email_message_entry(
 # - account: str = "all" targets all configured Gmail accounts or a single concrete alias/email.
 # - include_body: bool = False returns lightweight metadata + snippet by default (two-phase scan-then-hydrate); True hydrates up to 20 bodies immediately.
 # - message_ids: Optional[List[str]] = None batch-hydrates full bodies (plus cache://email/<id> & non-text notices) for exact selected Gmail IDs.
-# - save_attachments: bool = False saves raw attachments/inline photos to `logs/email_attachments/<id>/` when hydrating.
+# - save_attachments: bool = False saves policy-allowed attachments/raster photos to `logs/email_attachments/<id>/` when hydrating.
+# - save_attachments_filter: Literal["safe", "images_only"] = "safe" restricts disk staging to safe docs+raster images or raster images (<= 5 MB) only.
 @tool
 def fetch_emails(
     count: int = 10,
@@ -1991,6 +1999,7 @@ def fetch_emails(
     include_body: bool = False,
     message_ids: Optional[List[str]] = None,
     save_attachments: bool = False,
+    save_attachments_filter: Literal["safe", "images_only"] = "safe",
 ) -> str:
     """Two-phase Gmail scan & hydration (`cache://email/<id>`). Follow `[[Protocol - Email Triage]]` on sweeps.
 
@@ -2001,7 +2010,8 @@ def fetch_emails(
         account: `'all'`, `'default'`, or alias/email.
         include_body: Hydrate up to 20 bodies immediately.
         message_ids: Exact IDs to batch-hydrate.
-        save_attachments: Save attachments to `logs/email_attachments/<id>/`.
+        save_attachments: Stage policy-allowed files in `logs/email_attachments/<id>/` (blocks scripts/HTML/SVG/macros/archives).
+        save_attachments_filter: `'safe'` (default: jpeg/png/webp <= 5 MB + safe docs <= 25 MB) or `'images_only'` (jpeg/png/webp <= 5 MB only).
     """
     from nexus.shared_tools import gmail_engine
 
@@ -2035,6 +2045,7 @@ def fetch_emails(
                     service_cache=service_cache,
                     gmail_engine_mod=gmail_engine,
                     save_attachments=save_attachments,
+                    save_attachments_filter=save_attachments_filter,
                 )
                 for mid in deduped_ids
             ]
@@ -2100,6 +2111,7 @@ def fetch_emails(
                     service_cache=service_cache,
                     gmail_engine_mod=gmail_engine,
                     save_attachments=save_attachments,
+                    save_attachments_filter=save_attachments_filter,
                 )
             )
         return json.dumps(emails, ensure_ascii=False)

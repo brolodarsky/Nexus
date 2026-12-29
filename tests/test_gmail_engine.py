@@ -1240,4 +1240,258 @@ def test_create_draft_with_attachments_and_guards(
     assert "1 attachment(s)" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(
+    "filename,maintype,subtype",
+    [
+        ("installer.exe", "application", "x-msdownload"),
+        ("run.bat", "application", "x-bat"),
+        ("run.cmd", "application", "octet-stream"),
+        ("script.ps1", "text", "plain"),
+        ("drop.vbs", "text", "vbscript"),
+        ("app.js", "application", "javascript"),
+        ("setup.msi", "application", "x-msi"),
+        ("saver.scr", "application", "octet-stream"),
+        ("shortcut.lnk", "application", "x-ms-shortcut"),
+        ("shell.hta", "application", "hta"),
+        ("old.com", "application", "octet-stream"),
+        ("old.pif", "application", "octet-stream"),
+        ("lib.jar", "application", "java-archive"),
+        ("phish.html", "text", "html"),
+        ("phish.htm", "text", "html"),
+        ("vector.svg", "image", "svg+xml"),
+        ("macro.docm", "application", "vnd.ms-word.document.macroenabled.12"),
+        ("macro.xlsm", "application", "vnd.ms-excel.sheet.macroenabled.12"),
+        ("macro.pptm", "application", "vnd.ms-powerpoint.presentation.macroenabled.12"),
+        ("bundle.zip", "application", "zip"),
+        ("bundle.rar", "application", "vnd.rar"),
+        ("bundle.7z", "application", "x-7z-compressed"),
+        ("disk.iso", "application", "x-iso9660-image"),
+        # Spoofing & bypass attempts
+        ("spoofed_exec.exe", "image", "png"),
+        ("trailing_dot.exe.", "application", "pdf"),
+        ("double_ext.jpg.exe", "image", "jpeg"),
+        ("html_as_png.png", "text", "html"),
+        ("svg_as_png.svg", "image", "png"),
+        ("mystery.bin", "application", "octet-stream"),
+    ],
+)
+def test_save_attachments_blocks_dangerous_payloads_and_reports_reasons(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    filename: str,
+    maintype: str,
+    subtype: str,
+):
+    """Verify dangerous/spoofed/archive/unallowlisted payloads are never written to disk by default."""
+    monkeypatch.setattr(gmail_engine, "get_token_filename", lambda account="default": "token_gmail.json")
+    monkeypatch.setattr(gmail_engine, "resolve_account_display_name", lambda acc, tf: acc)
+
+    msg = EmailMessage()
+    msg["From"] = "unknown@example.com"
+    msg["To"] = "me@example.com"
+    msg["Subject"] = "Suspicious payload"
+    msg.set_content("Check attachment.")
+    msg.add_attachment(b"PAYLOAD" * 512, maintype=maintype, subtype=subtype, filename=filename)
+
+    fake_svc = MagicMock()
+    fake_svc.users.return_value.messages.return_value.get.return_value.execute.return_value = (
+        _make_raw_gmail_response(msg, "msg_blocked")
+    )
+
+    stage_root = tmp_path / "stage"
+    parsed = gmail_engine.get_message(
+        "msg_blocked",
+        account="default",
+        service=fake_svc,
+        save_attachments_dir=str(stage_root),
+    )
+
+    # Zero files written and per-message staging directory never created when every part is blocked
+    assert not (stage_root / "msg_blocked").exists()
+
+    all_parts = parsed["attachments"] + parsed["inline_media"]
+    assert len(all_parts) == 1
+    part = all_parts[0]
+    assert "saved_path" not in part
+    assert part.get("skipped_reason")
+    assert "[not saved:" in parsed["non_text_notice"]
+    assert "[not saved:" in gmail_engine.message_to_markdown(parsed)
+
+
+def test_save_attachments_safe_and_images_only_filters_and_size_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+):
+    """Verify safe docs + raster images <= 5 MB staging rules, images_only mode, caps, and fetch_emails forwarding."""
+    monkeypatch.setattr(chats_db, "DB_PATH", tmp_path / "test_chats.db")
+    chats_db.init_db()
+    monkeypatch.setattr(gmail_engine, "get_token_filename", lambda account="default": "token_gmail.json")
+    monkeypatch.setattr(gmail_engine, "resolve_account_display_name", lambda acc, tf: acc)
+
+    five_mb = 5 * 1024 * 1024
+    msg = EmailMessage()
+    msg["From"] = "trusted@example.com"
+    msg["To"] = "me@example.com"
+    msg["Subject"] = "Photos and Docs"
+    msg.set_content("See attached files.")
+    # Safe raster images (exact 5 MB boundary allowed; 5 MB + 1 blocked)
+    msg.add_attachment(b"\xff\xd8\xff" + b"J" * (five_mb - 3), maintype="image", subtype="jpeg", filename="exact_5mb.jpg")
+    msg.add_attachment(b"\x89PNG\r\n\x1a\n" + b"P" * (five_mb + 1 - 8), maintype="image", subtype="png", filename="over_5mb.png")
+    msg.add_attachment(b"RIFF" + b"W" * 4096, maintype="image", subtype="webp", filename="shot.webp")
+    # Non-allowlisted raster format (GIF >= 2 KB)
+    msg.add_attachment(b"GIF89a" + b"G" * 4096, maintype="image", subtype="gif", filename="anim.gif")
+    # Safe archival documents (including octet-stream fallback strictly on allowlisted .pdf)
+    msg.add_attachment(b"%PDF-1.4\n" + b"1" * 2048, maintype="application", subtype="pdf", filename="policy.pdf")
+    msg.add_attachment(b"%PDF-1.4\n" + b"2" * 2048, maintype="application", subtype="octet-stream", filename="scan.pdf")
+    msg.add_attachment(b"hello world\n" * 100, maintype="text", subtype="plain", filename="notes.txt")
+    # Blocked archive alongside safe payloads
+    msg.add_attachment(b"PK\x03\x04" + b"Z" * 1024, maintype="application", subtype="zip", filename="extras.zip")
+
+    fake_svc = MagicMock()
+    fake_svc.users.return_value.messages.return_value.get.return_value.execute.return_value = (
+        _make_raw_gmail_response(msg, "msg_mixed")
+    )
+
+    # 1. Default `"safe"` mode: allows jpeg (<=5MB), webp, pdf, octet-stream pdf, txt; blocks over_5mb.png, anim.gif, extras.zip
+    safe_dir = tmp_path / "safe"
+    parsed_safe = gmail_engine.get_message(
+        "msg_mixed", account="default", service=fake_svc, save_attachments_dir=str(safe_dir)
+    )
+    by_name_safe = {a["filename"]: a for a in parsed_safe["attachments"]}
+    assert Path(by_name_safe["exact_5mb.jpg"]["saved_path"]).exists()
+    assert Path(by_name_safe["shot.webp"]["saved_path"]).exists()
+    assert Path(by_name_safe["policy.pdf"]["saved_path"]).exists()
+    assert Path(by_name_safe["scan.pdf"]["saved_path"]).exists()
+    assert Path(by_name_safe["notes.txt"]["saved_path"]).exists()
+    assert "saved_path" not in by_name_safe["over_5mb.png"]
+    assert "5 MB staging cap" in by_name_safe["over_5mb.png"]["skipped_reason"]
+    assert "saved_path" not in by_name_safe["anim.gif"]
+    assert "unallowlisted" in by_name_safe["anim.gif"]["skipped_reason"]
+    assert "saved_path" not in by_name_safe["extras.zip"]
+    assert "blocked dangerous file extension '.zip'" in by_name_safe["extras.zip"]["skipped_reason"]
+    assert "over_5mb.png" in parsed_safe["non_text_notice"]
+    assert "extras.zip" in parsed_safe["non_text_notice"]
+
+    # 2. `"images_only"` mode: allows ONLY exact_5mb.jpg and shot.webp; skips PDFs/TXT with filter reason
+    img_dir = tmp_path / "images_only"
+    parsed_img = gmail_engine.get_message(
+        "msg_mixed",
+        account="default",
+        service=fake_svc,
+        save_attachments_dir=str(img_dir),
+        save_attachments_filter="images_only",
+    )
+    by_name_img = {a["filename"]: a for a in parsed_img["attachments"]}
+    assert Path(by_name_img["exact_5mb.jpg"]["saved_path"]).exists()
+    assert Path(by_name_img["shot.webp"]["saved_path"]).exists()
+    assert "saved_path" not in by_name_img["policy.pdf"]
+    assert "images_only filter" in by_name_img["policy.pdf"]["skipped_reason"]
+    assert "saved_path" not in by_name_img["notes.txt"]
+    assert "images_only filter" in by_name_img["notes.txt"]["skipped_reason"]
+    assert "saved_path" not in by_name_img["anim.gif"]
+    assert "images_only filter" in by_name_img["anim.gif"]["skipped_reason"]
+    assert "saved_path" not in by_name_img["over_5mb.png"]
+    assert "5 MB staging cap" in by_name_img["over_5mb.png"]["skipped_reason"]
+
+    # 3. Document staging cap respects MAX_ATTACHMENT_PARSE_BYTES
+    monkeypatch.setattr(gmail_engine, "MAX_ATTACHMENT_PARSE_BYTES", 500)
+    cap_dir = tmp_path / "doc_cap"
+    parsed_cap = gmail_engine.get_message(
+        "msg_mixed", account="default", service=fake_svc, save_attachments_dir=str(cap_dir)
+    )
+    by_name_cap = {a["filename"]: a for a in parsed_cap["attachments"]}
+    assert "saved_path" not in by_name_cap["policy.pdf"]
+    assert "staging cap" in by_name_cap["policy.pdf"]["skipped_reason"]
+
+    # 4. Invalid filter mode fails loudly with ValueError
+    with pytest.raises(ValueError, match="Invalid save_attachments_filter"):
+        gmail_engine.get_message(
+            "msg_mixed",
+            account="default",
+            service=fake_svc,
+            save_attachments_dir=str(tmp_path / "bad"),
+            save_attachments_filter="allow_all",
+        )
+
+    # 5. fetch_emails forwards save_attachments_filter="images_only" and caches [not saved: ...] summary
+    seen_calls: list[dict] = []
+    monkeypatch.setattr(gmail_engine, "list_available_accounts", lambda: ["default"])
+    monkeypatch.setattr(gmail_engine, "get_gmail_service", lambda account="default": MagicMock())
+
+    def fake_get_msg_filter(
+        message_id, account="default", service=None, *, save_attachments_dir=None, save_attachments_filter="safe"
+    ):
+        seen_calls.append({"dir": save_attachments_dir, "filter": save_attachments_filter})
+        return {
+            "id": message_id,
+            "account": account,
+            "thread_id": "th_f",
+            "date": "2026-12-28",
+            "sender": "trusted@example.com",
+            "subject": "Screenshot",
+            "labels": ["INBOX"],
+            "attachments": [
+                {
+                    "filename": "payload.exe",
+                    "mime_type": "application/x-msdownload",
+                    "size_bytes": 1000,
+                    "size": "1000 B",
+                    "disposition": "attachment",
+                    "skipped_reason": "blocked dangerous file extension '.exe'",
+                }
+            ],
+            "inline_media": [],
+            "has_non_text_content": True,
+            "non_text_notice": "Email contains non-plain-text content — 1 attachment(s): payload.exe [not saved: blocked dangerous file extension '.exe'].",
+            "body": "See screenshot.",
+        }
+
+    monkeypatch.setattr(gmail_engine, "get_message", fake_get_msg_filter)
+    tok = set_hitl_execution_context(conversation_id="conv-filter-test", thread_id="conv-filter-test")
+    try:
+        items = json.loads(
+            fetch_emails.invoke(
+                {
+                    "message_ids": ["msg_f1"],
+                    "account": "all",
+                    "save_attachments": True,
+                    "save_attachments_filter": "images_only",
+                }
+            )
+        )
+        assert seen_calls == [{"dir": gmail_engine.ATTACHMENT_CACHE_DIR, "filter": "images_only"}]
+        assert items[0]["attachments"][0]["skipped_reason"] == "blocked dangerous file extension '.exe'"
+        cached = conversation_cache.get_capture("conv-filter-test", "cache://email/msg_f1")
+        assert cached is not None
+        assert "[not saved: blocked dangerous file extension '.exe']" in cached["content"]
+    finally:
+        reset_hitl_execution_context(tok)
+
+    # 6. CLI --save-attachments-filter forwards cleanly
+    seen_cli: list[dict] = []
+
+    def fake_cli_get_message(msg_id, account="default", save_attachments_dir=None, save_attachments_filter="safe"):
+        seen_cli.append({"id": msg_id, "dir": save_attachments_dir, "filter": save_attachments_filter})
+        return {
+            "id": msg_id,
+            "thread_id": "t",
+            "subject": "S",
+            "sender": "a@b.com",
+            "to": "c@d.com",
+            "date": "2026-12-28",
+            "attachments": [],
+            "inline_media": [],
+            "body": "Body",
+        }
+
+    monkeypatch.setattr(gmail_engine, "get_message", fake_cli_get_message)
+    monkeypatch.setattr(
+        "sys.argv",
+        ["gmail_engine", "--read", "msg_cli", "--save-attachments", str(tmp_path), "--save-attachments-filter", "images_only"],
+    )
+    gmail_engine.main()
+    capsys.readouterr()
+    assert seen_cli == [{"id": "msg_cli", "dir": str(tmp_path), "filter": "images_only"}]
+
+
+
 

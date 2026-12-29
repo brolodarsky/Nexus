@@ -70,6 +70,110 @@ MAX_ATTACHMENT_PARSE_BYTES: int = 25 * 1024 * 1024
 MAX_DRAFT_ATTACHMENTS_BYTES: int = 25 * 1024 * 1024
 # Inline images smaller than 2 KB (e.g., 1x1 beacons, social icons) are skipped during disk staging
 MIN_INLINE_IMAGE_SAVE_BYTES: int = 2048
+# Cap staged raster image payloads (jpeg/png/webp) at 5 MB per `Protocol - Email Triage.md` visual inspection rule
+MAX_IMAGE_SAVE_BYTES: int = 5 * 1024 * 1024
+# Valid `save_attachments_filter` modes enforced before writing any MIME payload to disk
+SAVE_ATTACHMENT_FILTERS: frozenset[str] = frozenset({"safe", "images_only"})
+# Allowlisted raster image MIME types & extensions permitted for multimodal visual inspection
+_SAFE_RASTER_IMAGE_MIMES: frozenset[str] = frozenset({
+    "image/jpeg",
+    "image/jpg",
+    "image/png",
+    "image/webp",
+})
+_SAFE_RASTER_IMAGE_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+# Allowlisted document MIME types & extensions preserved for durable archival in `"safe"` mode
+_SAFE_DOCUMENT_MIMES: frozenset[str] = frozenset({
+    "application/pdf",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/msword",
+    "application/vnd.ms-excel",
+    "text/csv",
+    "text/tab-separated-values",
+    "text/plain",
+    "text/markdown",
+    "application/json",
+    "text/calendar",
+    "message/rfc822",
+})
+_SAFE_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset({
+    ".pdf",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".doc",
+    ".xls",
+    ".csv",
+    ".tsv",
+    ".txt",
+    ".md",
+    ".log",
+    ".json",
+    ".ics",
+    ".eml",
+})
+# Hard blocklist of executable, script, HTML, SVG, macro-enabled Office, and archive extensions.
+# Evaluated BEFORE allowlist matching so spoofed MIME headers (e.g. `invoice.exe` sent as `image/png`) never land on disk.
+_BLOCKED_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset({
+    # Windows/cross-platform executables, installers, shortcuts, and disk images
+    ".exe", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse", ".mjs",
+    ".wsf", ".wsh", ".msi", ".msp", ".scr", ".lnk", ".hta", ".com", ".pif", ".jar", ".dll",
+    ".reg", ".scf", ".msc", ".cpl", ".sh", ".bash", ".zsh", ".py", ".php", ".apk", ".app",
+    ".dmg", ".pkg", ".iso", ".img", ".vhd", ".vhdx",
+    # Active web markup / vector scripts capable of XSS or drive-by redirects when opened locally
+    ".html", ".htm", ".xhtml", ".shtml", ".mht", ".mhtml", ".svg", ".svgz",
+    # Macro-enabled Office formats
+    ".docm", ".dotm", ".xlsm", ".xltm", ".xlam", ".pptm", ".potm", ".ppam", ".ppsm",
+    # Compressed archives (can smuggle nested executables or zip bombs past MIME checks)
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".cab",
+})
+# Hard blocklist of dangerous MIME content types matching `_BLOCKED_ATTACHMENT_EXTENSIONS`
+_BLOCKED_ATTACHMENT_MIMES: frozenset[str] = frozenset({
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "text/vbscript",
+    "application/x-vbscript",
+    "application/x-msdownload",
+    "application/x-msdos-program",
+    "application/x-executable",
+    "application/x-dosexec",
+    "application/x-msi",
+    "application/x-bat",
+    "application/x-sh",
+    "application/x-shellscript",
+    "application/x-csh",
+    "application/x-powershell",
+    "application/x-python-code",
+    "text/x-python",
+    "application/x-httpd-php",
+    "application/java-archive",
+    "application/x-ms-shortcut",
+    "application/hta",
+    "application/vnd.ms-word.document.macroenabled.12",
+    "application/vnd.ms-word.template.macroenabled.12",
+    "application/vnd.ms-excel.sheet.macroenabled.12",
+    "application/vnd.ms-excel.template.macroenabled.12",
+    "application/vnd.ms-excel.addin.macroenabled.12",
+    "application/vnd.ms-powerpoint.presentation.macroenabled.12",
+    "application/vnd.ms-powerpoint.template.macroenabled.12",
+    "application/vnd.ms-powerpoint.addin.macroenabled.12",
+    "application/vnd.ms-powerpoint.slideshow.macroenabled.12",
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/x-rar-compressed",
+    "application/vnd.rar",
+    "application/x-7z-compressed",
+    "application/x-iso9660-image",
+    "application/vnd.ms-cab-compressed",
+})
+# Prefix identifying silent tracking-pixel skips so `non_text_notice` stays concise on marketing mail
+_TRACKING_PIXEL_SKIP_PREFIX: str = "skipped tiny inline image/tracking pixel"
 DEFAULT_TOKEN_FILENAME: str = "token_gmail.json"  # Primary cache; custom accounts use token_gmail_<email>.json
 ACCOUNTS_MAP_FILE: str = os.path.join(SECRETS_DIR, "gmail_accounts.json")
 USER_ID: str = "me"  # Gmail API alias for "the authenticated account" (no EMAIL_ADDRESS env var needed)
@@ -980,21 +1084,100 @@ def _extract_attachment_text(data: bytes, filename: str, mime_type: str) -> Opti
     return None
 
 
+# Signature breakdown for _classify_attachment_for_save:
+# - filename: Raw decoded filename from the MIME part (may contain path separators or trailing Windows dots).
+# - mime_type: Lowercase MIME content type string from the MIME header.
+# - size_bytes: Decoded payload byte length.
+# - is_inline_media: True for inline/Content-ID image, audio, or video parts.
+# - save_filter: `"safe"` (default: safe raster images <= 5 MB + safe docs <= 25 MB) or `"images_only"` (raster images <= 5 MB only).
+# - Returns tuple[bool, Optional[str]]: `(allowed_to_save, skipped_reason)`.
+def _classify_attachment_for_save(
+    filename: str,
+    mime_type: str,
+    size_bytes: int,
+    *,
+    is_inline_media: bool = False,
+    save_filter: str = "safe",
+) -> tuple[bool, Optional[str]]:
+    """Enforce code-level MIME, extension, and size-cap policy before staging an email payload to disk."""
+    normalized_filter = (save_filter or "safe").strip().lower()
+    if normalized_filter not in SAVE_ATTACHMENT_FILTERS:
+        allowed_modes = ", ".join(sorted(SAVE_ATTACHMENT_FILTERS))
+        raise ValueError(f"Invalid save_attachments_filter '{save_filter}'. Expected one of: {allowed_modes}.")
+
+    if size_bytes <= 0:
+        return False, "empty payload"
+
+    ct = (mime_type or "").strip().lower()
+    # Strip directory segments and trailing Windows dots/spaces so `invoice.exe.` cannot bypass extension checks
+    base_name = (filename or "").replace("\\", "/").split("/")[-1].strip().rstrip(" .")
+    ext = os.path.splitext(base_name.lower())[1]
+
+    # 1. Hard blocklist runs FIRST so dangerous extensions/MIMEs are rejected even if paired with spoofed headers
+    if ext in _BLOCKED_ATTACHMENT_EXTENSIONS:
+        return False, f"blocked dangerous file extension '{ext}'"
+    if ct in _BLOCKED_ATTACHMENT_MIMES:
+        return False, f"blocked dangerous MIME type '{ct}'"
+
+    # 2. Skip tiny inline tracking beacons and known pixel filenames without polluting `non_text_notice`
+    if is_inline_media and ct.startswith("image/") and (
+        size_bytes < MIN_INLINE_IMAGE_SAVE_BYTES
+        or (base_name and base_name.lower() in _TRACKING_PIXEL_NAMES)
+    ):
+        return False, f"{_TRACKING_PIXEL_SKIP_PREFIX} (< {MIN_INLINE_IMAGE_SAVE_BYTES // 1024} KB)"
+
+    # 3. Safe raster images (jpeg/png/webp) allowed in both modes, strictly capped at 5 MB
+    is_safe_image = ct in _SAFE_RASTER_IMAGE_MIMES and (not ext or ext in _SAFE_RASTER_IMAGE_EXTENSIONS)
+    if is_safe_image:
+        if size_bytes > MAX_IMAGE_SAVE_BYTES:
+            return (
+                False,
+                f"image exceeds {MAX_IMAGE_SAVE_BYTES // (1024 * 1024)} MB staging cap ({_format_byte_size(size_bytes)})",
+            )
+        return True, None
+
+    # 4. `images_only` mode refuses all non-image parts and non-allowlisted image subtypes (e.g. GIF/BMP/TIFF)
+    if normalized_filter == "images_only":
+        if ct.startswith("image/"):
+            return False, f"unsupported image type for images_only filter ('{ct}', ext '{ext or 'none'}')"
+        return False, f"skipped by images_only filter ({ct or 'unknown'}, ext '{ext or 'none'}')"
+
+    # 5. `safe` mode permits allowlisted archival documents (PDF/DOCX/XLSX/CSV/TXT/etc.) up to 25 MB.
+    # Permit `application/octet-stream` ONLY when the filename extension is strictly on the safe document allowlist
+    # so mailers omitting a document MIME type still archive safely without opening generic binary staging.
+    is_safe_doc = (
+        (ct in _SAFE_DOCUMENT_MIMES and (not ext or ext in _SAFE_DOCUMENT_EXTENSIONS))
+        or (ct == "application/octet-stream" and ext in _SAFE_DOCUMENT_EXTENSIONS)
+    )
+    if is_safe_doc:
+        if size_bytes > MAX_ATTACHMENT_PARSE_BYTES:
+            return (
+                False,
+                f"document exceeds {MAX_ATTACHMENT_PARSE_BYTES // (1024 * 1024)} MB staging cap ({_format_byte_size(size_bytes)})",
+            )
+        return True, None
+
+    # 6. Default-deny anything outside both safe allowlists (e.g. unknown binaries, audio/video blobs, `.dat`/`.bin`)
+    return False, f"blocked unallowlisted file type ({ct or 'unknown'}, ext '{ext or 'none'}')"
+
+
 # Signature breakdown:
 # - msg: email.message.Message parsed RFC 822 MIME tree.
 # - extract_text: When True, extracts text/Markdown from PDF, DOCX, XLSX, and CSV/TXT attachments in-memory.
-# - save_dir: Optional directory path; when provided, saves attachments and non-pixel inline media to disk.
+# - save_dir: Optional directory path; when provided, saves policy-allowed attachments and raster photos to disk.
+# - save_filter: `"safe"` (default: safe raster images <= 5 MB + safe docs <= 25 MB) or `"images_only"` (raster images <= 5 MB only).
 # - Returns dict with `attachments` (list[dict]), `inline_media` (list[dict]), and `cid_map` (dict[str, dict]).
 def _inspect_non_text_parts(
     msg: email_lib.message.Message,
     *,
     extract_text: bool = True,
     save_dir: Optional[str] = None,
+    save_filter: str = "safe",
 ) -> dict[str, Any]:
     """
     Walk the MIME tree and inventory every attachment, inline media part, and unnamed non-text part
     (e.g. PDFs, DOCX, XLSX, images, audio, calendar invites `text/calendar`, forwarded `message/rfc822`),
-    optionally extracting document text and staging binary/image payloads to `save_dir`.
+    optionally extracting document text and staging policy-allowed payloads to `save_dir`.
     """
     attachments: list[dict[str, Any]] = []
     inline_media: list[dict[str, Any]] = []
@@ -1053,19 +1236,29 @@ def _inspect_non_text_parts(
             if extracted:
                 entry["extracted_text"] = extracted
 
-        # Stage non-pixel attachments and inline photos to disk when `save_dir` is requested
+        # Stage only policy-approved payloads to disk when `save_dir` is requested (creating `save_dir` lazily)
         if save_dir and raw_bytes:
-            is_tiny_inline_pixel = is_inline_media and ct.startswith("image/") and (
-                size_bytes < MIN_INLINE_IMAGE_SAVE_BYTES
-                or (filename and filename.lower() in _TRACKING_PIXEL_NAMES)
+            allowed_to_save, skipped_reason = _classify_attachment_for_save(
+                filename=filename or "(unnamed)",
+                mime_type=ct,
+                size_bytes=size_bytes,
+                is_inline_media=is_inline_media,
+                save_filter=save_filter,
             )
-            if not is_tiny_inline_pixel:
+            if allowed_to_save:
                 os.makedirs(save_dir, exist_ok=True)
                 safe_fname = _sanitize_attachment_filename(filename or "(unnamed)", part_index, ct)
-                dest_path = os.path.abspath(os.path.join(save_dir, safe_fname))
-                with open(dest_path, "wb") as f:
-                    f.write(raw_bytes)
-                entry["saved_path"] = dest_path
+                save_root = os.path.abspath(save_dir)
+                dest_path = os.path.abspath(os.path.join(save_root, safe_fname))
+                # Defense-in-depth containment check verifying sanitized filename stays inside `save_root`
+                if os.path.commonpath([save_root, dest_path]) != save_root:
+                    entry["skipped_reason"] = "blocked unsafe resolved destination path"
+                else:
+                    with open(dest_path, "wb") as f:
+                        f.write(raw_bytes)
+                    entry["saved_path"] = dest_path
+            elif skipped_reason:
+                entry["skipped_reason"] = skipped_reason
 
         # Always index Content-ID references so HTML cid: tags resolve even if a mailer omitted/altered disposition
         if content_id:
@@ -1099,6 +1292,7 @@ def _build_non_text_notice(
 
     if attachments:
         # Highlight special non-plain-text MIME payloads (calendar invites, forwarded RFC822 messages)
+        # and surface code-level staging blocks/skips (e.g. blocked dangerous extensions or >5 MB images).
         labels = []
         for att in attachments:
             tag = ""
@@ -1106,11 +1300,21 @@ def _build_non_text_notice(
                 tag = "calendar invite: "
             elif att["mime_type"] == "message/rfc822":
                 tag = "forwarded email: "
-            labels.append(f"{tag}{att['filename']} ({att['mime_type']}, {att['size']})")
+            label = f"{tag}{att['filename']} ({att['mime_type']}, {att['size']})"
+            skipped_reason = str(att.get("skipped_reason") or "").strip()
+            if skipped_reason and not skipped_reason.startswith(_TRACKING_PIXEL_SKIP_PREFIX):
+                label += f" [not saved: {skipped_reason}]"
+            labels.append(label)
         clauses.append(f"{len(attachments)} attachment(s): {', '.join(labels)}")
 
     if inline_media:
-        media_labels = [f"{m['filename']} ({m['mime_type']}, {m['size']})" for m in inline_media]
+        media_labels = []
+        for m in inline_media:
+            label = f"{m['filename']} ({m['mime_type']}, {m['size']})"
+            skipped_reason = str(m.get("skipped_reason") or "").strip()
+            if skipped_reason and not skipped_reason.startswith(_TRACKING_PIXEL_SKIP_PREFIX):
+                label += f" [not saved: {skipped_reason}]"
+            media_labels.append(label)
         clauses.append(f"{len(inline_media)} inline media part(s): {', '.join(media_labels)}")
 
     html_img_count = len(ext_imgs) + len(data_imgs)
@@ -1330,6 +1534,7 @@ def get_message(
     *,
     extract_attachments: bool = True,
     save_attachments_dir: Optional[str] = None,
+    save_attachments_filter: str = "safe",
 ) -> dict[str, Any]:
     """
     Fetch a full message and convert its body into clean markdown.
@@ -1338,7 +1543,8 @@ def get_message(
     // account: Account email or alias owning this message (or 'all' to probe all configured accounts).
     // service: Optional pre-built Resource client.
     // extract_attachments: Extract text/Markdown from PDF, DOCX, XLSX, and CSV/TXT attachments in-memory.
-    // save_attachments_dir: Optional root directory; stages raw attachments/inline photos under `<dir>/<message_id>/`.
+    // save_attachments_dir: Optional root directory; stages policy-allowed attachments/photos under `<dir>/<message_id>/`.
+    // save_attachments_filter: `"safe"` (default: raster images <= 5 MB + safe docs <= 25 MB) or `"images_only"` (raster images <= 5 MB only).
 
     Returns:
         dict: id, account, thread_id, date, sender, to, cc, subject, labels, attachments, body (markdown).
@@ -1357,6 +1563,7 @@ def get_message(
                         service=svc,
                         extract_attachments=extract_attachments,
                         save_attachments_dir=save_attachments_dir,
+                        save_attachments_filter=save_attachments_filter,
                     )
                 except Exception as exc:
                     last_exc = exc
@@ -1383,6 +1590,7 @@ def get_message(
         msg,
         extract_text=extract_attachments,
         save_dir=msg_save_dir,
+        save_filter=save_attachments_filter,
     )
     body, html_media = _extract_body_and_media(msg, cid_map=mime_parts["cid_map"])
     non_text_notice = _build_non_text_notice(
@@ -1419,6 +1627,7 @@ def get_thread(
     *,
     extract_attachments: bool = True,
     save_attachments_dir: Optional[str] = None,
+    save_attachments_filter: str = "safe",
 ) -> list[dict[str, Any]]:
     """
     Fetch every message in a conversation thread (oldest first), each with a markdown body.
@@ -1427,7 +1636,8 @@ def get_thread(
     // account: Account email or alias owning this thread (or 'all' to probe configured accounts).
     // service: Optional pre-built Resource client.
     // extract_attachments: Extract text/Markdown from PDF, DOCX, XLSX, and CSV/TXT attachments in-memory.
-    // save_attachments_dir: Optional root directory for staging attachments/inline photos under `<dir>/<message_id>/`.
+    // save_attachments_dir: Optional root directory for staging policy-allowed attachments/photos under `<dir>/<message_id>/`.
+    // save_attachments_filter: `"safe"` (default) or `"images_only"`.
     """
     if service is None:
         if account.lower() == "all":
@@ -1442,6 +1652,7 @@ def get_thread(
                         service=svc,
                         extract_attachments=extract_attachments,
                         save_attachments_dir=save_attachments_dir,
+                        save_attachments_filter=save_attachments_filter,
                     )
                 except Exception as exc:
                     last_exc = exc
@@ -1459,6 +1670,7 @@ def get_thread(
             service=service,
             extract_attachments=extract_attachments,
             save_attachments_dir=save_attachments_dir,
+            save_attachments_filter=save_attachments_filter,
         )
         for m in thread.get("messages", [])
     ]
@@ -1469,14 +1681,17 @@ def save_message_attachments(
     account: str = "default",
     output_dir: Optional[str] = None,
     service: Optional[Resource] = None,
+    *,
+    save_attachments_filter: str = "safe",
 ) -> dict[str, Any]:
-    """Convenience helper to stage all non-pixel attachments and inline media for `message_id` onto disk."""
+    """Convenience helper to stage policy-allowed attachments and inline raster media for `message_id` onto disk."""
     return get_message(
         message_id,
         account=account,
         service=service,
         extract_attachments=True,
         save_attachments_dir=output_dir or ATTACHMENT_CACHE_DIR,
+        save_attachments_filter=save_attachments_filter,
     )
 
 
@@ -1983,6 +2198,8 @@ def _format_attachment_item(att: Any) -> str:
         base = f"{att.get('filename', '(unnamed)')} ({att.get('mime_type', 'application/octet-stream')}, {att.get('size', '?')})"
         if att.get("saved_path"):
             return f"{base} -> saved: {att['saved_path']}"
+        if att.get("skipped_reason"):
+            return f"{base} [not saved: {att['skipped_reason']}]"
         return base
     return str(att)
 
@@ -2126,7 +2343,13 @@ def main():
         const=ATTACHMENT_CACHE_DIR,
         default=None,
         metavar="DIR",
-        help="Save raw attachments and non-pixel inline media to DIR (defaults to logs/email_attachments/)",
+        help="Save policy-allowed attachments and raster photos (<= 5 MB) to DIR (defaults to logs/email_attachments/)",
+    )
+    parser.add_argument(
+        "--save-attachments-filter",
+        choices=sorted(SAVE_ATTACHMENT_FILTERS),
+        default="safe",
+        help="Staging filter for --save-attachments: 'safe' (raster images <= 5 MB + safe docs <= 25 MB) or 'images_only'",
     )
     parser.add_argument("--labels", action="store_true", help="List all label names and IDs")
     parser.add_argument("--json", action="store_true", help="Emit JSON instead of tables/markdown")
@@ -2211,12 +2434,22 @@ def main():
         return
 
     if args.read:
-        msg = get_message(args.read, account=args.account, save_attachments_dir=args.save_attachments)
+        msg = get_message(
+            args.read,
+            account=args.account,
+            save_attachments_dir=args.save_attachments,
+            save_attachments_filter=args.save_attachments_filter,
+        )
         _emit(json.dumps(msg, indent=2, ensure_ascii=False) if args.json else message_to_markdown(msg))
         return
 
     if args.thread:
-        msgs = get_thread(args.thread, account=args.account, save_attachments_dir=args.save_attachments)
+        msgs = get_thread(
+            args.thread,
+            account=args.account,
+            save_attachments_dir=args.save_attachments,
+            save_attachments_filter=args.save_attachments_filter,
+        )
         if args.json:
             _emit(json.dumps(msgs, indent=2, ensure_ascii=False))
         else:
