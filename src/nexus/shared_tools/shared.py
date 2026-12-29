@@ -2751,6 +2751,7 @@ def read_browser_tabs(
     annotate_refs: bool = True,
     selector: Optional[str] = None,
     text_filter: Optional[str] = None,
+    allow_save: bool = False,
     profile: Optional[str] = None,
 ) -> str:
     """Read live Chrome tabs concurrently to `cache://tab/<slug>` with optional slicing, refs, nav, scroll, click, media, or screenshot.
@@ -2772,6 +2773,7 @@ def read_browser_tabs(
         annotate_refs: Paint `[ref]` Set-of-Mark badges.
         selector: CSS scope selector.
         text_filter: Heading/text slice.
+        allow_save: Allow gated Save/Update clicks.
         profile: Chrome profile label/ID.
     """
     import time
@@ -2802,6 +2804,8 @@ def read_browser_tabs(
         extra_kwargs["selector"] = selector
     if text_filter is not None:
         extra_kwargs["text_filter"] = text_filter
+    if allow_save:
+        extra_kwargs["allow_save"] = True
     if isinstance(profile, str) and profile.strip():
         extra_kwargs["profile"] = profile.strip()
 
@@ -2830,6 +2834,7 @@ def read_browser_tabs(
                 "navigate_url": navigate_url,
                 "selector": selector,
                 "text_filter": text_filter,
+                "allow_save": bool(allow_save),
             },
             duration_ms=int((time.perf_counter() - t0) * 1000),
         ),
@@ -2944,17 +2949,19 @@ def close_browser_tabs(
 @tool
 def fill_browser_form(
     tab_id: int,
-    fields: Dict[str, Any],
+    fields: Optional[Dict[str, Any]] = None,
     submit_search: bool = False,
     profile: Optional[str] = None,
+    files: Optional[Dict[str, str]] = None,
 ) -> str:
-    """Draft-fill form controls by `[ref]` (never submits POST/mutating forms or fills passwords/payment/SSN).
+    """Draft-fill form controls or attach allowlisted local files by `[ref]` (blocks passwords/payment/SSN).
 
     Args:
         tab_id: Target Chrome `tab_id`.
-        fields: `{ref: value}` map (e.g. `{"f0_1": "Jane"}`).
+        fields: Optional `{ref: value}` map.
         submit_search: Safe Enter trigger for search/filter boxes only.
         profile: Chrome profile label/ID.
+        files: Optional `{ref: local_path}` map.
     """
     import time
     from nexus.shared_tools.browser_audit import (
@@ -2967,6 +2974,8 @@ def fill_browser_form(
     extra_kwargs: Dict[str, Any] = {}
     if submit_search:
         extra_kwargs["submit_search"] = True
+    if files:
+        extra_kwargs["files"] = files
     if isinstance(profile, str) and profile.strip():
         extra_kwargs["profile"] = profile.strip()
     result = fill_form(tab_id=tab_id, fields=fields, **extra_kwargs)
@@ -2978,6 +2987,7 @@ def fill_browser_form(
             result,
             source="direct_tool",
             requested_fields=fields,
+            requested_files=files,
             submit_search=bool(submit_search),
             duration_ms=int((time.perf_counter() - t0) * 1000),
         ),
@@ -3002,6 +3012,7 @@ def run_browser_task(
     visual_mode: Literal["auto", "always", "off"] = "auto",
     max_relays: int = 4,
     steps_per_relay: int = 15,
+    allow_save: bool = False,
 ) -> str:
     """Delegate multi-step browsing, layout exploration, or form drafting to a sandboxed cheap-model visual relay worker.
 
@@ -3015,6 +3026,7 @@ def run_browser_task(
         visual_mode: `"auto"`, `"always"`, or `"off"`.
         max_relays: Relay legs (`1-8`, default 4).
         steps_per_relay: Steps/leg (`2-30`, default 15).
+        allow_save: Allow gated Save/Update clicks.
     """
     from nexus.agent.browser_worker import execute_browser_task
 
@@ -3028,6 +3040,7 @@ def run_browser_task(
         visual_mode=visual_mode,
         max_relays=max_relays,
         steps_per_relay=steps_per_relay,
+        allow_save=allow_save,
     )
 
 

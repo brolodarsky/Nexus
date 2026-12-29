@@ -92,6 +92,8 @@ class BrowserReadRequest(BaseModel):
     include_refs: bool = Field(default=False, description="Stamp transient element refs onto visible form controls and non-submit buttons.")
     # Optional single-tab HTTP(S) navigation target (same-origin enforced on pinned tabs) before extraction
     navigate_url: Optional[str] = Field(default=None, description="Optional HTTP(S) URL to navigate a single target tab to before reading.")
+    # Opt-in two-tier save gate permitting local modal/profile Save/Update/Done/Confirm clicks while keeping send/apply/pay/delete hard-blocked
+    allow_save: bool = Field(default=False, description="Opt-in flag stamping and allowing gated profile/modal Save clicks while keeping send/apply/pay/delete hard-blocked.")
     # Optional SPA/page container scroll direction ('up', 'down', 'top', 'bottom') before extraction
     scroll_direction: Optional[str] = Field(default=None, description="Optional viewport scroll direction ('up', 'down', 'top', 'bottom').")
     # Number of viewport scroll passes (0-10) with virtual-DOM settle delay before extraction
@@ -137,9 +139,10 @@ class BrowserCloseRequest(BaseModel):
 
 # Schema describing the JSON payload accepted by `POST /api/browser/fill`
 class BrowserFillRequest(BaseModel):
-    """Request parameters for draft-filling form fields inside an open Chrome tab (never auto-submits mutating forms)."""
+    """Request parameters for draft-filling form fields and attaching allowlisted local files inside an open Chrome tab."""
     tab_id: int = Field(..., description="Target Chrome tab ID obtained from `list_tabs` / `read_tabs`.")
-    fields: Dict[str, Any] = Field(..., min_length=1, description="Mapping of element ref IDs (e.g. 'f0_1') to draft values.")
+    fields: Dict[str, Any] = Field(default_factory=dict, description="Mapping of element ref IDs (e.g. 'f0_1') to draft values.")
+    files: Optional[Dict[str, Dict[str, Any]]] = Field(default=None, description="Optional mapping of ref IDs to pre-validated encoded file payloads ({filename, mime_type, data_base64, size_bytes}).")
     submit_search: bool = Field(default=False, description="Opt-in safe client-side Enter trigger for idempotent search/filter inputs only (hard-blocks POST/un-methoded forms).")
     profile: Optional[str] = Field(default=None, description="Optional Chrome profile label or profile_id filter.")
 
@@ -1250,6 +1253,7 @@ async def read_browser_tabs_endpoint(req: BrowserReadRequest) -> Dict[str, Any]:
             "active_only": req.active_only,
             "max_chars": req.max_chars,
             "include_refs": req.include_refs,
+            "allow_save": req.allow_save,
             "navigate_url": req.navigate_url,
             "scroll_direction": req.scroll_direction,
             "scroll_passes": req.scroll_passes,
@@ -1299,14 +1303,65 @@ async def close_browser_tabs_endpoint(req: BrowserCloseRequest) -> Dict[str, Any
 
 @router.post("/fill", dependencies=[Depends(require_loopback_client), Depends(verify_api_token)])
 async def fill_browser_form_endpoint(req: BrowserFillRequest) -> Dict[str, Any]:
-    """Draft-fill form fields in an open Chrome tab using element refs (optional safe search trigger only)."""
+    """Draft-fill form fields and attach allowlisted local files in an open Chrome tab using element refs."""
+    total_items = len(req.fields or {}) + len(req.files or {})
+    if total_items == 0:
+        raise HTTPException(status_code=422, detail="Provide at least one entry in `fields` or `files`.")
+    if total_items > 50:
+        raise HTTPException(status_code=422, detail=f"Cannot fill more than 50 fields/files per call (received {total_items}).")
+    if req.files:
+        if len(req.files) > 5:
+            raise HTTPException(status_code=422, detail=f"Cannot upload more than 5 files per call (received {len(req.files)}).")
+        for ref_key, spec in req.files.items():
+            if not isinstance(spec, dict) or not spec.get("filename") or not spec.get("data_base64"):
+                raise HTTPException(status_code=422, detail=f"Invalid file payload for ref '{ref_key}'.")
+            if len(str(spec.get("data_base64"))) > 21_000_000:
+                raise HTTPException(status_code=413, detail=f"Encoded file payload for ref '{ref_key}' exceeds 15 MB binary limit.")
+    params: Dict[str, Any] = {
+        "tab_id": req.tab_id,
+        "fields": req.fields or {},
+        "submit_search": req.submit_search,
+    }
+    if req.files:
+        params["files"] = req.files
     return await bridge_manager.send_command(
         action="fill_form",
-        params={
-            "tab_id": req.tab_id,
-            "fields": req.fields,
-            "submit_search": req.submit_search,
-        },
-        timeout=20.0,
+        params=params,
+        timeout=30.0 if req.files else 20.0,
         profile=req.profile,
     )
+
+
+@router.post("/reload", dependencies=[Depends(require_loopback_client), Depends(verify_api_token)])
+async def reload_browser_extension_endpoint(profile: Optional[str] = None) -> Dict[str, Any]:
+    """Schedule a soft `chrome.runtime.reload()` on connected v1.9.0+ Chrome Extension session(s)."""
+    sessions = bridge_manager._match_sessions(profile, require_single=bool(profile and profile.strip()))
+    outcomes = await asyncio.gather(
+        *(bridge_manager._send_command_to_session(s, "reload_extension", {}, timeout=5.0) for s in sessions),
+        return_exceptions=True,
+    )
+    results = []
+    for sess, out in zip(sessions, outcomes):
+        if isinstance(out, BaseException):
+            results.append(
+                {
+                    "profile_id": sess.profile_id,
+                    "profile_label": sess.profile_label,
+                    "ok": False,
+                    "error": getattr(out, "detail", None) or str(out),
+                }
+            )
+        else:
+            results.append(
+                {
+                    "profile_id": sess.profile_id,
+                    "profile_label": sess.profile_label,
+                    "ok": True,
+                    **out,
+                }
+            )
+    return {
+        "requested_count": len(results),
+        "reloaded_count": sum(1 for r in results if r.get("ok")),
+        "profiles": results,
+    }

@@ -743,6 +743,7 @@ def _build_worker_tools(
     *,
     visual_mode: VisualMode,
     conversation_id: str,
+    allow_save: bool = False,
 ) -> list[Any]:
     """Construct the 4 compact, sandboxed `@tool` callables bound exclusively to this worker."""
 
@@ -836,6 +837,7 @@ def _build_worker_tools(
             annotate_refs=True,
             selector=selector,
             text_filter=text_filter,
+            allow_save=allow_save,
             profile=sandbox.profile,
         )
         state.visited_tabs.add(tab_id)
@@ -863,6 +865,7 @@ def _build_worker_tools(
                         "navigate_url": clean_nav,
                         "selector": selector,
                         "text_filter": text_filter,
+                        "allow_save": allow_save,
                     },
                     duration_ms=int((time.perf_counter() - step_t0) * 1000),
                     task_id=state.task_id,
@@ -916,6 +919,7 @@ def _build_worker_tools(
                             annotate_refs=True,
                             selector=selector,
                             text_filter=text_filter,
+                            allow_save=allow_save,
                             profile=sandbox.profile,
                         )
                         follow_tabs = (follow_res.get("data") or {}).get("tabs") or [] if follow_res.get("ok") else []
@@ -967,6 +971,7 @@ def _build_worker_tools(
                 include_refs=True,
                 capture_screenshot=True,
                 annotate_refs=True,
+                allow_save=allow_save,
                 profile=sandbox.profile,
             )
             fb_tabs = (fallback_res.get("data") or {}).get("tabs") or []
@@ -1030,6 +1035,7 @@ def _build_worker_tools(
                     "navigate_url": clean_nav,
                     "selector": selector,
                     "text_filter": text_filter,
+                    "allow_save": allow_save,
                 },
                 duration_ms=int((time.perf_counter() - step_t0) * 1000),
                 task_id=state.task_id,
@@ -1048,11 +1054,12 @@ def _build_worker_tools(
     @tool
     def browser_fill(
         tab_id: int,
-        fields: Dict[str, Any],
+        fields: Optional[Dict[str, Any]] = None,
+        files: Optional[Dict[str, str]] = None,
         submit_search: bool = False,
         verify_screenshot: bool = True,
     ) -> str:
-        """Draft-fill controls by `[ref]` ID (never placeholder text). Set `submit_search=True` on search/filter boxes to run search."""
+        """Draft-fill controls by `[ref]` ID or attach allowlisted local files via `files={ref: local_path}`. Set `submit_search=True` on search/filter boxes to run search."""
         fill_t0 = time.perf_counter()
         if not sandbox.is_tab_allowed(tab_id):
             state.action_log.append(f"DENIED browser_fill tab_id={tab_id} (outside sandbox)")
@@ -1062,6 +1069,7 @@ def _build_worker_tools(
                     {"ok": False, "error": err_msg, "data": {"tab_id": tab_id}},
                     source="browser_worker",
                     requested_fields=fields,
+                    requested_files=files,
                     submit_search=bool(submit_search),
                     duration_ms=int((time.perf_counter() - fill_t0) * 1000),
                     task_id=state.task_id,
@@ -1076,6 +1084,7 @@ def _build_worker_tools(
         res = fill_form(
             tab_id=tab_id,
             fields=fields,
+            files=files,
             submit_search=bool(submit_search),
             profile=sandbox.profile,
         )
@@ -1113,10 +1122,15 @@ def _build_worker_tools(
                 why = _sanitize_short_label(entry.get("reason") or st, 90)
                 field_diagnostics.append(f"{ref}{lbl_part}: {st} — {why}")
 
+        safe_field_keys = sorted(str(k) for k in (fields or {}).keys())
+        safe_file_keys = sorted(str(k) for k in (files or {}).keys())
+        logged_fill_map: Dict[str, Any] = dict(fields or {})
+        for f_ref, f_path in (files or {}).items():
+            logged_fill_map[str(f_ref)] = f"<file:{Path(str(f_path)).name}>"
         state.draft_fills.append(
             {
                 "tab_id": tab_id,
-                "fields": dict(fields),
+                "fields": logged_fill_map,
                 "filled_count": filled_count,
                 "blocked_count": blocked_count,
                 "skipped_count": skipped_count,
@@ -1145,6 +1159,7 @@ def _build_worker_tools(
                 include_refs=True,
                 capture_screenshot=True,
                 annotate_refs=True,
+                allow_save=allow_save,
                 profile=sandbox.profile,
             )
             v_tabs = (verify_res.get("data") or {}).get("tabs") or []
@@ -1166,7 +1181,7 @@ def _build_worker_tools(
         stuck_note = state.record_action_fingerprint(
             tab_id=tab_id,
             url=str(data.get("url") or ""),
-            action_key=f"fill:{sorted(str(k) for k in fields.keys())}:{bool(submit_search)}",
+            action_key=f"fill:{safe_field_keys}:{safe_file_keys}:{bool(submit_search)}",
             dom_text=";".join(field_diagnostics),
             failed_or_unchanged=not effective_ok,
         )
@@ -1175,6 +1190,7 @@ def _build_worker_tools(
                 res,
                 source="browser_worker",
                 requested_fields=fields,
+                requested_files=files,
                 submit_search=bool(submit_search),
                 verify_tab=verify_tab_obj,
                 duration_ms=int((time.perf_counter() - fill_t0) * 1000),
@@ -1407,6 +1423,7 @@ def execute_browser_task(
     visual_mode: VisualMode = "auto",
     max_relays: int = 4,
     steps_per_relay: int = 15,
+    allow_save: bool = False,
 ) -> str:
     """Run a sandboxed, multi-relay cheap-model browser worker and return a compact review receipt."""
     clean_goal = str(goal or "").strip()
@@ -1510,6 +1527,7 @@ def execute_browser_task(
         state,
         visual_mode=eff_visual,
         conversation_id=parent_convo,
+        allow_save=bool(allow_save),
     )
     worker_tools_by_name = {t.name: t for t in worker_tools}
     worker_base_llm = get_chat_model(tier=tier_arg, temperature=0.0)
@@ -1587,7 +1605,15 @@ def execute_browser_task(
                 )
 
             leg_messages: list[BaseMessage] = [
-                _build_system_message(_BROWSER_WORKER_SYSTEM_PROMPT, provider),
+                _build_system_message(
+                    _BROWSER_WORKER_SYSTEM_PROMPT
+                    + (
+                        "\n9. `allow_save=True` is enabled: `(save-gated)` Save/Update/Done/Confirm buttons may be clicked via `browser_step(click_ref=...)`, and local files may be attached via `browser_fill(files={ref: path})`."
+                        if allow_save
+                        else ""
+                    ),
+                    provider,
+                ),
                 HumanMessage(content=state.build_leg_prompt(leg_idx, eff_max_relays)),
             ]
 

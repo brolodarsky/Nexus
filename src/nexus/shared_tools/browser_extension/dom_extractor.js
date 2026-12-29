@@ -22,9 +22,10 @@
  * - `selector` (`string | null`, default `null`): Optional CSS selector scoping extraction to matching elements.
  * - `textFilter` (`string | null`, default `null`): Optional case-insensitive heading/text slice filter applied before truncation.
  */
-function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = null, textFilter = null) {
+function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = null, textFilter = null, allowSave = false) {
   const charBudget = typeof maxChars === "number" && maxChars > 0 ? maxChars : 20000;
   const stampRefs = Boolean(includeRefs);
+  const permitSaveRefs = Boolean(allowSave);
   const cssSelector = typeof selector === "string" && selector.trim() ? selector.trim() : null;
   const rawTextFilter = typeof textFilter === "string" && textFilter.trim() ? textFilter.trim() : null;
 
@@ -202,6 +203,14 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   // Catches icon-only mutating controls whose text is empty or symbolic (e.g. `class="delete-btn"` or `data-testid="save_button"`)
   const BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|submit|save|publish|relist|appeal|delete|payment|pay|checkout)[-_](?:btn|button)(?:$|[-_\s])/i;
+  // Two-tier safety split when `allowSave === true`: outbound/financial/destructive controls stay PERMANENTLY blocked
+  // while non-sensitive local modal/profile Save/Update/Done/Confirm controls expose `(save-gated)` refs.
+  const HARD_BLOCKED_CLICK_RE =
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out)\b/i;
+  const HARD_BLOCKED_ATTR_RE =
+    /(?:^|[-_\s])(?:send|publish|relist|appeal|delete|remove|payment|pay|checkout|apply|logout|signout)[-_](?:btn|button)(?:$|[-_\s])/i;
+  const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm)\b/i;
+  const GATED_SAVE_ATTR_RE = /(?:^|[-_\s])save[-_](?:btn|button)(?:$|[-_\s])/i;
 
   // Detects password, file, payment card, SSN, or banking controls inside a form so sensitive GET forms stay blocked
   const SENSITIVE_FORM_FIELD_RE =
@@ -325,28 +334,8 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return true;
   };
 
-  const isBlockedClickElement = (el) => {
-    if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
-    const tag = (el.tagName || "").toUpperCase();
-    // Distinguish explicit `<button type="submit">` from HTML5's implicit `el.type === "submit"`
-    // on un-typed `<button>` elements, which only submit when owned by a `<form>`
-    const explicitType = ((el.getAttribute && el.getAttribute("type")) || "").trim().toLowerCase();
-    const propType = (el.type || "").toLowerCase();
-    if (explicitType === "reset" || propType === "reset") return true;
-    const isSubmitControl =
-      explicitType === "submit" ||
-      (tag === "INPUT" && propType === "submit") ||
-      (tag === "BUTTON" &&
-        !explicitType &&
-        propType === "submit" &&
-        Boolean(el.form || (el.getAttribute && el.getAttribute("form")) || (el.closest && el.closest("form"))));
-    if (isSubmitControl && !isSafeReadOnlyGetSubmit(el)) {
-      return true;
-    }
-    if (el.hasAttribute && el.hasAttribute("data-e2e-send-text-button")) return true;
-
-    // Include semantic icon hints (`data-icon`, child `<svg data-icon>` / `<use href>`) so icon-only delete/save/pay
-    // buttons never bypass non-destructive safety checks even when visible text and aria-label are empty.
+  // Shared control signal collector used by both `isBlockedClickElement` and two-tier `isSafeGatedSaveControl`
+  const collectClickBundles = (el) => {
     let iconHintParts = "";
     try {
       const elDataIcon = el.getAttribute ? el.getAttribute("data-icon") || "" : "";
@@ -379,9 +368,6 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     ]
       .join(" ")
       .toLowerCase();
-    if (attrBundle.includes("send-button") || attrBundle.includes("send_button") || BLOCKED_ATTR_RE.test(attrBundle)) {
-      return true;
-    }
 
     const labelledByText = resolveAriaLabelledBy(el);
     const shadowHostLabel = resolveShadowHostLabel(el);
@@ -397,6 +383,89 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       .join(" ")
       .replace(/\s+/g, " ")
       .trim();
+    return { attrBundle, labelBundle };
+  };
+
+  // Returns true only when `allowSave` is active, the control is a local Save/Update/Done/Confirm button,
+  // no hard-blocked outbound/financial/destructive cue matches, and owning `<form>` has no password/payment/SSN inputs
+  // (note: `<input type="file">` IS allowed inside save-gated upload forms like Handshake `/docs/new`).
+  const isSafeGatedSaveControl = (el, precomputedBundles = null) => {
+    if (!permitSaveRefs || !el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.hasAttribute && el.hasAttribute("data-e2e-send-text-button")) return false;
+    const { attrBundle, labelBundle } = precomputedBundles || collectClickBundles(el);
+    if (attrBundle.includes("send-button") || attrBundle.includes("send_button")) return false;
+    if (HARD_BLOCKED_ATTR_RE.test(attrBundle) || (labelBundle && HARD_BLOCKED_CLICK_RE.test(labelBundle))) {
+      return false;
+    }
+    if (!GATED_SAVE_ATTR_RE.test(attrBundle) && !(labelBundle && GATED_SAVE_CLICK_RE.test(labelBundle))) {
+      return false;
+    }
+    const formEl = resolveOwnerForm(el);
+    if (formEl) {
+      const formControls = querySelectorAllDeep("input, textarea, select", formEl);
+      for (const ctrl of formControls) {
+        const cTag = (ctrl.tagName || "").toUpperCase();
+        const cType = ((ctrl.getAttribute && ctrl.getAttribute("type")) || ctrl.type || "").trim().toLowerCase();
+        if (cTag === "INPUT" && cType === "password") return false;
+        const sensitiveHostParts = [];
+        let sensHost = getShadowHost(ctrl);
+        while (sensHost && isSingleControlShadowHost(sensHost)) {
+          sensitiveHostParts.push(
+            sensHost.getAttribute && sensHost.getAttribute("autocomplete"),
+            sensHost.getAttribute && sensHost.getAttribute("name"),
+            sensHost.id,
+            sensHost.getAttribute && sensHost.getAttribute("label"),
+            sensHost.getAttribute && sensHost.getAttribute("aria-label")
+          );
+          sensHost = getShadowHost(sensHost);
+        }
+        const ctrlHaystack = [
+          ctrl.getAttribute && ctrl.getAttribute("autocomplete"),
+          ctrl.getAttribute && ctrl.getAttribute("name"),
+          ctrl.id,
+          ctrl.getAttribute && ctrl.getAttribute("aria-label"),
+          ctrl.getAttribute && ctrl.getAttribute("placeholder"),
+          ...sensitiveHostParts,
+        ]
+          .filter(Boolean)
+          .join(" ");
+        if (ctrlHaystack && SENSITIVE_FORM_FIELD_RE.test(ctrlHaystack)) return false;
+      }
+    }
+    return true;
+  };
+
+  const isBlockedClickElement = (el) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
+    const tag = (el.tagName || "").toUpperCase();
+    // Distinguish explicit `<button type="submit">` from HTML5's implicit `el.type === "submit"`
+    // on un-typed `<button>` elements, which only submit when owned by a `<form>`
+    const explicitType = ((el.getAttribute && el.getAttribute("type")) || "").trim().toLowerCase();
+    const propType = (el.type || "").toLowerCase();
+    if (explicitType === "reset" || propType === "reset") return true;
+    const bundles = collectClickBundles(el);
+    const { attrBundle, labelBundle } = bundles;
+
+    if (isSafeGatedSaveControl(el, bundles)) {
+      return false;
+    }
+
+    const isSubmitControl =
+      explicitType === "submit" ||
+      (tag === "INPUT" && propType === "submit") ||
+      (tag === "BUTTON" &&
+        !explicitType &&
+        propType === "submit" &&
+        Boolean(el.form || (el.getAttribute && el.getAttribute("form")) || (el.closest && el.closest("form"))));
+    if (isSubmitControl && !isSafeReadOnlyGetSubmit(el)) {
+      return true;
+    }
+    if (el.hasAttribute && el.hasAttribute("data-e2e-send-text-button")) return true;
+
+    if (attrBundle.includes("send-button") || attrBundle.includes("send_button") || BLOCKED_ATTR_RE.test(attrBundle)) {
+      return true;
+    }
+
     return Boolean(labelBundle && BLOCKED_CLICK_RE.test(labelBundle));
   };
 
@@ -966,7 +1035,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
 
     // Safety guard: reject if ANY extracted hint token matches mutating/destructive blocklists
     const hintHaystack = [selfCls, ...rawCandidates].join(" ").toLowerCase();
-    if (hintHaystack && (BLOCKED_CLICK_RE.test(hintHaystack) || BLOCKED_ATTR_RE.test(hintHaystack))) {
+    const activeClickRe = permitSaveRefs ? HARD_BLOCKED_CLICK_RE : BLOCKED_CLICK_RE;
+    const activeAttrRe = permitSaveRefs ? HARD_BLOCKED_ATTR_RE : BLOCKED_ATTR_RE;
+    if (hintHaystack && (activeClickRe.test(hintHaystack) || activeAttrRe.test(hintHaystack))) {
       return "";
     }
 
@@ -974,7 +1045,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       const cleaned = cleanToken(cand);
       if (cleaned) {
         // Double-check normalized multi-word text (e.g. `deleteRow` -> `delete row`) against safety regex
-        if (BLOCKED_CLICK_RE.test(cleaned)) return "";
+        if (activeClickRe.test(cleaned)) return "";
         return cleaned;
       }
     }
@@ -1003,7 +1074,8 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     // 1. Native <button>
     if (tag === "BUTTON") {
       if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
-      return { kind: "Button", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: true };
+      const saveTag = permitSaveRefs && isSafeGatedSaveControl(el) ? " (save-gated)" : "";
+      return { kind: "Button", stateSuffix: `${getControlStateSuffix(el, tag)}${saveTag}`, allowEmptyIcon: true };
     }
 
     // 2. Explicit ARIA interactive roles (skip form-control roles handled earlier in nodeToMarkdown)
@@ -1266,6 +1338,52 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return !el.parentElement || !isElementHidden(el.parentElement, false);
   };
 
+  // Preserves visually hidden `<input type="file">` controls (e.g. Handshake `Choose File`, MyGreenhouse `browse`)
+  // as long as the control is enabled and anchored inside a visible wrapper or linked to a visible `<label for=...>`.
+  const isAttachedFileInput = (el) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE || el.tagName.toUpperCase() !== "INPUT") return false;
+    const fType = ((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase();
+    if (fType !== "file" || isControlDisabled(el)) return false;
+
+    const isAncestorChainVisible = (startNode) => {
+      let curr = startNode;
+      let steps = 0;
+      while (curr && curr.nodeType === Node.ELEMENT_NODE) {
+        const cTag = (curr.tagName || "").toUpperCase();
+        if (cTag === "BODY" || cTag === "HTML") return steps > 0;
+        if (curr.hasAttribute && (curr.hasAttribute("hidden") || curr.getAttribute("aria-hidden") === "true")) {
+          return false;
+        }
+        try {
+          const st = window.getComputedStyle(curr);
+          if (st && (st.display === "none" || st.visibility === "hidden")) return false;
+        } catch (_e) {}
+        steps += 1;
+        curr = getParentOrHost(curr);
+      }
+      return steps > 0;
+    };
+
+    const parentAnchor = getParentOrHost(el);
+    if (parentAnchor && isAncestorChainVisible(parentAnchor)) return true;
+
+    const elId = el.id || "";
+    if (elId && typeof document.querySelector === "function") {
+      try {
+        const safeId =
+          typeof CSS !== "undefined" && typeof CSS.escape === "function"
+            ? CSS.escape(elId)
+            : elId.replace(/["\\]/g, "");
+        const root = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+        const lbl =
+          (root && typeof root.querySelector === "function" && root.querySelector(`label[for="${safeId}"]`)) ||
+          document.querySelector(`label[for="${safeId}"]`);
+        if (lbl && isAncestorChainVisible(lbl)) return true;
+      } catch (_e) {}
+    }
+    return false;
+  };
+
   // Checks if an element is visually hidden via inline attributes, computed CSS, or native `checkVisibility()`
   const isElementHidden = (el, skipBoilerplate) => {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
@@ -1288,6 +1406,8 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         return true;
       }
     }
+    // Allow enabled `<input type="file">` nodes disguised behind visible `Choose File` / `browse` buttons
+    if (isAttachedFileInput(el)) return false;
     if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") return true;
     const hoverLink = isHoverHiddenLink(el);
     // `display: contents` suppresses an element's own layout box while keeping children rendered
@@ -1832,14 +1952,40 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           ""
         ).trim();
         if (!btnVal) return "";
-        // Stamp ref on non-blocked action buttons and safe read-only `<form method="get">` filter submits
+        // Stamp ref on non-blocked action buttons, safe `<form method="get">` filter submits, and `allowSave` Save buttons
         if (stampRefs && btnVal.length <= 80 && !isBlockedClickElement(el)) {
           const refId = assignFormRef(el);
           if (refId) {
-            return `\n\`[Button: ${btnVal}, ref=${refId}]\`\n`;
+            const saveTag = permitSaveRefs && isSafeGatedSaveControl(el) ? " (save-gated)" : "";
+            return `\n\`[Button: ${btnVal}${saveTag}, ref=${refId}]\`\n`;
           }
         }
         return `\n[Button: ${btnVal}]\n`;
+      }
+
+      if (inputType === "file") {
+        const refId = stampRefs && !isControlDisabled(el) ? assignFormRef(el) : "";
+        const acceptAttr = (el.getAttribute("accept") || "").trim();
+        const fileAria =
+          (el.getAttribute("aria-label") || "").trim() ||
+          resolveAriaLabelledBy(el) ||
+          resolveShadowHostLabel(el);
+        let selectedNames = "";
+        try {
+          if (el.files && el.files.length > 0) {
+            selectedNames = Array.from(el.files)
+              .map((f) => f && f.name)
+              .filter(Boolean)
+              .join(", ");
+          }
+        } catch (_e) {}
+        const fParts = [];
+        if (refId) fParts.push(`ref=${refId}`);
+        if (fileAria) fParts.push(`label="${fileAria}"`);
+        if (acceptAttr) fParts.push(`accept="${acceptAttr}"`);
+        if (selectedNames) fParts.push(`"${selectedNames}"`);
+        if (fParts.length === 0) fParts.push("(no file selected)");
+        return `\n\`[Input (file): ${fParts.join(", ")}]\`\n`;
       }
 
       if (inputType === "checkbox" || inputType === "radio") {

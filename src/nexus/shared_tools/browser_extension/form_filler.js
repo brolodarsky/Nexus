@@ -15,16 +15,25 @@
  * Never submits forms.
  *
  * @param {Object<string, any>} fieldsMap - Map of `data-nexus-ref` IDs to draft values
- * @param {Object} [options] - Optional execution flags (`{ submit_search: boolean }`, default `false`).
+ * @param {Object} [options] - Optional execution flags (`{ submit_search: boolean, defer_search_enter: boolean, files: Object }`).
  *   When `submit_search` is true, dispatches synthetic `Enter` ONLY on idempotent client-side
  *   search/filter inputs (`type="search"`, `role="searchbox"`, or search/filter placeholder/label)
  *   that are NOT owned by a `POST` or un-methoded `<form>` and carry no mutating handler markers.
+ *   When `files` is provided (`{ refId: { filename, mime_type, data_base64, size_bytes } }`),
+ *   decodes allowlisted bytes into a `File` + `DataTransfer` object for `<input type="file">` (or dropzone).
  */
 function fillFormFieldsInFrame(fieldsMap, options = {}) {
   const outcomes = {};
-  if (!fieldsMap || typeof fieldsMap !== "object") {
+  const filesMap =
+    options && options.files && typeof options.files === "object" && !Array.isArray(options.files)
+      ? options.files
+      : null;
+  const hasFields = Boolean(fieldsMap && typeof fieldsMap === "object" && Object.keys(fieldsMap).length > 0);
+  const hasFiles = Boolean(filesMap && Object.keys(filesMap).length > 0);
+  if (!hasFields && !hasFiles) {
     return outcomes;
   }
+  const safeFieldsMap = hasFields ? fieldsMap : {};
   const shouldTriggerSearch = Boolean(options && options.submit_search);
   const deferSearchEnter = Boolean(options && options.defer_search_enter);
 
@@ -542,7 +551,7 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
     return null;
   };
 
-  for (const [refId, rawValue] of Object.entries(fieldsMap)) {
+  for (const [refId, rawValue] of Object.entries(safeFieldsMap)) {
     const el = refElements.get(refId);
     if (!el) continue;
 
@@ -551,14 +560,17 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
     const shadowHosts = getSingleControlShadowHosts(el);
     const inputType = tag === "INPUT" ? (el.getAttribute("type") || el.type || "text").toLowerCase() : "";
 
-    // Safety Guard 1: Block forbidden input/button types (passwords, files, submit buttons)
+    // Safety Guard 1: Block forbidden input/button types (passwords, string-filled files, submit buttons)
     if (tag === "INPUT" && BLOCKED_INPUT_TYPES.has(inputType)) {
       outcomes[refId] = {
         ref: refId,
         status: "blocked",
         tag,
         label,
-        reason: `Input type '${inputType}' is hard-blocked from automated filling.`,
+        reason:
+          inputType === "file"
+            ? "Input type 'file' is hard-blocked from string fields; pass allowlisted local file paths via 'files'."
+            : `Input type '${inputType}' is hard-blocked from automated filling.`,
       };
       continue;
     }
@@ -1031,6 +1043,227 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
       label,
       reason: `Unsupported form element <${tag.toLowerCase()}>.`,
     };
+  }
+
+  // ── Allowlisted Local File Attachment (`options.files` via `File` + `DataTransfer`) ──
+  // Decodes pre-validated base64 bytes delivered from Python (`browser_bridge.resolve_and_encode_browser_upload_files`)
+  // into browser `File` objects and attaches them via `DataTransfer` (or dispatches a fallback `drop` event).
+  if (hasFiles) {
+    const decodeBase64ToBytes = (b64Str) => {
+      const clean = String(b64Str || "").trim();
+      if (typeof atob === "function") {
+        const binary = atob(clean);
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i += 1) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
+      }
+      if (typeof Buffer !== "undefined" && typeof Buffer.from === "function") {
+        return new Uint8Array(Buffer.from(clean, "base64"));
+      }
+      throw new Error("No base64 decoder available in execution context.");
+    };
+
+    const resolveTargetFileInput = (el) => {
+      if (!el) return null;
+      const eTag = (el.tagName || "").toUpperCase();
+      const eType = eTag === "INPUT" ? ((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase() : "";
+      // 1. Direct `<input type="file">`
+      if (eTag === "INPUT" && eType === "file") return el;
+      // 2. `<label for="...">` or wrapping `<label>` pointing to a file input
+      if (eTag === "LABEL") {
+        if (el.control && (el.control.tagName || "").toUpperCase() === "INPUT") {
+          const ct = ((el.control.getAttribute && el.control.getAttribute("type")) || el.control.type || "").toLowerCase();
+          if (ct === "file") return el.control;
+        }
+        const forId = (el.getAttribute && el.getAttribute("for")) || "";
+        if (forId) {
+          try {
+            const root = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+            const byId =
+              (root && typeof root.getElementById === "function" && root.getElementById(forId)) ||
+              (typeof document.getElementById === "function" && document.getElementById(forId));
+            if (byId && (byId.tagName || "").toUpperCase() === "INPUT") {
+              const bt = ((byId.getAttribute && byId.getAttribute("type")) || byId.type || "").toLowerCase();
+              if (bt === "file") return byId;
+            }
+          } catch (_e) {}
+        }
+      }
+      // 3. Single descendant `input[type="file"]` inside `el`
+      const desc = querySelectorAllDeep('input[type="file"]', el);
+      if (desc.length === 1) return desc[0];
+      // 4. Single `input[type="file"]` inside a compact ancestor dropzone/browse wrapper (depth <= 3)
+      let curr = el.parentElement;
+      for (let depth = 0; curr && depth < 3; depth += 1) {
+        const cTag = (curr.tagName || "").toUpperCase();
+        if (cTag === "BODY" || cTag === "HTML" || cTag === "MAIN") break;
+        const nearby = querySelectorAllDeep('input[type="file"]', curr);
+        if (nearby.length === 1) return nearby[0];
+        if (nearby.length > 1) break;
+        curr = curr.parentElement;
+      }
+      return null;
+    };
+
+    const isAcceptCompatible = (acceptAttr, filename) => {
+      const cleanAcc = String(acceptAttr || "").trim().toLowerCase();
+      if (!cleanAcc) return true;
+      const lowerName = String(filename || "").toLowerCase();
+      const dotIdx = lowerName.lastIndexOf(".");
+      const ext = dotIdx >= 0 ? lowerName.slice(dotIdx) : "";
+      for (const rawTok of cleanAcc.split(",")) {
+        const tok = rawTok.trim();
+        if (!tok || tok === "*/*") return true;
+        if (tok.startsWith(".") && ext === tok) return true;
+        if (tok === "application/pdf" && ext === ".pdf") return true;
+        if (tok.startsWith("image/") && [".png", ".jpg", ".jpeg", ".webp", ".gif"].includes(ext)) return true;
+        if (tok.includes("word") && [".doc", ".docx"].includes(ext)) return true;
+      }
+      return false;
+    };
+
+    for (const [refId, fileSpec] of Object.entries(filesMap)) {
+      const el = refElements.get(refId);
+      if (!el) continue;
+
+      const label = resolveFieldLabel(el);
+      const tag = (el.tagName || "").toUpperCase();
+      if (!fileSpec || typeof fileSpec !== "object" || !fileSpec.filename || !fileSpec.data_base64) {
+        outcomes[refId] = {
+          ref: refId,
+          status: "skipped",
+          tag,
+          label,
+          reason: "Invalid file payload (missing filename or base64 data).",
+        };
+        continue;
+      }
+
+      const filename = String(fileSpec.filename);
+      const mimeType = String(fileSpec.mime_type || "application/octet-stream");
+      const sizeBytes = Number(fileSpec.size_bytes || 0);
+      const targetInput = resolveTargetFileInput(el);
+      const disabledCheck = targetInput || el;
+      if (
+        Boolean(disabledCheck.disabled) ||
+        (disabledCheck.hasAttribute && disabledCheck.hasAttribute("disabled")) ||
+        (disabledCheck.getAttribute && disabledCheck.getAttribute("aria-disabled") === "true")
+      ) {
+        outcomes[refId] = {
+          ref: refId,
+          status: "blocked",
+          tag: targetInput ? "INPUT" : tag,
+          label: resolveFieldLabel(disabledCheck) || label,
+          reason: "Target file upload control is disabled.",
+        };
+        continue;
+      }
+
+      try {
+        const byteArray = decodeBase64ToBytes(fileSpec.data_base64);
+        const finalSize = sizeBytes > 0 ? sizeBytes : byteArray.byteLength;
+        // Construct a real browser `File` and `DataTransfer` container (mock-compatible fallback in Node tests)
+        const fileObj =
+          typeof File === "function"
+            ? new File([byteArray], filename, { type: mimeType })
+            : { name: filename, type: mimeType, size: finalSize };
+        const dt =
+          typeof DataTransfer === "function"
+            ? new DataTransfer()
+            : {
+                files: [fileObj],
+                items: { add: () => {} },
+              };
+        if (dt.items && typeof dt.items.add === "function") {
+          dt.items.add(fileObj);
+        }
+
+        if (targetInput) {
+          const acceptAttr = (targetInput.getAttribute && targetInput.getAttribute("accept")) || "";
+          const acceptWarn =
+            acceptAttr && !isAcceptCompatible(acceptAttr, filename)
+              ? `Filename '${filename}' may not match accept='${acceptAttr}'.`
+              : "";
+          // Assign `dt.files` directly; fall back to `Object.defineProperty` if host mocks expose read-only `.files`
+          try {
+            targetInput.files = dt.files;
+          } catch (_assignErr) {
+            Object.defineProperty(targetInput, "files", {
+              value: dt.files,
+              configurable: true,
+              writable: true,
+            });
+          }
+          dispatchInputAndChange(targetInput);
+          const visibleAnchor =
+            el !== targetInput ? el : targetInput.parentElement || targetInput;
+          highlightControlAndHost(visibleAnchor, getSingleControlShadowHosts(targetInput));
+          outcomes[refId] = {
+            ref: refId,
+            status: "filled",
+            tag: "INPUT",
+            label: resolveFieldLabel(targetInput) || label,
+            new_value: `${filename} (${finalSize} B)`,
+            filename,
+            size_bytes: finalSize,
+            fill_method: "file_datatransfer",
+            ...(acceptWarn ? { note: acceptWarn } : {}),
+          };
+        } else {
+          // Fallback for JS-only dropzones without a reachable `<input type="file">`: emit drag/drop events
+          const roleAttr = ((el.getAttribute && el.getAttribute("role")) || "").toLowerCase();
+          const elCls = (el.className || "").toString().toLowerCase();
+          const isDropLike =
+            tag === "BUTTON" ||
+            roleAttr === "button" ||
+            /drop|upload|browse|file/.test(`${label.toLowerCase()} ${elCls}`);
+          if (!isDropLike) {
+            outcomes[refId] = {
+              ref: refId,
+              status: "skipped",
+              tag,
+              label,
+              reason: "No reachable <input type='file'> or upload dropzone associated with this ref.",
+            };
+            continue;
+          }
+          for (const evtName of ["dragenter", "dragover", "drop"]) {
+            try {
+              const evt =
+                typeof DragEvent === "function"
+                  ? new DragEvent(evtName, { bubbles: true, cancelable: true, composed: true, dataTransfer: dt })
+                  : typeof Event === "function"
+                  ? Object.assign(new Event(evtName, { bubbles: true, cancelable: true, composed: true }), {
+                      dataTransfer: dt,
+                    })
+                  : { type: evtName, bubbles: true, cancelable: true, composed: true, dataTransfer: dt };
+              el.dispatchEvent(evt);
+            } catch (_e) {}
+          }
+          highlightFilledElement(el);
+          outcomes[refId] = {
+            ref: refId,
+            status: "filled",
+            tag,
+            label,
+            new_value: `${filename} (${finalSize} B)`,
+            filename,
+            size_bytes: finalSize,
+            fill_method: "dropzone_dragevent",
+          };
+        }
+      } catch (fileErr) {
+        outcomes[refId] = {
+          ref: refId,
+          status: "skipped",
+          tag,
+          label,
+          reason: `File attachment failed: ${fileErr && fileErr.message ? fileErr.message : String(fileErr)}`,
+        };
+      }
+    }
   }
 
   return outcomes;

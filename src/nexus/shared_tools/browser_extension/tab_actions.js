@@ -149,6 +149,22 @@ function checkSpaDomReadyInFrame() {
     return { ready: true, reason: "ashby_hydrated" };
   }
 
+  // LinkedIn profile/details SDUI routes: wait briefly while skeleton/loader dominates sparse <main>
+  const isLinkedInProfile = /^https?:\/\/(?:www\.)?linkedin\.com\/in\//i.test(href);
+  if (isLinkedInProfile && typeof document.querySelector === "function") {
+    const mainEl = document.querySelector("main") || document.body;
+    const mainTextLen = mainEl
+      ? (mainEl.innerText || mainEl.textContent || "").replace(/\s+/g, " ").trim().length
+      : bodyLen;
+    const loaderEl =
+      mainEl && typeof mainEl.querySelector === "function"
+        ? mainEl.querySelector('.artdeco-loader, [class*="skeleton"], .artdeco-spinner, [aria-label*="Loading" i]')
+        : null;
+    if (mainTextLen < 800 && loaderEl && !isNodeHidden(loaderEl)) {
+      return { ready: false, reason: "linkedin_hydrating" };
+    }
+  }
+
   // Generic SPA loading-shell checks (length-bounded to avoid false stalls on long articles discussing loading UIs)
   if (hasAriaBusy) {
     return { ready: false, reason: "spa_aria_busy" };
@@ -164,13 +180,16 @@ function checkSpaDomReadyInFrame() {
 }
 
 /**
- * Executes a guarded non-submit (or safe read-only `<form method="get">` filter submit) click
- * on a transient `[data-nexus-ref]` element inside a frame.
- * Hard-blocks `POST`/un-methoded form submissions, message sends (`Send`), checkouts, and destructive delete controls.
+ * Executes a guarded non-submit (safe read-only `<form method="get">` filter submit, or opt-in
+ * `allowSave` modal Save/Update/Done/Confirm) click on a transient `[data-nexus-ref]` element.
+ * Always hard-blocks outbound sends (`Send`), applications (`Apply`), payments (`Pay`/`Checkout`),
+ * deletions (`Delete`/`Remove`), logouts, and forms containing `password` or payment/SSN fields.
  *
  * @param {string} refId - Transient `data-nexus-ref` handle stamped by `extractTabMarkdownReadOnly`
+ * @param {boolean} [allowSave=false] - Opt-in gate permitting local draft/profile Save/Update/Done/Confirm clicks
  */
-function clickElementByRefInFrame(refId) {
+function clickElementByRefInFrame(refId, allowSave = false) {
+  const permitSaveClick = Boolean(allowSave);
   // Recursively traverses `rootNode` and nested open `shadowRoot` trees so Shadow DOM refs resolve cleanly.
   const querySelectorAllDeep = (selector, rootNode = document) => {
     const results = [];
@@ -422,6 +441,14 @@ function clickElementByRefInFrame(refId) {
     /\b(send|submit|save|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply now|complete application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
   const BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|submit|save|publish|relist|appeal|delete|payment|pay|checkout)[-_](?:btn|button)(?:$|[-_\s])/i;
+  // Two-tier safety split: when `allowSave === true`, irreversible/outbound/financial/destructive controls
+  // stay PERMANENTLY blocked while non-sensitive local modal/profile Save/Update/Done/Confirm controls unlock.
+  const HARD_BLOCKED_CLICK_RE =
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out)\b/i;
+  const HARD_BLOCKED_ATTR_RE =
+    /(?:^|[-_\s])(?:send|publish|relist|appeal|delete|remove|payment|pay|checkout|apply|logout|signout)[-_](?:btn|button)(?:$|[-_\s])/i;
+  const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm)\b/i;
+  const GATED_SAVE_ATTR_RE = /(?:^|[-_\s])save[-_](?:btn|button)(?:$|[-_\s])/i;
   const SENSITIVE_FORM_FIELD_RE =
     /(?:\bcc[-_]|credit[-_ ]?card|card[-_ ]?number|\bcv[cv]\b|\bcsc\b|security[-_ ]?code|\bssn\b|social[-_ ]?security|password|routing[-_ ]?number|bank[-_ ]?account|iban)/i;
 
@@ -546,15 +573,59 @@ function clickElementByRefInFrame(refId) {
     (tag === "INPUT" && propType === "submit") ||
     (tag === "BUTTON" && !explicitType && propType === "submit" && hasFormOwner);
 
+  // Approves local draft/profile Save/Update/Done/Confirm buttons strictly when `allowSave === true`,
+  // never hard-blocked, and owning `<form>` (if any) holds zero password/payment/SSN inputs (files ARE allowed).
+  const isSafeGatedSaveControl = (el) => {
+    if (!permitSaveClick || !el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.hasAttribute && el.hasAttribute("data-e2e-send-text-button")) return false;
+    if (attrBundle.includes("send-button") || attrBundle.includes("send_button")) return false;
+    if (HARD_BLOCKED_ATTR_RE.test(attrBundle) || (labelBundle && HARD_BLOCKED_CLICK_RE.test(labelBundle))) {
+      return false;
+    }
+    if (!GATED_SAVE_ATTR_RE.test(attrBundle) && !(labelBundle && GATED_SAVE_CLICK_RE.test(labelBundle))) {
+      return false;
+    }
+    const formEl = resolveOwnerForm(el);
+    if (formEl) {
+      const formControls = querySelectorAllDeep("input, textarea, select", formEl);
+      for (const ctrl of formControls) {
+        const cTag = (ctrl.tagName || "").toUpperCase();
+        const cType = ((ctrl.getAttribute && ctrl.getAttribute("type")) || ctrl.type || "").trim().toLowerCase();
+        if (cTag === "INPUT" && cType === "password") return false;
+        const cHosts = getSingleControlShadowHosts(ctrl);
+        const ctrlHaystack = [
+          ctrl.getAttribute && ctrl.getAttribute("autocomplete"),
+          ctrl.getAttribute && ctrl.getAttribute("name"),
+          ctrl.id,
+          ctrl.getAttribute && ctrl.getAttribute("aria-label"),
+          ctrl.getAttribute && ctrl.getAttribute("placeholder"),
+          ...cHosts.flatMap((h) => [
+            h.getAttribute && h.getAttribute("autocomplete"),
+            h.getAttribute && h.getAttribute("name"),
+            h.id,
+            h.getAttribute && h.getAttribute("label"),
+            h.getAttribute && h.getAttribute("aria-label"),
+          ]),
+        ]
+          .filter(Boolean)
+          .join(" ");
+        if (ctrlHaystack && SENSITIVE_FORM_FIELD_RE.test(ctrlHaystack)) return false;
+      }
+    }
+    return true;
+  };
+
+  const gatedSaveAllowed = isSafeGatedSaveControl(target);
   const isSubmitOrDestructive =
-    explicitType === "reset" ||
-    propType === "reset" ||
-    (isSubmitControl && !isSafeReadOnlyGetSubmit(target)) ||
-    (target.hasAttribute && target.hasAttribute("data-e2e-send-text-button")) ||
-    attrBundle.includes("send-button") ||
-    attrBundle.includes("send_button") ||
-    BLOCKED_ATTR_RE.test(attrBundle) ||
-    Boolean(labelBundle && BLOCKED_CLICK_RE.test(labelBundle));
+    !gatedSaveAllowed &&
+    (explicitType === "reset" ||
+      propType === "reset" ||
+      (isSubmitControl && !isSafeReadOnlyGetSubmit(target)) ||
+      (target.hasAttribute && target.hasAttribute("data-e2e-send-text-button")) ||
+      attrBundle.includes("send-button") ||
+      attrBundle.includes("send_button") ||
+      BLOCKED_ATTR_RE.test(attrBundle) ||
+      Boolean(labelBundle && BLOCKED_CLICK_RE.test(labelBundle)));
 
   if (isSubmitOrDestructive) {
     return {
@@ -680,6 +751,9 @@ function clickElementByRefInFrame(refId) {
     tag: tag.toLowerCase(),
     label: label.slice(0, 80),
   };
+  if (gatedSaveAllowed) {
+    clickResult.save_gated = true;
+  }
   if (targetBlankHref) {
     clickResult.target_blank_href = targetBlankHref;
   }
@@ -886,12 +960,27 @@ async function scrollTabViewportInFrame(direction, passes) {
     if (container) containerLabel = "conversations-list";
   }
 
-  // Only scan generic body divs when NOT inside a resolved messaging thread so sidebar scrollers are never touched
+  // Only scan generic body divs when NOT inside a resolved messaging thread so sidebar scrollers are never touched.
+  // Skip hidden chrome/sidebar/overlay containers and narrow side panels on wide viewports so LinkedIn SDUI selects `<main>` or the document.
   if (!hasThread && !container && document.body && typeof document.body.querySelectorAll === "function") {
+    const winW = Number((typeof window !== "undefined" && window.innerWidth) || 0);
+    const mainEl = typeof document.querySelector === "function" ? document.querySelector("main") : null;
+    const isInsideChromeOrOverlay = (el) => {
+      let c = el;
+      for (let d = 0; c && d < 8; d += 1) {
+        const cTag = (c.tagName || "").toUpperCase();
+        if (cTag === "NAV" || cTag === "ASIDE" || cTag === "HEADER") return true;
+        const cCls = (c.className || "").toString().toLowerCase();
+        if (cCls.includes("msg-overlay") || cCls.includes("chat-overlay")) return true;
+        c = c.parentElement;
+      }
+      return false;
+    };
     const allDivs = document.body.querySelectorAll("div, section, main, ul");
     let best = null;
-    let bestSpan = 0;
+    let bestScore = 0;
     for (const el of allDivs) {
+      if (isInsideChromeOrOverlay(el)) continue;
       if (
         typeof el.scrollHeight === "number" &&
         typeof el.clientHeight === "number" &&
@@ -899,11 +988,16 @@ async function scrollTabViewportInFrame(direction, passes) {
       ) {
         try {
           const st = window.getComputedStyle(el);
+          if (st && (st.display === "none" || st.visibility === "hidden")) continue;
+          if (winW > 700 && typeof el.clientWidth === "number" && el.clientWidth > 0 && el.clientWidth < 360) continue;
           if (st && /^(auto|scroll|overlay)$/i.test(st.overflowY || "")) {
             const span = el.scrollHeight - el.clientHeight;
-            if (span > bestSpan) {
+            const prefersMain =
+              mainEl && (el === mainEl || (typeof el.contains === "function" && el.contains(mainEl))) ? 1_000_000 : 0;
+            const score = prefersMain + span;
+            if (score > bestScore) {
               best = el;
-              bestSpan = span;
+              bestScore = score;
             }
           }
         } catch (_e) {}
@@ -911,7 +1005,7 @@ async function scrollTabViewportInFrame(direction, passes) {
     }
     if (best) {
       container = best;
-      containerLabel = "container";
+      containerLabel = mainEl && best === mainEl ? "main" : "container";
     }
   }
 
@@ -942,14 +1036,14 @@ async function scrollTabViewportInFrame(direction, passes) {
     return { rawTop, scrollHeight, clientHeight, maxScroll, isColumnReverse, visualTop };
   };
 
-  const isDocScroller =
+  let isDocScroller =
     container === document.scrollingElement || container === document.documentElement || container === document.body;
 
   for (let idx = 0; idx < stepCount; idx += 1) {
     const prevMsgCount = hasThread
       ? document.querySelectorAll("mws-message-wrapper, [data-e2e-message-wrapper]").length
       : 0;
-    const { scrollHeight, clientHeight, maxScroll, isColumnReverse, visualTop } = readScrollState(container);
+    let { scrollHeight, clientHeight, maxScroll, isColumnReverse, visualTop } = readScrollState(container);
 
     let nextVisualTop = visualTop;
     if (dir === "top") {
@@ -971,9 +1065,36 @@ async function scrollTabViewportInFrame(direction, passes) {
         container.scrollTo({ top: nextRawTop, behavior: "instant" });
       } catch (_e) {}
     }
+    // Pass-1 fallback: if a nested SPA wrapper refuses to move while the document itself scrolls, switch to `scrollingElement`
+    if (idx === 0 && !hasThread && !isDocScroller && maxScroll > 0 && nextVisualTop !== visualTop) {
+      const afterNested = readScrollState(container);
+      const docEl = document.scrollingElement || document.documentElement || document.body;
+      const docState = readScrollState(docEl);
+      if (Math.abs(afterNested.visualTop - visualTop) < 1 && docEl && docState.maxScroll > 20) {
+        container = docEl;
+        containerLabel = "document-fallback";
+        isDocScroller = true;
+        ({ scrollHeight, clientHeight, maxScroll, isColumnReverse, visualTop } = docState);
+        const fbStep = Math.max(120, Math.round((clientHeight || 600) * 0.8));
+        nextVisualTop =
+          dir === "top"
+            ? 0
+            : dir === "bottom"
+            ? maxScroll
+            : dir === "up"
+            ? Math.max(0, visualTop - fbStep)
+            : Math.min(maxScroll, visualTop + fbStep);
+        container.scrollTop = isColumnReverse ? nextVisualTop - maxScroll : nextVisualTop;
+        if (typeof container.scrollTo === "function") {
+          try {
+            container.scrollTo({ top: container.scrollTop, behavior: "instant" });
+          } catch (_e) {}
+        }
+      }
+    }
     if (isDocScroller && typeof window.scrollTo === "function") {
       try {
-        window.scrollTo(0, nextRawTop);
+        window.scrollTo(0, container.scrollTop);
       } catch (_e) {}
     }
     if (typeof Event === "function" && typeof container.dispatchEvent === "function") {
@@ -1712,6 +1833,36 @@ async function renderSetOfMarkOverlayInFrame(options = {}) {
     if (!refId || isNodeHidden(el)) continue;
 
     let rect = getSafeRect(el);
+    if (!rect || rect.width < 4 || rect.height < 4) {
+      // Hidden `<input type="file">` anchor fallback: badge its associated `<label for>` or nearest visible wrapper
+      const elTag = (el.tagName || "").toUpperCase();
+      const elType = elTag === "INPUT" ? ((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase() : "";
+      if (elTag === "INPUT" && elType === "file") {
+        const elId = el.id || "";
+        if (elId && typeof document.querySelector === "function") {
+          try {
+            const safeId =
+              typeof CSS !== "undefined" && typeof CSS.escape === "function"
+                ? CSS.escape(elId)
+                : elId.replace(/["\\]/g, "");
+            const lblEl = document.querySelector(`label[for="${safeId}"]`);
+            const lr = lblEl ? getSafeRect(lblEl) : null;
+            if (lr && lr.width >= 4 && lr.height >= 4) rect = lr;
+          } catch (_e) {}
+        }
+        if (!rect || rect.width < 4 || rect.height < 4) {
+          let p = el.parentElement;
+          for (let d = 0; p && d < 3; d += 1) {
+            const pr = getSafeRect(p);
+            if (pr && pr.width >= 4 && pr.height >= 4) {
+              rect = pr;
+              break;
+            }
+            p = p.parentElement;
+          }
+        }
+      }
+    }
     if (!rect || rect.width < 4 || rect.height < 4) {
       // Shadow-host fallback for custom elements whose inner `<input>` reports a collapsed rect
       let host = getShadowHost(el);

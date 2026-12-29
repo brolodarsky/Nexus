@@ -698,7 +698,7 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
     """Verify v1.4.3 `navigate_url`/`scroll_direction` validation, `save_media` disk staging, and cache state deltas."""
     import base64
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.2"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.0"
 
     # Local parameter validation rejects unsafe navigate_url, invalid scroll_direction, and out-of-range scroll_passes
     bad_nav = browser_bridge.read_tabs(tab_ids=[1], navigate_url="javascript:alert(1)")
@@ -1960,7 +1960,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import shared
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.2"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.0"
 
     # 1. PDF staging writes `.pdf` under BROWSER_MEDIA_DIR and rejects oversized blobs
     media_root = tmp_path / "browser_media"
@@ -2061,24 +2061,24 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
 
 
 def test_v180_version_sync_and_hydration_outcome_compat() -> None:
-    """Verify v1.8.2 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
+    """Verify v1.9.0 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
     import re
     from pathlib import Path
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.8.2"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.0"
     ext_dir = Path(browser_bridge.EXTENSION_DIR)
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.8.2"
+    assert manifest["version"] == "1.9.0"
     bg_src = (ext_dir / "background.js").read_text(encoding="utf-8")
     m_ver = re.search(r'const\s+BRIDGE_VERSION\s*=\s*"([^"]+)"', bg_src)
-    assert m_ver is not None and m_ver.group(1) == "1.8.2"
+    assert m_ver is not None and m_ver.group(1) == "1.9.0"
 
     # Formatter must tolerate optional `hydration_outcome` metadata cleanly without drift banners
     sample = {
         "ok": True,
-        "bridge_version": "1.8.2",
+        "bridge_version": "1.9.0",
         "data": {
-            "bridge_version": "1.8.2",
+            "bridge_version": "1.9.0",
             "requested_count": 1,
             "succeeded_count": 1,
             "tabs": [
@@ -2220,3 +2220,134 @@ def test_v180_som_screenshot_downscaling_layout_formatting_and_api_forwarding(
     assert captured["action"] == "read_tabs"
     assert captured["params"]["capture_screenshot"] is True
     assert captured["params"]["annotate_refs"] is False
+
+
+def test_v190_allowlisted_file_upload_and_allow_save_plumbing(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify v1.9.0 allowlisted upload validation, magic-byte checks, base64 redaction, and allow_save routing."""
+    from fastapi import FastAPI
+    from nexus.api.security import verify_api_token
+    from nexus.shared_tools import browser_audit
+
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.0"
+
+    # Point PROJECT_ROOT and Path.home() to isolated temp dirs for safe allowlist testing
+    fake_root = tmp_path / "proj"
+    fake_home = tmp_path / "home"
+    vault_resumes = fake_root / "Vault" / "Resumes"
+    downloads = fake_home / "Downloads"
+    secrets_dir = fake_root / ".secrets"
+    vault_resumes.mkdir(parents=True)
+    downloads.mkdir(parents=True)
+    secrets_dir.mkdir(parents=True)
+
+    good_pdf = downloads / "resume.pdf"
+    good_pdf.write_bytes(b"%PDF-1.4\n%valid resume\n")
+    bad_pdf = vault_resumes / "spoofed.pdf"
+    bad_pdf.write_bytes(b"NOT_A_PDF_HEADER")
+    env_file = fake_root / ".env"
+    env_file.write_text("SECRET=123", encoding="utf-8")
+    token_file = secrets_dir / "api_token"
+    token_file.write_text("tok", encoding="utf-8")
+    db_file = fake_root / "Vault" / "hitl.db"
+    db_file.write_bytes(b"SQLite format 3\x00")
+    exe_file = downloads / "evil.exe"
+    exe_file.write_bytes(b"MZ")
+    outside_file = tmp_path / "outside.pdf"
+    outside_file.write_bytes(b"%PDF-1.4\n")
+
+    monkeypatch.setattr(browser_bridge, "PROJECT_ROOT", fake_root)
+    monkeypatch.setattr(browser_bridge.Path, "home", classmethod(lambda cls: fake_home))
+
+    # Allowlisted valid PDF encodes cleanly
+    enc, err = browser_bridge.resolve_and_encode_browser_upload_files({"f0_4": str(good_pdf)})
+    assert err is None
+    assert enc is not None and enc["f0_4"]["filename"] == "resume.pdf"
+    assert enc["f0_4"]["mime_type"] == "application/pdf"
+    assert enc["f0_4"]["size_bytes"] == len(b"%PDF-1.4\n%valid resume\n")
+
+    # Blocked paths & invalid files must fail cleanly
+    for label, bad_path in [
+        ("env", env_file),
+        ("secrets", token_file),
+        ("sqlite", db_file),
+        ("exe", exe_file),
+        ("outside", outside_file),
+        ("magic", bad_pdf),
+    ]:
+        out_enc, out_err = browser_bridge.resolve_and_encode_browser_upload_files({"f0_4": str(bad_path)})
+        assert out_enc is None and out_err, f"Expected rejection for {label}: {bad_path}"
+
+    # Verify fill_form forwards encoded files & audit redacts base64 completely
+    captured_dispatch: Dict[str, Any] = {}
+
+    def fake_dispatch(action: str, params: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+        captured_dispatch["action"] = action
+        captured_dispatch["params"] = params
+        return {
+            "ok": True,
+            "data": {
+                "bridge_version": "1.9.0",
+                "tab_id": 77,
+                "url": "https://my.greenhouse.io/profile",
+                "filled_count": 1,
+                "blocked_count": 0,
+                "skipped_count": 0,
+                "not_found_count": 0,
+                "results": [
+                    {
+                        "ref": "f0_4",
+                        "status": "filled",
+                        "tag": "INPUT",
+                        "label": "Upload resume",
+                        "new_value": "resume.pdf (23 B)",
+                        "fill_method": "file_datatransfer",
+                    }
+                ],
+            },
+        }
+
+    with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", side_effect=fake_dispatch):
+        res = browser_bridge.fill_form(tab_id=77, files={"f0_4": str(good_pdf)})
+    assert captured_dispatch["action"] == "fill_form"
+    assert "data_base64" in captured_dispatch["params"]["files"]["f0_4"]
+    md = browser_bridge.format_fill_form_as_markdown(res)
+    assert "resume.pdf (23 B)" in md
+    assert "file_datatransfer" in md
+    assert captured_dispatch["params"]["files"]["f0_4"]["data_base64"] not in md
+
+    audit = browser_audit.build_fill_form_audit(
+        res,
+        source="direct_tool",
+        requested_files={"f0_4": str(good_pdf)},
+    )
+    assert captured_dispatch["params"]["files"]["f0_4"]["data_base64"] not in json.dumps(audit)
+    assert audit["fill_outcomes"][0]["fill_method"] == "file_datatransfer"
+
+    # Verify read_tabs + FastAPI /api/browser/read forward allow_save=True and /fill accepts files-only payloads
+    with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", side_effect=fake_dispatch):
+        browser_bridge.read_tabs(tab_ids=[77], include_refs=True, allow_save=True)
+    assert captured_dispatch["params"]["allow_save"] is True
+
+    app = FastAPI()
+    app.include_router(browser_router.router, prefix="/api/browser")
+    app.dependency_overrides[verify_api_token] = lambda: None
+    api_captured: Dict[str, Any] = {}
+
+    async def fake_send_command(action: str, params: Dict[str, Any], timeout: float = 15.0, profile: Any = None) -> Dict[str, Any]:
+        api_captured["action"] = action
+        api_captured["params"] = params
+        return {"requested_count": 1, "succeeded_count": 1, "tabs": []}
+
+    monkeypatch.setattr(browser_router.bridge_manager, "send_command", fake_send_command)
+    client = TestClient(app)
+    r_read = client.post("/api/browser/read", json={"tab_ids": [77], "include_refs": True, "allow_save": True})
+    assert r_read.status_code == 200
+    assert api_captured["params"]["allow_save"] is True
+
+    r_fill = client.post("/api/browser/fill", json={"tab_id": 77, "files": enc})
+    assert r_fill.status_code == 200
+    assert api_captured["action"] == "fill_form"
+    assert api_captured["params"]["files"]["f0_4"]["filename"] == "resume.pdf"
+
+    r_empty = client.post("/api/browser/fill", json={"tab_id": 77})
+    assert r_empty.status_code == 422

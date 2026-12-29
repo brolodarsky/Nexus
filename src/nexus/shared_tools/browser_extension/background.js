@@ -14,7 +14,7 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.8.2";
+const BRIDGE_VERSION = "1.9.0";
 
 // Storage keys persisting stable per-profile identity in `chrome.storage.local`
 const STORAGE_PROFILE_ID_KEY = "nexus_profile_id";
@@ -379,12 +379,30 @@ async function connectEndpoint(key) {
           ok: true,
           data,
         });
+      } else if (action === "reload_extension") {
+        // Schedule `chrome.runtime.reload()` slightly after sending the RPC ack so callers receive a clean response
+        safeSend(ws, {
+          type: "response",
+          request_id: requestId,
+          ok: true,
+          data: {
+            bridge_version: BRIDGE_VERSION,
+            reloading: true,
+          },
+        });
+        if (typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.reload === "function") {
+          setTimeout(() => {
+            try {
+              chrome.runtime.reload();
+            } catch (_reloadErr) {}
+          }, 60);
+        }
       } else {
         safeSend(ws, {
           type: "response",
           request_id: requestId,
           ok: false,
-          error: `Unsupported action: '${action}'. Allowed actions: ping, list_tabs, read_tabs, open_tabs, close_tabs, fill_form.`,
+          error: `Unsupported action: '${action}'. Allowed actions: ping, list_tabs, read_tabs, open_tabs, close_tabs, fill_form, reload_extension.`,
         });
       }
     } catch (err) {
@@ -604,6 +622,7 @@ async function handleListTabs(params = {}) {
 async function handleReadTabs(params = {}) {
   const maxChars = typeof params.max_chars === "number" && params.max_chars > 0 ? params.max_chars : 20000;
   const includeRefs = Boolean(params.include_refs);
+  const allowSave = Boolean(params.allow_save);
   const selector = typeof params.selector === "string" && params.selector.trim() ? params.selector.trim() : null;
   const textFilter =
     typeof params.text_filter === "string" && params.text_filter.trim() ? params.text_filter.trim() : null;
@@ -658,14 +677,14 @@ async function handleReadTabs(params = {}) {
       return await chrome.scripting.executeScript({
         target: { tabId, allFrames: true },
         func: extractTabMarkdownReadOnly,
-        args: [maxChars, includeRefs, selector, textFilter],
+        args: [maxChars, includeRefs, selector, textFilter, allowSave],
       });
     } catch (_allFramesErr) {
       // Fall back to top frame if an iframe policy rejects allFrames injection
       return await chrome.scripting.executeScript({
         target: { tabId },
         func: extractTabMarkdownReadOnly,
-        args: [maxChars, includeRefs, selector, textFilter],
+        args: [maxChars, includeRefs, selector, textFilter, allowSave],
       });
     }
   };
@@ -817,13 +836,13 @@ async function handleReadTabs(params = {}) {
               clickInjections = await chrome.scripting.executeScript({
                 target: { tabId: currentTab.tab_id, allFrames: true },
                 func: clickElementByRefInFrame,
-                args: [clickRef],
+                args: [clickRef, allowSave],
               });
             } catch (_e) {
               clickInjections = await chrome.scripting.executeScript({
                 target: { tabId: currentTab.tab_id },
                 func: clickElementByRefInFrame,
-                args: [clickRef],
+                args: [clickRef, allowSave],
               });
             }
             const matchedClick = Array.isArray(clickInjections)
@@ -1919,7 +1938,8 @@ async function handleCloseTabs(params = {}) {
  *
  * @param {Object} params
  * @param {number} params.tab_id - Target Chrome tab ID
- * @param {Object<string, any>} params.fields - Mapping of `ref` IDs to draft values
+ * @param {Object<string, any>} [params.fields={}] - Mapping of `ref` IDs to draft values
+ * @param {Object<string, {filename: string, mime_type: string, data_base64: string, size_bytes: number}>} [params.files] - Allowlisted local file payloads attached via `DataTransfer`
  * @param {boolean} [params.submit_search=false] - Opt-in safe client-side `Enter` trigger for search/filter inputs only
  */
 async function handleFillForm(params = {}) {
@@ -1928,16 +1948,27 @@ async function handleFillForm(params = {}) {
     throw new Error("`tab_id` must be a positive integer Chrome tab ID.");
   }
 
-  const fields = params.fields;
-  if (!fields || typeof fields !== "object" || Array.isArray(fields)) {
-    throw new Error("`fields` must be a non-empty JSON object mapping element refs to values.");
+  const rawFields = params.fields;
+  const fields =
+    rawFields && typeof rawFields === "object" && !Array.isArray(rawFields) ? rawFields : {};
+  if (rawFields !== undefined && rawFields !== null && (typeof rawFields !== "object" || Array.isArray(rawFields))) {
+    throw new Error("`fields` must be a JSON object mapping element refs to values.");
   }
+  const rawFiles = params.files;
+  const filesMap =
+    rawFiles && typeof rawFiles === "object" && !Array.isArray(rawFiles) ? rawFiles : {};
+  if (rawFiles !== undefined && rawFiles !== null && (typeof rawFiles !== "object" || Array.isArray(rawFiles))) {
+    throw new Error("`files` must be a JSON object mapping element refs to encoded file payloads.");
+  }
+
   const fieldKeys = Object.keys(fields);
-  if (fieldKeys.length === 0) {
-    throw new Error("`fields` cannot be empty.");
+  const fileKeys = Object.keys(filesMap);
+  const allKeys = [...fieldKeys, ...fileKeys.filter((k) => !Object.prototype.hasOwnProperty.call(fields, k))];
+  if (allKeys.length === 0) {
+    throw new Error("Provide at least one entry in `fields` or `files`.");
   }
-  if (fieldKeys.length > MAX_FILL_FIELDS) {
-    throw new Error(`Cannot fill more than ${MAX_FILL_FIELDS} fields per call (received ${fieldKeys.length}).`);
+  if (allKeys.length > MAX_FILL_FIELDS) {
+    throw new Error(`Cannot fill more than ${MAX_FILL_FIELDS} fields/files per call (received ${allKeys.length}).`);
   }
   const submitSearch = Boolean(params.submit_search);
 
@@ -1953,18 +1984,24 @@ async function handleFillForm(params = {}) {
     throw new Error(`Cannot fill forms on restricted browser URL: ${url || "(empty)"}`);
   }
 
+  const fillOptions = {
+    submit_search: submitSearch,
+    defer_search_enter: submitSearch,
+    ...(fileKeys.length > 0 ? { files: filesMap } : {}),
+  };
+
   let injectionResults;
   try {
     injectionResults = await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: fillFormFieldsInFrame,
-      args: [fields, { submit_search: submitSearch, defer_search_enter: submitSearch }],
+      args: [fields, fillOptions],
     });
   } catch (_allFramesErr) {
     injectionResults = await chrome.scripting.executeScript({
       target: { tabId },
       func: fillFormFieldsInFrame,
-      args: [fields, { submit_search: submitSearch, defer_search_enter: submitSearch }],
+      args: [fields, fillOptions],
     });
   }
 
@@ -2036,7 +2073,7 @@ async function handleFillForm(params = {}) {
   let searchTriggeredCount = 0;
   let searchBlockedCount = 0;
 
-  for (const refId of fieldKeys) {
+  for (const refId of allKeys) {
     const entry = mergedOutcomes[refId];
     if (!entry) {
       notFoundCount += 1;

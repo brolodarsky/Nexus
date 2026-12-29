@@ -1225,7 +1225,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.8.2" || BRIDGE_VERSION !== "1.8.2" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.9.0" || BRIDGE_VERSION !== "1.9.0" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3833,6 +3833,193 @@ runCloseTabsTests()
         throw new Error("Test 34b opacity-0 hover-hidden link should NOT get a SoM ref");
       }
       global.document = origDoc34;
+    }
+
+    // ── Test 35: Browser Bridge v1.9.0 — Hidden file inputs, DataTransfer attachment, two-tier allowSave & LinkedIn SDUI ──
+    {
+      // 35a. Extension version bumped to 1.9.0
+      if (BRIDGE_VERSION !== "1.9.0") {
+        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.0', got '${BRIDGE_VERSION}'`);
+      }
+
+      // 35b. Hidden <input type="file"> inside visible wrapper is stamped; hidden wrapper stays excluded
+      const origDoc35 = global.document;
+      const fRoot = new MockNode("html");
+      const fBody = fRoot.appendChild(new MockNode("body"));
+      const fForm = fBody.appendChild(new MockNode("form", { method: "post" }));
+      const visDrop = fForm.appendChild(new MockNode("div", { class: "dropzone" }));
+      const visFileInput = visDrop.appendChild(
+        new MockNode("input", {
+          type: "file",
+          id: "resume_file",
+          accept: ".pdf,.docx",
+          "aria-label": "Upload resume",
+          style: { display: "none" },
+        })
+      );
+      const browseBtn = visDrop.appendChild(new MockNode("button", { type: "button" }, "browse"));
+      const hiddenWrap = fForm.appendChild(new MockNode("div", { style: { display: "none" } }));
+      const hiddenFileInput = hiddenWrap.appendChild(new MockNode("input", { type: "file", id: "secret_hidden" }));
+      const saveBtn = fForm.appendChild(new MockNode("button", { type: "submit" }, "Save"));
+      const applyBtn = fForm.appendChild(new MockNode("button", { type: "submit" }, "Apply Now"));
+      const sendBtn = fForm.appendChild(new MockNode("button", { type: "button" }, "Send"));
+      const payBtn = fForm.appendChild(new MockNode("button", { type: "button" }, "Pay Now"));
+      const deleteBtn = fForm.appendChild(new MockNode("button", { type: "button" }, "Delete"));
+
+      global.document = attachDocumentHelpers(fRoot, "Upload Test", fBody);
+
+      // Default allowSave = false: Save stays blocked, file input IS stamped
+      const mdDefault = evalFunc(15000, true, null, null, false);
+      const fileRef = visFileInput.getAttribute("data-nexus-ref");
+      const browseRef = browseBtn.getAttribute("data-nexus-ref");
+      if (!fileRef || !mdDefault.markdown.includes(`[Input (file): ref=${fileRef}, label="Upload resume", accept=".pdf,.docx"]`)) {
+        throw new Error(`Test 35b visible-wrapped hidden file input not stamped: ${mdDefault.markdown}`);
+      }
+      if (hiddenFileInput.getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 35b file input inside hidden wrapper must NOT be stamped");
+      }
+      if (saveBtn.getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 35b Save button must stay blocked when allowSave=false");
+      }
+
+      // allowSave = true: Save IS stamped with (save-gated); Apply/Send/Pay/Delete STAY hard-blocked
+      const mdAllowSave = evalFunc(15000, true, null, null, true);
+      const saveRef = saveBtn.getAttribute("data-nexus-ref");
+      if (!saveRef || !mdAllowSave.markdown.includes(`Save (save-gated), ref=${saveRef}`)) {
+        throw new Error(`Test 35b Save button missing (save-gated) ref when allowSave=true: ${mdAllowSave.markdown}`);
+      }
+      for (const [nm, node] of [
+        ["Apply Now", applyBtn],
+        ["Send", sendBtn],
+        ["Pay Now", payBtn],
+        ["Delete", deleteBtn],
+      ]) {
+        if (node.getAttribute("data-nexus-ref") !== null) {
+          throw new Error(`Test 35b '${nm}' must remain hard-blocked even with allowSave=true`);
+        }
+      }
+
+      // 35c. clickElementByRefInFrame two-tier gating (allowSave=false blocks Save; allowSave=true clicks Save inside file form)
+      let saveClicks = 0;
+      saveBtn.click = () => {
+        saveClicks += 1;
+      };
+      const blkRes = evalClick(saveRef, false);
+      if (blkRes.status !== "blocked" || saveClicks !== 0) {
+        throw new Error(`Test 35c Save should be blocked when allowSave=false: ${JSON.stringify(blkRes)}`);
+      }
+      const okRes = evalClick(saveRef, true);
+      if (okRes.status !== "clicked" || okRes.save_gated !== true || saveClicks !== 1) {
+        throw new Error(`Test 35c Save should click with save_gated=true when allowSave=true: ${JSON.stringify(okRes)}`);
+      }
+
+      // Password form MUST keep Save blocked even with allowSave=true
+      const pwForm = fBody.appendChild(new MockNode("form", { method: "post" }));
+      pwForm.appendChild(new MockNode("input", { type: "password", name: "pw" }));
+      const pwSave = pwForm.appendChild(new MockNode("button", { type: "submit" }, "Save"));
+      pwSave.setAttribute("data-nexus-ref", "f0_pwsave");
+      const pwClk = evalClick("f0_pwsave", true);
+      if (pwClk.status !== "blocked") {
+        throw new Error(`Test 35c password-form Save must remain blocked even with allowSave=true: ${JSON.stringify(pwClk)}`);
+      }
+
+      // 35d. fillFormFieldsInFrame blocks string fields on file inputs, attaches options.files on direct & browse wrapper refs
+      const strBlock = evalFillFunc({ [fileRef]: "C:/Users/Willi/Downloads/resume.pdf" });
+      if (strBlock[fileRef].status !== "blocked" || !strBlock[fileRef].reason.includes("files")) {
+        throw new Error(`Test 35d string fill on file input must stay blocked: ${JSON.stringify(strBlock)}`);
+      }
+      const pdfB64 = Buffer.from("%PDF-1.4\n%test\n").toString("base64");
+      const filePayload = {
+        filename: "William_Volodarsky_Resume_Technical.pdf",
+        mime_type: "application/pdf",
+        data_base64: pdfB64,
+        size_bytes: 15,
+      };
+      const fileFillDirect = evalFillFunc({}, { files: { [fileRef]: filePayload } });
+      if (
+        fileFillDirect[fileRef].status !== "filled" ||
+        fileFillDirect[fileRef].fill_method !== "file_datatransfer" ||
+        !visFileInput.files ||
+        visFileInput.files.length !== 1
+      ) {
+        throw new Error(`Test 35d direct file DataTransfer fill failed: ${JSON.stringify(fileFillDirect)}`);
+      }
+      if (!browseRef) throw new Error("Test 35d browse button ref missing");
+      const fileFillBrowse = evalFillFunc({}, { files: { [browseRef]: filePayload } });
+      if (
+        fileFillBrowse[browseRef].status !== "filled" ||
+        fileFillBrowse[browseRef].fill_method !== "file_datatransfer"
+      ) {
+        throw new Error(`Test 35d browse-wrapper file fill failed: ${JSON.stringify(fileFillBrowse)}`);
+      }
+
+      // 35e. LinkedIn SDUI loader detection & scroll fallback to document.scrollingElement
+      const liBody = new MockNode("body");
+      const liMain = liBody.appendChild(new MockNode("main"));
+      liMain.appendChild(new MockNode("div", { class: "artdeco-loader" }));
+      const liRes = vm.runInContext(
+        `(${checkSpaDomReadyInFrame.toString()})()`,
+        vm.createContext({
+          document: {
+            readyState: "complete",
+            body: liBody,
+            querySelector: (s) => liBody.querySelector(s),
+            querySelectorAll: (s) => liBody.querySelectorAll(s),
+          },
+          window: {
+            location: { href: "https://www.linkedin.com/in/williamvolodarsky/details/education/" },
+            getComputedStyle: () => ({ display: "block", visibility: "visible" }),
+          },
+        })
+      );
+      if (liRes.ready !== false || liRes.reason !== "linkedin_hydrating") {
+        throw new Error(`Test 35e LinkedIn loader not detected: ${JSON.stringify(liRes)}`);
+      }
+
+      // Scroll fallback test: stuck nested container -> document-fallback
+      const scBody = new MockNode("body");
+      const stuckDiv = scBody.appendChild(new MockNode("div", { scrollHeight: 1500, clientHeight: 500, scrollTop: 0 }));
+      Object.defineProperty(stuckDiv, "scrollTop", {
+        get: () => 0,
+        set: () => {},
+        configurable: true,
+      });
+      const fakeDocEl = { scrollTop: 0, scrollHeight: 2400, clientHeight: 800, dispatchEvent: () => {} };
+      const origScrollDoc = global.document;
+      const origScrollWin = global.window;
+      global.document = {
+        body: scBody,
+        scrollingElement: fakeDocEl,
+        documentElement: fakeDocEl,
+        querySelector: (s) => (s === "mws-message-wrapper, [data-e2e-message-wrapper]" ? null : scBody.querySelector(s)),
+        querySelectorAll: (s) => scBody.querySelectorAll(s),
+      };
+      global.window = {
+        innerWidth: 1280,
+        getComputedStyle: () => ({ overflowY: "auto", display: "block", visibility: "visible" }),
+        scrollTo: (_x, y) => {
+          fakeDocEl.scrollTop = y;
+        },
+      };
+      await evalScroll("down", 1);
+      global.document = origScrollDoc;
+      global.window = origScrollWin;
+      if (fakeDocEl.scrollTop <= 0) {
+        throw new Error(`Test 35e document scroll fallback did not advance scrollTop: ${fakeDocEl.scrollTop}`);
+      }
+
+      // 35f. Self-contained .toString() VM compilation check (zero syntax or closure errors)
+      for (const [fnName, fn] of [
+        ["extractTabMarkdownReadOnly", evalFunc],
+        ["fillFormFieldsInFrame", evalFillFunc],
+        ["clickElementByRefInFrame", evalClick],
+        ["checkSpaDomReadyInFrame", checkSpaDomReadyInFrame],
+        ["scrollTabViewportInFrame", evalScroll],
+      ]) {
+        new vm.Script(`(${fn.toString()})`, { filename: `${fnName}.js` });
+      }
+
+      global.document = origDoc35;
     }
 
     global.window.location.href = origHref;

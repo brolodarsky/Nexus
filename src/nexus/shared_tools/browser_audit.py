@@ -319,6 +319,8 @@ def build_read_tabs_audit(
         "target_ref": target_ref,
         "target_label": target_label,
         "reason": _truncate(reason, 220) if reason else None,
+        "allow_save": bool(args.get("allow_save")),
+        "save_gated_click": bool(click_out and click_out.get("save_gated")),
         "cache_delta": str(first_tab.get("cache_delta") or "") or None,
         "cache_key": cache_key or first_tab.get("cache_key") or None,
         "char_count": int(first_tab.get("char_count") or 0),
@@ -351,6 +353,7 @@ def build_fill_form_audit(
     *,
     source: str,
     requested_fields: Optional[Dict[str, Any]] = None,
+    requested_files: Optional[Dict[str, str]] = None,
     submit_search: bool = False,
     verify_tab: Optional[Dict[str, Any]] = None,
     duration_ms: Optional[int] = None,
@@ -364,7 +367,11 @@ def build_fill_form_audit(
     ok = bool(res.get("ok"))
     data = res.get("data") or {}
     raw_results = data.get("results") or []
-    req_map = requested_fields if isinstance(requested_fields, dict) else {}
+    req_map = dict(requested_fields) if isinstance(requested_fields, dict) else {}
+    # Record only basenames for uploaded files so raw base64/full host paths never enter audit telemetry
+    if isinstance(requested_files, dict):
+        for f_ref, f_path in requested_files.items():
+            req_map[str(f_ref)] = f"<file:{PurePosixPath(str(f_path).replace(chr(92), '/')).name}>"
 
     fill_outcomes: List[Dict[str, Any]] = []
     for entry in raw_results[:50]:

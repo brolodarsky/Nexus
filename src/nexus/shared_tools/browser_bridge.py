@@ -41,17 +41,142 @@ FASTAPI_BASE_URL = "http://127.0.0.1:8000/api/browser"
 CLI_WS_HOST = "127.0.0.1"
 CLI_WS_PORT = 8765
 API_WS_PORT = 8000
-EXPECTED_BRIDGE_VERSION = "1.8.2"
+EXPECTED_BRIDGE_VERSION = "1.9.0"
 # Default per-tab Markdown budget (35K chars captures full job-board feeds like HiringCafe in 1 pass without adding cost on short pages)
 DEFAULT_MAX_TAB_CHARS = 35000
 MAX_OPEN_TABS = 10
 MAX_CLOSE_TABS = 20
 MAX_FILL_FIELDS = 50
 MAX_SCROLL_PASSES = 10
+MAX_UPLOAD_FILES = 5
+MAX_SINGLE_UPLOAD_BYTES = 15 * 1024 * 1024
+MAX_TOTAL_UPLOAD_BYTES = 20 * 1024 * 1024
+ALLOWED_UPLOAD_EXTENSIONS = frozenset({".pdf", ".docx", ".doc", ".txt", ".rtf", ".csv", ".png", ".jpg", ".jpeg", ".webp"})
+_UPLOAD_MIME_BY_EXT = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".doc": "application/msword",
+    ".txt": "text/plain",
+    ".rtf": "application/rtf",
+    ".csv": "text/csv",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+_BLOCKED_UPLOAD_SUFFIXES = frozenset({".key", ".pem", ".pfx", ".p12", ".sqlite", ".sqlite3", ".db", ".db-wal", ".db-shm"})
+_ALLOWED_LOG_UPLOAD_SUBDIRS = ("pdf_outputs", "uploads", "browser_media", "email_attachments", "gdrive_staging")
 VALID_SCROLL_DIRECTIONS = frozenset({"up", "down", "top", "bottom"})
 VALID_GROUP_COLORS = frozenset({"grey", "blue", "red", "yellow", "green", "pink", "purple", "cyan", "orange"})
 EXTENSION_DIR: Path = PROJECT_ROOT / "src" / "nexus" / "shared_tools" / "browser_extension"
 BROWSER_MEDIA_DIR: Path = PROJECT_ROOT / "logs" / "browser_media"
+
+
+# ── Allowlisted Local File Upload Resolver ───────────────────────────────────
+
+# Validates local paths strictly inside Vault/, allowlisted logs/ staging subfolders, or ~/Downloads,
+# blocks secret/database/dotfile paths, checks magic-byte signatures, and base64-encodes bytes for
+# `DataTransfer` attachment inside Chrome without exposing arbitrary host files to the extension or LLM.
+def resolve_and_encode_browser_upload_files(
+    files: Dict[str, str],
+) -> tuple[Optional[Dict[str, Dict[str, Any]]], Optional[str]]:
+    """Validate and base64-encode `{ref: local_path}` entries for safe Browser Bridge file upload."""
+    if not isinstance(files, dict) or not files:
+        return None, "`files` must be a non-empty dictionary mapping element refs to local file paths."
+    if len(files) > MAX_UPLOAD_FILES:
+        return None, f"Cannot upload more than {MAX_UPLOAD_FILES} files per call (received {len(files)})."
+
+    allowed_roots: List[Path] = [
+        (PROJECT_ROOT / "Vault").resolve(),
+        *((PROJECT_ROOT / "logs" / sub).resolve() for sub in _ALLOWED_LOG_UPLOAD_SUBDIRS),
+        (Path.home() / "Downloads").resolve(),
+    ]
+
+    def _is_within_root(candidate: Path, root: Path) -> bool:
+        try:
+            candidate.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+    def _matches_magic_bytes(ext: str, raw: bytes) -> bool:
+        if ext == ".pdf":
+            return raw.startswith(b"%PDF-")
+        if ext == ".png":
+            return raw.startswith(b"\x89PNG\r\n\x1a\n")
+        if ext in (".jpg", ".jpeg"):
+            return raw.startswith(b"\xff\xd8\xff")
+        if ext == ".webp":
+            return len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"
+        if ext == ".docx":
+            return raw.startswith(b"PK\x03\x04")
+        return True
+
+    encoded_map: Dict[str, Dict[str, Any]] = {}
+    total_bytes = 0
+
+    for ref_key, raw_path in files.items():
+        clean_ref = str(ref_key or "").strip()
+        if not clean_ref:
+            return None, "File upload ref keys cannot be empty."
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return None, f"File path for ref '{clean_ref}' must be a non-empty string."
+
+        try:
+            resolved = Path(raw_path.strip()).expanduser().resolve(strict=True)
+        except OSError as exc:
+            return None, f"File for ref '{clean_ref}' does not exist or cannot be accessed: {exc}"
+
+        if not resolved.is_file():
+            return None, f"Path for ref '{clean_ref}' is not a regular file: {resolved.name}"
+
+        # Reject dotfiles, secrets, vault metadata directories, keys, and SQLite databases anywhere in the path
+        lower_parts = [p.lower() for p in resolved.parts]
+        lower_name = resolved.name.lower()
+        if (
+            any(p in (".git", ".obsidian", ".trash", ".secrets") for p in lower_parts)
+            or lower_name.startswith(".env")
+            or lower_name.startswith(".")
+            or any(lower_name.endswith(sfx) for sfx in _BLOCKED_UPLOAD_SUFFIXES)
+        ):
+            return None, f"Blocked sensitive or hidden file path for ref '{clean_ref}': {resolved.name}"
+
+        if not any(_is_within_root(resolved, root) for root in allowed_roots):
+            return None, (
+                f"Blocked file path outside allowlisted upload roots (Vault/, logs/ staging, Downloads/) "
+                f"for ref '{clean_ref}': {resolved.name}"
+            )
+
+        ext = resolved.suffix.lower()
+        if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+            allowed_list = ", ".join(sorted(ALLOWED_UPLOAD_EXTENSIONS))
+            return None, f"Disallowed upload extension '{ext or '(none)'}' for '{resolved.name}'. Allowed: {allowed_list}"
+
+        try:
+            raw_bytes = resolved.read_bytes()
+        except OSError as exc:
+            return None, f"Failed to read upload file '{resolved.name}': {exc}"
+
+        size_bytes = len(raw_bytes)
+        if size_bytes == 0:
+            return None, f"Upload file '{resolved.name}' is empty (0 bytes)."
+        if size_bytes > MAX_SINGLE_UPLOAD_BYTES:
+            return None, f"Upload file '{resolved.name}' ({size_bytes:,} B) exceeds 15 MB single-file limit."
+        total_bytes += size_bytes
+        if total_bytes > MAX_TOTAL_UPLOAD_BYTES:
+            return None, f"Total upload size ({total_bytes:,} B) exceeds 20 MB per-call limit."
+
+        if not _matches_magic_bytes(ext, raw_bytes):
+            return None, f"File '{resolved.name}' failed binary header verification for extension '{ext}'."
+
+        encoded_map[clean_ref] = {
+            "filename": resolved.name,
+            "mime_type": _UPLOAD_MIME_BY_EXT.get(ext, "application/octet-stream"),
+            "data_base64": base64.b64encode(raw_bytes).decode("ascii"),
+            "size_bytes": size_bytes,
+        }
+
+    return encoded_map, None
 
 
 # ── Event Loop Execution Helper ──────────────────────────────────────────────
@@ -1208,6 +1333,7 @@ def read_tabs(
     annotate_refs: bool = True,
     selector: Optional[str] = None,
     text_filter: Optional[str] = None,
+    allow_save: bool = False,
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extracts clean Markdown from the live rendered DOM of matching Chrome tabs concurrently (`Promise.all`).
@@ -1288,6 +1414,8 @@ def read_tabs(
         params["selector"] = clean_selector
     if clean_text_filter is not None:
         params["text_filter"] = clean_text_filter
+    if allow_save:
+        params["allow_save"] = True
 
     clean_profile = profile.strip() if isinstance(profile, str) and profile.strip() else None
     needs_extended_timeout = bool(
@@ -1402,40 +1530,83 @@ def close_tabs(
 
 def fill_form(
     tab_id: int,
-    fields: Dict[str, Any],
+    fields: Optional[Dict[str, Any]] = None,
     submit_search: bool = False,
     profile: Optional[str] = None,
+    files: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Draft-fills form controls inside an open Chrome tab using transient `ref` IDs (optional safe search trigger only).
+    """Draft-fills form controls and attaches allowlisted local files inside an open Chrome tab using transient `ref` IDs.
 
     Args:
         tab_id: Integer Chrome `tab_id` previously inspected with `read_tabs(..., include_refs=True)`.
-        fields: Dictionary mapping `ref` IDs (e.g. `{"f0_1": "Jane Doe"}`) to draft values.
+        fields: Optional dictionary mapping `ref` IDs (e.g. `{"f0_1": "Jane Doe"}`) to draft values.
         submit_search: If True, dispatches synthetic `Enter` ONLY on safe client-side search/filter inputs (never POST/un-methoded forms).
         profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` when omitted).
+        files: Optional dictionary mapping `ref` IDs to allowlisted local file paths (Vault/, logs/ staging, Downloads/).
     """
     if isinstance(tab_id, bool) or not isinstance(tab_id, int):
         return {"ok": False, "error": "`tab_id` must be an integer Chrome tab ID."}
-    if not isinstance(fields, dict) or not fields:
-        return {"ok": False, "error": "`fields` must be a non-empty dictionary mapping element refs to values."}
-    if len(fields) > MAX_FILL_FIELDS:
-        return {"ok": False, "error": f"Cannot fill more than {MAX_FILL_FIELDS} fields per call (received {len(fields)})."}
+    clean_fields = fields if isinstance(fields, dict) else {}
+    if fields is not None and not isinstance(fields, dict):
+        return {"ok": False, "error": "`fields` must be a dictionary mapping element refs to values."}
+    if files is not None and not isinstance(files, dict):
+        return {"ok": False, "error": "`files` must be a dictionary mapping element refs to local file paths."}
+    clean_files_req = files if isinstance(files, dict) else {}
+    if not clean_fields and not clean_files_req:
+        return {"ok": False, "error": "Provide at least one entry in `fields` or `files`."}
+    if len(clean_fields) + len(clean_files_req) > MAX_FILL_FIELDS:
+        return {
+            "ok": False,
+            "error": f"Cannot fill more than {MAX_FILL_FIELDS} fields/files per call (received {len(clean_fields) + len(clean_files_req)}).",
+        }
+
+    encoded_files: Optional[Dict[str, Dict[str, Any]]] = None
+    if clean_files_req:
+        encoded_files, file_err = resolve_and_encode_browser_upload_files(clean_files_req)
+        if file_err:
+            return {"ok": False, "error": file_err}
 
     clean_profile = profile.strip() if isinstance(profile, str) and profile.strip() else None
     fill_params: Dict[str, Any] = {
         "tab_id": tab_id,
-        "fields": fields,
+        "fields": clean_fields,
     }
     if submit_search:
         fill_params["submit_search"] = True
+    if encoded_files:
+        fill_params["files"] = encoded_files
     dispatch_kwargs: Dict[str, Any] = {
         "action": "fill_form",
         "params": fill_params,
-        "timeout": 20.0,
+        "timeout": 30.0 if encoded_files else 20.0,
     }
     if clean_profile is not None:
         dispatch_kwargs["profile"] = clean_profile
     return _dispatch_browser_command(**dispatch_kwargs)
+
+
+def reload_extension(profile: Optional[str] = None) -> Dict[str, Any]:
+    """Requests a soft `chrome.runtime.reload()` on connected v1.9.0+ Chrome Extension session(s)."""
+    clean_profile = profile.strip() if isinstance(profile, str) and profile.strip() else None
+    try:
+        token_headers: Dict[str, str] = {}
+        try:
+            from nexus.api.security import get_or_create_api_token
+            token = get_or_create_api_token()
+            if token:
+                token_headers["Authorization"] = f"Bearer {token}"
+        except Exception:
+            pass
+        params = {"profile": clean_profile} if clean_profile else None
+        resp = httpx.post(f"{FASTAPI_BASE_URL}/reload", params=params, headers=token_headers, timeout=8.0)
+        if resp.status_code == 200:
+            return {"ok": True, "transport": "fastapi", "data": resp.json()}
+        return {"ok": False, "error": f"FastAPI HTTP {resp.status_code}: {resp.text}"}
+    except Exception:
+        dispatch_kwargs: Dict[str, Any] = {"action": "reload_extension", "params": {}, "timeout": 8.0}
+        if clean_profile is not None:
+            dispatch_kwargs["profile"] = clean_profile
+        return _dispatch_browser_command(**dispatch_kwargs)
 
 
 # ── Markdown Formatters (Delegated to `browser_formatters.py`) ───────────────
@@ -1631,6 +1802,22 @@ def main() -> None:
         help='JSON object mapping element refs to draft values (e.g. \'{"f0_1": "Jane Doe"}\').',
     )
     parser.add_argument(
+        "--allow-save",
+        action="store_true",
+        help="Opt-in gate allowing Save/Update/Done/Confirm modal clicks (send/apply/pay/delete stay hard-blocked).",
+    )
+    parser.add_argument(
+        "--files-json",
+        type=str,
+        default=None,
+        help='JSON object mapping element refs to allowlisted local file paths (e.g. \'{"f0_4": "C:/.../resume.pdf"}\').',
+    )
+    parser.add_argument(
+        "--reload-ext",
+        action="store_true",
+        help="Trigger soft chrome.runtime.reload() on connected v1.9.0+ Chrome Extension session(s).",
+    )
+    parser.add_argument(
         "--submit-search",
         action="store_true",
         help="Opt-in safe Enter trigger on client-side search/filter inputs only (hard-blocks POST/un-methoded forms).",
@@ -1766,25 +1953,47 @@ def main() -> None:
             sys.exit(1)
         return
 
+    if args.reload_ext:
+        res = reload_extension(profile=args.profile)
+        print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else (
+            f"✅ Reload signal sent: {res.get('data')}" if res.get("ok") else f"❌ Reload failed: {res.get('error')}"
+        ))
+        if not res.get("ok"):
+            sys.exit(1)
+        return
+
     if args.fill:
         if not args.tab_id or len(args.tab_id) != 1:
             print("❌ Error: --fill requires exactly one --tab-id.", file=sys.stderr)
             sys.exit(1)
-        if not args.fields_json:
-            print("❌ Error: --fill requires --fields-json with a JSON object.", file=sys.stderr)
+        if not args.fields_json and not args.files_json:
+            print("❌ Error: --fill requires --fields-json and/or --files-json.", file=sys.stderr)
             sys.exit(1)
-        try:
-            parsed_fields = json.loads(args.fields_json)
-        except Exception as exc:
-            print(f"❌ Error parsing --fields-json: {exc}", file=sys.stderr)
-            sys.exit(1)
-        if not isinstance(parsed_fields, dict):
-            print("❌ Error: --fields-json must decode to a JSON object.", file=sys.stderr)
-            sys.exit(1)
+        parsed_fields: Optional[Dict[str, Any]] = None
+        if args.fields_json:
+            try:
+                parsed_fields = json.loads(args.fields_json)
+            except Exception as exc:
+                print(f"❌ Error parsing --fields-json: {exc}", file=sys.stderr)
+                sys.exit(1)
+            if not isinstance(parsed_fields, dict):
+                print("❌ Error: --fields-json must decode to a JSON object.", file=sys.stderr)
+                sys.exit(1)
+        parsed_files: Optional[Dict[str, str]] = None
+        if args.files_json:
+            try:
+                parsed_files = json.loads(args.files_json)
+            except Exception as exc:
+                print(f"❌ Error parsing --files-json: {exc}", file=sys.stderr)
+                sys.exit(1)
+            if not isinstance(parsed_files, dict):
+                print("❌ Error: --files-json must decode to a JSON object.", file=sys.stderr)
+                sys.exit(1)
 
         res = fill_form(
             tab_id=args.tab_id[0],
             fields=parsed_fields,
+            files=parsed_files,
             submit_search=bool(args.submit_search),
             profile=args.profile,
         )
@@ -1815,6 +2024,7 @@ def main() -> None:
             annotate_refs=not args.no_annotate,
             selector=args.selector,
             text_filter=args.text_filter,
+            allow_save=bool(args.allow_save),
             profile=args.profile,
         )
         if args.json:

@@ -616,12 +616,13 @@ def format_fill_form_as_markdown(
             if status == "filled":
                 fill_method = item.get("fill_method")
                 method_note = f" *(via `{fill_method}`)*" if isinstance(fill_method, str) and fill_method.strip() else ""
+                note_part = f" — ⚠️ {item.get('note')}" if item.get("note") else ""
                 trigger_note = ""
                 if item.get("search_triggered") is True:
                     trigger_note = " — 🔎 **Search Triggered** (`Enter` dispatched)"
                 elif item.get("trigger_status") == "blocked":
                     trigger_note = f" — ⛔ **Search Trigger BLOCKED:** {item.get('trigger_reason', 'Unsafe form context')}"
-                lines.append(f"- ✅ `{ref}`{label_part}: set to `{item.get('new_value', '')}`{method_note}{trigger_note}")
+                lines.append(f"- ✅ `{ref}`{label_part}: set to `{item.get('new_value', '')}`{method_note}{note_part}{trigger_note}")
             elif status == "blocked":
                 lines.append(f"- ⛔ `{ref}`{label_part}: **BLOCKED** — {item.get('reason', 'Restricted field')}")
             elif status == "skipped":
