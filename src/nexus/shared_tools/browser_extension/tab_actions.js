@@ -478,13 +478,13 @@ function clickElementByRefInFrame(refId, allowSave = false, allowRemoveItem = fa
     .trim();
 
   const BLOCKED_CLICK_RE =
-    /\b(send|submit|save|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply now|complete application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
+    /\b(send|submit|save|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|withdrawal|book appointment|apply now|complete application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
   const BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|submit|save|publish|relist|appeal|delete|payment|pay|checkout)[-_](?:btn|button)(?:$|[-_\s])/i;
   // Two-tier safety split: when `allowSave === true`, irreversible/outbound/financial/destructive/OAuth controls
   // stay PERMANENTLY blocked while non-sensitive local modal/profile Save/Update/Done/Confirm/Continue/Next unlock.
   const HARD_BLOCKED_CLICK_RE =
-    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|withdrawal|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
   const HARD_BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|publish|relist|appeal|delete|remove|payment|pay|checkout|apply|logout|signout)[-_](?:btn|button)(?:$|[-_\s])/i;
   const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm|continue|next)\b/i;
@@ -496,7 +496,7 @@ function clickElementByRefInFrame(refId, allowSave = false, allowRemoveItem = fa
   const HARD_BLOCKED_REMOVE_SCOPE_RE =
     /\b(account|profile|user|workspace|organization|repo|repository|inbox|conversation|thread|message|email|mail|all)\b/i;
   const HARD_BLOCKED_NON_REMOVE_RE =
-    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|withdrawal|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
   const SENSITIVE_FORM_FIELD_RE =
     /(?:\bcc[-_]|credit[-_ ]?card|card[-_ ]?number|\bcv[cv]\b|\bcsc\b|security[-_ ]?code|\bssn\b|social[-_ ]?security|password|routing[-_ ]?number|bank[-_ ]?account|iban)/i;
 

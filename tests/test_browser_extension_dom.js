@@ -1225,7 +1225,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.9.2" || BRIDGE_VERSION !== "1.9.2" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.9.3" || BRIDGE_VERSION !== "1.9.3" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3837,9 +3837,9 @@ runCloseTabsTests()
 
     // ── Test 35: Browser Bridge v1.9.0 — Hidden file inputs, DataTransfer attachment, two-tier allowSave & LinkedIn SDUI ──
     {
-      // 35a. Extension version bumped to 1.9.2
-      if (BRIDGE_VERSION !== "1.9.2") {
-        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.2', got '${BRIDGE_VERSION}'`);
+      // 35a. Extension version bumped to 1.9.3
+      if (BRIDGE_VERSION !== "1.9.3") {
+        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.3', got '${BRIDGE_VERSION}'`);
       }
 
       // 35b. Hidden <input type="file"> inside visible wrapper is stamped; hidden wrapper stays excluded
@@ -4335,6 +4335,151 @@ runCloseTabsTests()
       }
 
       global.document = origDoc37;
+    }
+
+    // ── Test 38: v1.9.3 Native <table> interactive cell links/buttons/Shadow DOM & negative-currency toggle guard ──
+    {
+      const origDoc38 = global.document;
+      const t38Root = new MockNode("html");
+      const t38Body = t38Root.appendChild(new MockNode("body"));
+      const t38Main = t38Body.appendChild(new MockNode("main"));
+      const t38Table = t38Main.appendChild(new MockNode("table"));
+
+      const t38Hdr = t38Table.appendChild(new MockNode("tr"));
+      t38Hdr.appendChild(new MockNode("th", {}, "Date"));
+      const t38HdrAct = t38Hdr.appendChild(new MockNode("th"));
+      t38HdrAct.appendChild(new MockNode("button", { type: "button" }, "Description"));
+      t38Hdr.appendChild(new MockNode("th", {}, "Amount"));
+      t38Hdr.appendChild(new MockNode("th", {}, "Action"));
+
+      // Row 1: Light-DOM SPA javascript: anchor + icon-only button + plain amount cell
+      const r1 = t38Table.appendChild(new MockNode("tr"));
+      r1.appendChild(new MockNode("td", {}, "09/15/2026"));
+      const r1Desc = r1.appendChild(new MockNode("td"));
+      const depositJsLink = r1Desc.appendChild(new MockNode("a", { href: "javascript:void(0)" }, "DEPOSIT ID NUMBER 189019"));
+      r1.appendChild(new MockNode("td", {}, "$3,740.00"));
+      const r1Act = r1.appendChild(new MockNode("td"));
+      const iconDetailBtn = r1Act.appendChild(new MockNode("button", { type: "button", "aria-label": "View transaction details" }));
+
+      // Row 2: Regular http/relative anchor + negative currency amount (MUST NOT become [Toggle: −$350.00])
+      const r2 = t38Table.appendChild(new MockNode("tr"));
+      r2.appendChild(new MockNode("td", {}, "11/12/2026"));
+      const r2Desc = r2.appendChild(new MockNode("td"));
+      const checkLink = r2Desc.appendChild(new MockNode("a", { href: "/check/1" }, "View Check"));
+      const negAmtTd = r2.appendChild(new MockNode("td", {}, "−$350.00"));
+      r2.appendChild(new MockNode("td", {}, "Ordinary text"));
+
+      // Row 3: Signed currency variants (must NOT trigger toggle)
+      const r3 = t38Table.appendChild(new MockNode("tr"));
+      const negAsciiTd = r3.appendChild(new MockNode("td", {}, "-$100.00"));
+      const posAmtTd = r3.appendChild(new MockNode("td", {}, "+$50.00"));
+      const negNumTd = r3.appendChild(new MockNode("td", {}, "-42.5"));
+      r3.appendChild(new MockNode("td", {}, "Note"));
+
+      // Row 4: Legitimate + / − / ▸ expandable table rows (MUST still trigger resolveTableRowToggle)
+      const r4 = t38Table.appendChild(new MockNode("tr"));
+      const plusGroupTd = r4.appendChild(new MockNode("td", { style: { cursor: "pointer" } }, "+ Expand Section"));
+      r4.appendChild(new MockNode("td", {}, "1"));
+      r4.appendChild(new MockNode("td", {}, "2"));
+      r4.appendChild(new MockNode("td", {}, "3"));
+
+      const r5 = t38Table.appendChild(new MockNode("tr"));
+      const chevronGroupTd = r5.appendChild(new MockNode("td", { style: { cursor: "pointer" } }, "▸ Bylaws (4)"));
+      r5.appendChild(new MockNode("td", {}, "1"));
+      r5.appendChild(new MockNode("td", {}, "2"));
+      r5.appendChild(new MockNode("td", {}, "3"));
+
+      // Row 5: Shadow DOM <mds-link> with <slot> projection wrapping <a href="#">
+      const r6 = t38Table.appendChild(new MockNode("tr"));
+      r6.appendChild(new MockNode("td", {}, "06/03/2026"));
+      const r6Desc = r6.appendChild(new MockNode("td"));
+      const mdsLinkHost = r6Desc.appendChild(new MockNode("mds-link", { style: { cursor: "pointer" } }, "DEPOSIT ID NUMBER 464758"));
+      const mdsSr = mdsLinkHost.attachShadow({ mode: "open" });
+      const mdsInnerA = mdsSr.appendChild(new MockNode("a", { href: "#" }));
+      const mdsSlot = mdsInnerA.appendChild(new MockNode("slot"));
+      mdsSlot.assignedNodes = () => mdsLinkHost.childNodes;
+      // Custom pointer element with NO inner interactive control should also get stamped
+      const r6Act = r6.appendChild(new MockNode("td"));
+      const customBtnHost = r6Act.appendChild(new MockNode("mds-chevron", { style: { cursor: "pointer" }, "aria-label": "Expand row" }, ">"));
+      r6.appendChild(new MockNode("td", {}, "$150.00"));
+
+      // Row 6: Safety-blocked controls inside <td> (WITHDRAWAL, Payment, Delete)
+      const r7 = t38Table.appendChild(new MockNode("tr"));
+      const r7w = r7.appendChild(new MockNode("td"));
+      const withdrawLink = r7w.appendChild(new MockNode("a", { href: "javascript:void(0)" }, "WITHDRAWAL 09/15"));
+      const r7p = r7.appendChild(new MockNode("td"));
+      const payLink = r7p.appendChild(new MockNode("a", { href: "/pay" }, "Payment to Chase card"));
+      const r7d = r7.appendChild(new MockNode("td"));
+      const delBtn = r7d.appendChild(new MockNode("button", { type: "button" }, "Delete"));
+      r7.appendChild(new MockNode("td", {}, "−$100.00"));
+
+      global.document = attachDocumentHelpers(t38Root, "Chase Table Test", t38Body);
+      global.window.location.href = "https://secure.chase.com/web/auth/dashboard";
+
+      const t38Res = evalFunc(25000, true);
+      const depRef = depositJsLink.getAttribute("data-nexus-ref");
+      const chkRef = checkLink.getAttribute("data-nexus-ref");
+      const iconRef = iconDetailBtn.getAttribute("data-nexus-ref");
+      const mdsRef = mdsInnerA.getAttribute("data-nexus-ref");
+      const customRef = customBtnHost.getAttribute("data-nexus-ref");
+      const plusRef = plusGroupTd.getAttribute("data-nexus-ref");
+      const chevRef = chevronGroupTd.getAttribute("data-nexus-ref");
+
+      if (!depRef || !t38Res.markdown.includes(`[Link: DEPOSIT ID NUMBER 189019, ref=${depRef}]`)) {
+        throw new Error(`Test 38 missing deposit javascript: link ref: ${t38Res.markdown}`);
+      }
+      if (!chkRef || !t38Res.markdown.includes(`[View Check](https://secure.chase.com/check/1) \`[ref=${chkRef}]\``)) {
+        throw new Error(`Test 38 missing relative check link ref: ${t38Res.markdown}`);
+      }
+      if (!iconRef || !t38Res.markdown.includes(`[Button: View transaction details, ref=${iconRef}]`)) {
+        throw new Error(`Test 38 missing icon-only button ref in <td>: ${t38Res.markdown}`);
+      }
+      if (!mdsRef || mdsLinkHost.getAttribute("data-nexus-ref") !== null || !t38Res.markdown.includes(`[Link: DEPOSIT ID NUMBER 464758, ref=${mdsRef}]`)) {
+        throw new Error(`Test 38 Shadow DOM <mds-link> ref/slot failed: mdsRef=${mdsRef} hostRef=${mdsLinkHost.getAttribute("data-nexus-ref")} md=${t38Res.markdown}`);
+      }
+      if (!customRef) {
+        throw new Error(`Test 38 custom pointer element without inner interactive child was not stamped: ${t38Res.markdown}`);
+      }
+      if (t38HdrAct.children[0].getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 38 <th> header button must remain plain text / unstamped");
+      }
+      if (negAmtTd.getAttribute("data-nexus-ref") !== null || negAsciiTd.getAttribute("data-nexus-ref") !== null || posAmtTd.getAttribute("data-nexus-ref") !== null || negNumTd.getAttribute("data-nexus-ref") !== null) {
+        throw new Error(`Test 38 signed currency cell falsely triggered table toggle: ${t38Res.markdown}`);
+      }
+      if (t38Res.markdown.includes("[Toggle: −$350.00") || t38Res.markdown.includes("[Toggle: -$100.00") || t38Res.markdown.includes("[Toggle: +$50.00") || t38Res.markdown.includes("[Toggle: -42.5")) {
+        throw new Error(`Test 38 signed currency emitted [Toggle:]: ${t38Res.markdown}`);
+      }
+      if (!plusRef || !t38Res.markdown.includes(`[Toggle: + Expand Section, ref=${plusRef}]`)) {
+        throw new Error(`Test 38 '+ Expand Section' toggle broke: ${t38Res.markdown}`);
+      }
+      if (!chevRef || !t38Res.markdown.includes(`[Toggle: ▸ Bylaws (4), collapsed, ref=${chevRef}]`)) {
+        throw new Error(`Test 38 '▸ Bylaws (4)' toggle broke: ${t38Res.markdown}`);
+      }
+      if (withdrawLink.getAttribute("data-nexus-ref") !== null || payLink.getAttribute("data-nexus-ref") !== null || delBtn.getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 38 blocked controls (WITHDRAWAL / Payment / Delete) inside <td> MUST NOT be stamped");
+      }
+
+      // Force-click safety blocks on WITHDRAWAL / Payment / Delete
+      withdrawLink.setAttribute("data-nexus-ref", "f0_blk_wd");
+      payLink.setAttribute("data-nexus-ref", "f0_blk_pay");
+      delBtn.setAttribute("data-nexus-ref", "f0_blk_del");
+      if (evalClick("f0_blk_wd").status !== "blocked" || evalClick("f0_blk_pay").status !== "blocked" || evalClick("f0_blk_del").status !== "blocked") {
+        throw new Error("Test 38 forced click on WITHDRAWAL / Payment / Delete inside <td> must be blocked");
+      }
+
+      // Safe clicks succeed on light-DOM and Shadow DOM deposit links
+      let depClicks = 0;
+      let mdsClicks = 0;
+      depositJsLink.click = () => { depClicks += 1; };
+      mdsInnerA.click = () => { mdsClicks += 1; };
+      if (evalClick(depRef).status !== "clicked" || depClicks !== 1) {
+        throw new Error("Test 38 safe click on light-DOM deposit link failed");
+      }
+      if (evalClick(mdsRef).status !== "clicked" || mdsClicks !== 1) {
+        throw new Error("Test 38 safe click on Shadow DOM <mds-link> failed");
+      }
+
+      global.document = origDoc38;
     }
 
     global.window.location.href = origHref;

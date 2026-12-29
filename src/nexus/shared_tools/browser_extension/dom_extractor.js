@@ -214,14 +214,14 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
 
   // Hard blocklist ensuring ref stamping, click_ref, and hover_ref never trigger sends, mutations, payments, or deletions
   const BLOCKED_CLICK_RE =
-    /\b(send|submit|save|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply now|complete application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
+    /\b(send|submit|save|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|withdrawal|book appointment|apply now|complete application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
   // Catches icon-only mutating controls whose text is empty or symbolic (e.g. `class="delete-btn"` or `data-testid="save_button"`)
   const BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|submit|save|publish|relist|appeal|delete|payment|pay|checkout)[-_](?:btn|button)(?:$|[-_\s])/i;
   // Two-tier safety split when `allowSave === true`: outbound/financial/destructive/OAuth controls stay PERMANENTLY blocked
   // while non-sensitive local modal/profile Save/Update/Done/Confirm/Continue/Next controls expose `(save-gated)` refs.
   const HARD_BLOCKED_CLICK_RE =
-    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|withdrawal|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
   const HARD_BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|publish|relist|appeal|delete|remove|payment|pay|checkout|apply|logout|signout)[-_](?:btn|button)(?:$|[-_\s])/i;
   const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm|continue|next)\b/i;
@@ -233,7 +233,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   const HARD_BLOCKED_REMOVE_SCOPE_RE =
     /\b(account|profile|user|workspace|organization|repo|repository|inbox|conversation|thread|message|email|mail|all)\b/i;
   const HARD_BLOCKED_NON_REMOVE_RE =
-    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|withdrawal|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
 
   // Detects password, file, payment card, SSN, or banking controls inside a form so sensitive GET forms stay blocked
   const SENSITIVE_FORM_FIELD_RE =
@@ -598,7 +598,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   const TABLE_COLLAPSED_ICON_RE = /(?:k-i-expand|chevron-right|caret-right|arrow-right|collapsed|plus)/i;
   const TABLE_EXPANDED_ICON_RE = /(?:k-i-collapse|chevron-down|caret-down|arrow-down|expanded|minus)/i;
   const TABLE_GROUP_COUNT_RE = /\(\d+\)\s*$/;
-  const TABLE_CHEVRON_GLYPH_RE = /^[▸▾▶▼►◄⊞⊟+\-−]\s*/;
+  const TABLE_CHEVRON_GLYPH_RE = /^(?:[▸▾▶▼►◄⊞⊟]\s*|[+\-−](?!\s*[\d$€£¥.,])(?:\s+|$))/;
   const NON_CONTENT_FRAME_RE =
     /recaptcha|hcaptcha|challenges\.cloudflare\.com|doubleclick\.net|googlesyndication\.com|googletagmanager\.com|facebook\.com\/tr|stripe\.com\/v3\/elements-inner/i;
   const DOC_EXT_RE = /\.(pdf|docx?|xlsx?|pptx?|csv|zip)(?:[?#]|$)/i;
@@ -810,10 +810,11 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     // Search for explicit inner expand/collapse toggle controls (e.g. Kendo `<a class="k-icon k-i-expand">`, chevrons, `td[aria-expanded]`)
     let innerToggle = null;
     const toggleCandidates = [];
-    if (typeof tr.querySelectorAll === "function") {
+    if (typeof tr.querySelectorAll === "function" || getOpenOrClosedShadowRoot(tr)) {
       try {
-        for (const cand of tr.querySelectorAll(
-          '[aria-expanded], [class*="k-i-expand"], [class*="k-i-collapse"], [class*="chevron"], [class*="caret"], [class*="expand"], [class*="collapse"], [class*="toggle"], [class*="hierarchy"], button, a'
+        for (const cand of querySelectorAllDeep(
+          '[aria-expanded], [class*="k-i-expand"], [class*="k-i-collapse"], [class*="chevron"], [class*="caret"], [class*="expand"], [class*="collapse"], [class*="toggle"], [class*="hierarchy"], button, a',
+          tr
         )) {
           if (!cand || isElementHidden(cand, false)) continue;
           const cTag = (cand.tagName || "").toUpperCase();
@@ -962,6 +963,14 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       const cTag = (node.tagName || "").toUpperCase();
       if (SKIP_TAGS.has(cTag) || isElementHidden(node, false)) return "";
       let out = "";
+      if (cTag === "SLOT" && typeof node.assignedNodes === "function") {
+        try {
+          for (const assigned of node.assignedNodes({ flatten: true })) {
+            out += collectVisibleText(assigned);
+          }
+          if (out.trim()) return out;
+        } catch (_e) {}
+      }
       const nodeSr = getOpenOrClosedShadowRoot(node);
       if (nodeSr && nodeSr.childNodes) {
         for (const sc of nodeSr.childNodes) out += collectVisibleText(sc);
@@ -1156,8 +1165,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       return { kind: "Toggle", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: true };
     }
 
-    // 5. Non-semantic clickable SPA elements (`<div>`, `<span>`, `<li>`) with pointer cursor / tabindex / onclick / nav context
-    if (tag !== "DIV" && tag !== "SPAN" && tag !== "LI") return null;
+    // 5. Non-semantic clickable SPA elements (`<div>`, `<span>`, `<li>`, custom elements) with pointer cursor / tabindex / onclick / nav context
+    const isCustomEl = tag.includes("-");
+    if (tag !== "DIV" && tag !== "SPAN" && tag !== "LI" && !isCustomEl) return null;
     if (NON_CLICKABLE_CONTAINER_TAGS.has(tag)) return null;
     if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
 
@@ -1179,10 +1189,12 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         if (rect && rect.height > 120) return null;
       } catch (_e) {}
     }
-    if (typeof el.querySelectorAll === "function") {
+    if (typeof el.querySelectorAll === "function" || getOpenOrClosedShadowRoot(el)) {
       try {
-        if (el.querySelectorAll(INTERACTIVE_DESCENDANT_SELECTOR).length > 0) return null;
-        if (el.querySelectorAll(BLOCK_CONTENT_DESCENDANT_SELECTOR).length > 0) return null;
+        if (querySelectorAllDeep(INTERACTIVE_DESCENDANT_SELECTOR, el).some((d) => d !== el)) return null;
+        if (typeof el.querySelectorAll === "function" && el.querySelectorAll(BLOCK_CONTENT_DESCENDANT_SELECTOR).length > 0) {
+          return null;
+        }
       } catch (_e) {}
     }
 
@@ -1892,18 +1904,27 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         }
         return `[${displayLabel}](${resolvedHref})${dlNote}`;
       }
-      if (stampRefs && displayLabel.length <= 80 && !isControlDisabled(el) && !isBlockedClickElement(el)) {
+      if (stampRefs && displayLabel.length <= 120 && !isControlDisabled(el) && !isBlockedClickElement(el)) {
         const tabindexRaw = el.getAttribute ? el.getAttribute("tabindex") : null;
         const isFocusable = tabindexRaw !== null && tabindexRaw !== "" && Number(tabindexRaw) >= 0;
+        const trimmedRawHref = String(rawHref || "").trim();
+        const hasJsOrHashHref = trimmedRawHref === "#" || /^javascript:/i.test(trimmedRawHref);
+        const anchorHost = getShadowHost(el);
+        const hostHasPointer = Boolean(anchorHost && hasPointerCursor(anchorHost));
         const hasActionSignal =
           isDownloadOrDoc ||
           hasPointerCursor(el) ||
+          hostHasPointer ||
+          hasJsOrHashHref ||
           Boolean(navCtx && navCtx.inChrome) ||
           isFocusable ||
           Boolean(el.hasAttribute && el.hasAttribute("onclick"));
-        if (hasActionSignal) {
+        const isSpaBodyAnchor = !isDownloadOrDoc && !Boolean(navCtx && navCtx.inChrome);
+        const eligibleSpaBodyAnchor = !isSpaBodyAnchor || bodyLinkRefCounter < MAX_BODY_LINK_REFS;
+        if (hasActionSignal && eligibleSpaBodyAnchor) {
           const refId = assignFormRef(el);
           if (refId) {
+            if (isSpaBodyAnchor) bodyLinkRefCounter += 1;
             return `\`[Link: ${displayLabel}, ref=${refId}]\``;
           }
         }
@@ -1948,19 +1969,31 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       return renderChildren(listDepth).trim();
     }
 
-    // Tables -> Markdown table rows (stamping refs on expandable/grouping rows & preserving download/document links)
+    // Tables -> Markdown table rows (stamping refs on expandable/grouping rows & preserving interactive/download/Shadow DOM controls)
     if (tag === "TABLE") {
-      const rows = Array.from(el.querySelectorAll("tr")).filter((tr) => {
-        if (!tr || isElementHidden(tr, false)) return false;
-        if (typeof tr.closest === "function") {
-          const ownerTbl = tr.closest("table");
-          if (ownerTbl && ownerTbl !== el) return false;
+      // Walks the composed tree (crossing ShadowRoot.host) so nested tables/rows stay cleanly isolated
+      const findNearestTagAncestor = (node, targetTag) => {
+        let curr = getParentOrHost(node);
+        while (curr) {
+          if (curr.nodeType === Node.ELEMENT_NODE && (curr.tagName || "").toUpperCase() === targetTag) {
+            return curr;
+          }
+          curr = getParentOrHost(curr);
         }
-        return true;
+        return null;
+      };
+      const rows = querySelectorAllDeep("tr", el).filter((tr) => {
+        if (!tr || isElementHidden(tr, false)) return false;
+        const ownerTbl = findNearestTagAncestor(tr, "TABLE");
+        return !ownerTbl || ownerTbl === el;
       });
       const mdRows = [];
       for (const tr of rows) {
-        const rawCells = Array.from(tr.querySelectorAll("th, td"));
+        const rawCells = querySelectorAllDeep("th, td", tr).filter((c) => {
+          if (!c || isElementHidden(c, false)) return false;
+          const ownerTr = findNearestTagAncestor(c, "TR");
+          return !ownerTr || ownerTr === tr;
+        });
         const toggleSpec = stampRefs ? resolveTableRowToggle(tr, rawCells) : null;
         const toggleRefId = toggleSpec ? assignFormRef(toggleSpec.targetEl) : "";
 
@@ -1968,33 +2001,14 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           if (toggleSpec && toggleRefId && cIdx === toggleSpec.cellIdx) {
             return `\`[Toggle: ${toggleSpec.label}${toggleSpec.stateSuffix}, ref=${toggleRefId}]\``;
           }
+          const cellTag = (cell.tagName || "").toUpperCase();
           const plainTxt = (cell.textContent || "").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
-          // Preserve downloadable/document `<a href>` URLs inside table cells instead of flattening to plain text
-          if (typeof cell.querySelectorAll === "function") {
-            const anchors = Array.from(cell.querySelectorAll("a"));
-            const linkBits = [];
-            for (const a of anchors) {
-              const dlAttr = a.hasAttribute && a.hasAttribute("download") ? (a.getAttribute("download") || "") : null;
-              const aHref = resolveAbsoluteHttpUrl(a.href || (a.getAttribute && a.getAttribute("href")) || "");
-              const aTxt = (a.textContent || (a.getAttribute && (a.getAttribute("aria-label") || a.getAttribute("title"))) || dlAttr || "")
-                .replace(/\s+/g, " ")
-                .replace(/\|/g, "\\|")
-                .trim();
-              if (aHref && (dlAttr !== null || DOC_EXT_RE.test(aHref) || /\bdownload\b/i.test(aTxt))) {
-                const aRef = stampRefs && !isControlDisabled(a) && !isBlockedClickElement(a) ? assignFormRef(a) : "";
-                recordDownloadLink(aHref, aTxt || dlAttr || "Download", dlAttr || "", aRef);
-                const refPart = aRef ? ` \`[ref=${aRef}]\`` : "";
-                linkBits.push(`[${aTxt || "Download"}](${aHref})${refPart}`);
-              }
-            }
-            if (linkBits.length > 0 && anchors.length === 1 && plainTxt === (anchors[0].textContent || "").replace(/\s+/g, " ").replace(/\|/g, "\\|").trim()) {
-              return linkBits[0];
-            }
-            if (linkBits.length > 0) {
-              return `${plainTxt} (${linkBits.join(", ")})`.trim();
-            }
+          if (cellTag === "TH" || querySelectorAllDeep("table", cell).length > 0) {
+            return plainTxt;
           }
-          return plainTxt;
+          // Render `<td>` via `nodeToMarkdown` so links, SPA anchors, buttons, icon controls, and Shadow DOM widgets keep clickable `[ref=...]` handles
+          const cellMd = nodeToMarkdown(cell, 0, false).replace(/\s+/g, " ").replace(/\|/g, "\\|").trim();
+          return cellMd || plainTxt;
         });
         if (cells.some(Boolean)) {
           mdRows.push(`| ${cells.join(" | ")} |`);
