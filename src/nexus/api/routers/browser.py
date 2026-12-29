@@ -96,6 +96,8 @@ class BrowserReadRequest(BaseModel):
     allow_save: bool = Field(default=False, description="Opt-in flag stamping and allowing gated profile/modal Save/Continue clicks while keeping send/apply/pay/delete-account hard-blocked.")
     # Internal-only scoped item removal gate (never exposed on LLM @tool schemas)
     allow_remove_item: bool = Field(default=False, description="Internal-only flag allowing scoped form/card item Remove/Delete cleanup (never account/profile/inbox/all).")
+    # Briefly focuses an unfocused unpinned tab during DOM extraction so CSS modal fade-in transitions paint
+    focus_tab: bool = Field(default=False, description="Briefly activate an unfocused unpinned tab during extraction so CSS fade-in modals transition to opacity: 1.")
     # Optional SPA/page container scroll direction ('up', 'down', 'top', 'bottom') before extraction
     scroll_direction: Optional[str] = Field(default=None, description="Optional viewport scroll direction ('up', 'down', 'top', 'bottom').")
     # Number of viewport scroll passes (0-10) with virtual-DOM settle delay before extraction
@@ -146,6 +148,7 @@ class BrowserFillRequest(BaseModel):
     fields: Dict[str, Any] = Field(default_factory=dict, description="Mapping of element ref IDs (e.g. 'f0_1') to draft values.")
     files: Optional[Dict[str, Dict[str, Any]]] = Field(default=None, description="Optional mapping of ref IDs to pre-validated encoded file payloads ({filename, mime_type, data_base64, size_bytes}).")
     submit_search: bool = Field(default=False, description="Opt-in safe client-side Enter trigger for idempotent search/filter inputs only (hard-blocks POST/un-methoded forms).")
+    blur_after_fill: Optional[bool] = Field(default=None, description="Optional override controlling post-fill blur/focusout (True forces blur; False keeps autocomplete popups open).")
     profile: Optional[str] = Field(default=None, description="Optional Chrome profile label or profile_id filter.")
 
 
@@ -1245,6 +1248,7 @@ async def read_browser_tabs_endpoint(req: BrowserReadRequest) -> Dict[str, Any]:
         or req.scroll_passes > 0
         or req.save_media
         or req.capture_screenshot
+        or req.focus_tab
     )
     return await bridge_manager.send_command(
         action="read_tabs",
@@ -1257,6 +1261,7 @@ async def read_browser_tabs_endpoint(req: BrowserReadRequest) -> Dict[str, Any]:
             "include_refs": req.include_refs,
             "allow_save": req.allow_save,
             "allow_remove_item": req.allow_remove_item,
+            "focus_tab": req.focus_tab,
             "navigate_url": req.navigate_url,
             "scroll_direction": req.scroll_direction,
             "scroll_passes": req.scroll_passes,
@@ -1325,6 +1330,8 @@ async def fill_browser_form_endpoint(req: BrowserFillRequest) -> Dict[str, Any]:
         "fields": req.fields or {},
         "submit_search": req.submit_search,
     }
+    if req.blur_after_fill is not None:
+        params["blur_after_fill"] = bool(req.blur_after_fill)
     if req.files:
         params["files"] = req.files
     return await bridge_manager.send_command(

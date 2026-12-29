@@ -1225,7 +1225,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.9.1" || BRIDGE_VERSION !== "1.9.1" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.9.2" || BRIDGE_VERSION !== "1.9.2" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3837,9 +3837,9 @@ runCloseTabsTests()
 
     // ── Test 35: Browser Bridge v1.9.0 — Hidden file inputs, DataTransfer attachment, two-tier allowSave & LinkedIn SDUI ──
     {
-      // 35a. Extension version bumped to 1.9.1
-      if (BRIDGE_VERSION !== "1.9.1") {
-        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.1', got '${BRIDGE_VERSION}'`);
+      // 35a. Extension version bumped to 1.9.2
+      if (BRIDGE_VERSION !== "1.9.2") {
+        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.2', got '${BRIDGE_VERSION}'`);
       }
 
       // 35b. Hidden <input type="file"> inside visible wrapper is stamped; hidden wrapper stays excluded
@@ -4120,6 +4120,221 @@ runCloseTabsTests()
 
       global.document = origDoc36;
       global.chrome = origChrome36;
+    }
+
+    // ── Test 37: Browser Bridge v1.9.2 — Autocomplete-safe blur, MAIN-world React _valueTracker sync, and focus_tab extraction ──
+    {
+      const { syncFilledTextControlsInMainWorld } = require(formFillerPath);
+      const origDoc37 = global.document;
+
+      // 37a. Autocomplete-like <input> skips blur by default; blur_after_fill overrides work both ways
+      const tRoot = new MockNode("html");
+      const tBody = tRoot.appendChild(new MockNode("body"));
+      const compInput = tBody.appendChild(
+        new MockNode("input", {
+          type: "text",
+          placeholder: "Type company name",
+          autocomplete: "off",
+          "data-nexus-ref": "f0_comp",
+          value: "",
+        })
+      );
+      const plainInput = tBody.appendChild(
+        new MockNode("input", {
+          type: "text",
+          "aria-label": "Headline",
+          "data-nexus-ref": "f0_hl",
+          value: "Old",
+        })
+      );
+      global.document = attachDocumentHelpers(tRoot, "v1.9.2 Test", tBody);
+
+      const resDefault = evalFillFunc({ f0_comp: "Nexus", f0_hl: "New" });
+      if (resDefault.f0_comp.blurred !== false || compInput._dispatchedEvents.includes("blur") || compInput._dispatchedEvents.includes("focusout")) {
+        throw new Error(`Test 37a typeahead input should skip blur by default: ${JSON.stringify(resDefault.f0_comp)} events=${JSON.stringify(compInput._dispatchedEvents)}`);
+      }
+      if (resDefault.f0_comp.prev_value !== "" || resDefault.f0_hl.prev_value !== "Old") {
+        throw new Error(`Test 37a missing prev_value for MAIN-world sync: ${JSON.stringify(resDefault)}`);
+      }
+      if (resDefault.f0_hl.blurred !== true || !plainInput._dispatchedEvents.includes("blur") || !plainInput._dispatchedEvents.includes("focusout")) {
+        throw new Error(`Test 37a plain input should still blur by default: ${JSON.stringify(resDefault.f0_hl)}`);
+      }
+
+      compInput._dispatchedEvents = [];
+      const resForceBlur = evalFillFunc({ f0_comp: "Nexus Labs" }, { blur_after_fill: true });
+      if (resForceBlur.f0_comp.blurred !== true || !compInput._dispatchedEvents.includes("blur")) {
+        throw new Error(`Test 37a blur_after_fill=true must force blur: ${JSON.stringify(resForceBlur.f0_comp)}`);
+      }
+
+      plainInput._dispatchedEvents = [];
+      const resNoBlur = evalFillFunc({ f0_hl: "Draft" }, { blur_after_fill: false });
+      if (resNoBlur.f0_hl.blurred !== false || plainInput._dispatchedEvents.includes("blur")) {
+        throw new Error(`Test 37a blur_after_fill=false must suppress blur: ${JSON.stringify(resNoBlur.f0_hl)}`);
+      }
+
+      // 37b. Isolated VM execution of syncFilledTextControlsInMainWorld (zero outer-scope closures)
+      new vm.Script(`(${syncFilledTextControlsInMainWorld.toString()})`, { filename: "syncFilledTextControlsInMainWorld.js" });
+      const mwTrackerCalls = [];
+      const mwEvents = [];
+      const mwEl = {
+        tagName: "INPUT",
+        value: "Old",
+        _valueTracker: { setValue: (v) => mwTrackerCalls.push(v) },
+        blur: () => mwEvents.push("blur_fn"),
+        dispatchEvent: (e) => mwEvents.push(e.type),
+      };
+      const mwCtx = vm.createContext({
+        document: {
+          querySelector: (s) => (s === '[data-nexus-ref="f0_mw"]' ? mwEl : null),
+          querySelectorAll: () => [],
+        },
+        Set,
+        Event: function Event(type, init) { this.type = type; Object.assign(this, init); },
+        InputEvent: function InputEvent(type, init) { this.type = type; Object.assign(this, init); },
+        FocusEvent: function FocusEvent(type, init) { this.type = type; Object.assign(this, init); },
+        console,
+      });
+      const mwOut = vm.runInContext(
+        `(${syncFilledTextControlsInMainWorld.toString()})([{"ref":"f0_mw","prev_value":"Old","new_value":"Updated","should_blur":true}])`,
+        mwCtx
+      );
+      if (
+        mwOut.synced !== 1 ||
+        mwEl.value !== "Updated" ||
+        mwTrackerCalls[0] !== "Old" ||
+        !mwEvents.includes("input") ||
+        !mwEvents.includes("change") ||
+        !mwEvents.includes("blur_fn") ||
+        !mwEvents.includes("focusout")
+      ) {
+        throw new Error(`Test 37b MAIN-world sync failed: out=${JSON.stringify(mwOut)} tracker=${JSON.stringify(mwTrackerCalls)} events=${JSON.stringify(mwEvents)}`);
+      }
+
+      // 37c. handleReadTabs focus_tab=true briefly activates unfocused tab during extract and restores prior active tab
+      let activeTabId37 = 10;
+      const focusLog37 = [];
+      const focusCtx37 = {
+        console,
+        URL,
+        Set,
+        Map,
+        Date,
+        Math,
+        JSON,
+        Promise,
+        Uint8Array,
+        btoa,
+        atob,
+        setTimeout,
+        clearTimeout,
+        navigator: { userAgent: "TestAgent" },
+        WebSocket: { OPEN: 1, CONNECTING: 0 },
+        importScripts: () => {},
+        chrome: {
+          tabs: {
+            query: async (opts) => {
+              const all = [
+                { id: 10, windowId: 1, index: 0, title: "HITL", url: "http://localhost:3000/hitl", active: activeTabId37 === 10, pinned: true, status: "complete", groupId: -1 },
+                { id: 20, windowId: 1, index: 1, title: "Wellfound", url: "https://wellfound.com/profile/edit", active: activeTabId37 === 20, pinned: false, status: "complete", groupId: -1 },
+              ];
+              if (opts && opts.active === true) return all.filter((t) => t.active);
+              return all;
+            },
+            get: async (id) => ({
+              id,
+              windowId: 1,
+              title: id === 10 ? "HITL" : "Wellfound",
+              url: id === 10 ? "http://localhost:3000/hitl" : "https://wellfound.com/profile/edit",
+              active: activeTabId37 === id,
+              pinned: id === 10,
+              status: "complete",
+            }),
+            update: async (id, upd) => {
+              if (upd && upd.active === true) {
+                activeTabId37 = id;
+                focusLog37.push(`activate:${id}`);
+              }
+              return { id, active: true };
+            },
+          },
+          tabGroups: { query: async () => [] },
+          scripting: {
+            executeScript: async ({ func }) => {
+              if (func.name === "extractTabMarkdownReadOnly") {
+                focusLog37.push(`extract_while_active:${activeTabId37}`);
+                return [{
+                  frameId: 0,
+                  result: {
+                    title: "Wellfound",
+                    url: "https://wellfound.com/profile/edit",
+                    markdown: "## Modal Open",
+                    char_count: 13,
+                    truncated: false,
+                    is_subframe: false,
+                    has_form_controls: true,
+                    media_count: 0,
+                    embedded_documents: [],
+                  },
+                }];
+              }
+              return [];
+            },
+          },
+          storage: { local: { get: async () => ({ nexus_profile_id: "test-prof", nexus_profile_label: "Bill" }), set: async () => {} } },
+        },
+      };
+      vm.createContext(focusCtx37);
+      vm.runInContext(fs.readFileSync(domExtractorPath, "utf8"), focusCtx37);
+      vm.runInContext(fs.readFileSync(tabActionsPath, "utf8"), focusCtx37);
+      vm.runInContext(fs.readFileSync(formFillerPath, "utf8"), focusCtx37);
+      vm.runInContext(fs.readFileSync(bgPath, "utf8"), focusCtx37);
+      const focusRes37 = await focusCtx37.handleReadTabs({ tab_ids: [20], include_refs: true, focus_tab: true });
+      if (
+        !focusRes37.tabs ||
+        !focusRes37.tabs[0].ok ||
+        focusLog37[0] !== "activate:20" ||
+        focusLog37[1] !== "extract_while_active:20" ||
+        focusLog37[2] !== "activate:10" ||
+        activeTabId37 !== 10
+      ) {
+        throw new Error(`Test 37c focus_tab brief-focus-and-restore failed: log=${JSON.stringify(focusLog37)} finalActive=${activeTabId37}`);
+      }
+
+      // 37d. Trash-icon Remove buttons unlock under allowRemoveItem=true while Trash conversation / Delete Account stay hard-blocked
+      const rmRoot = new MockNode("html");
+      const rmBody = rmRoot.appendChild(new MockNode("body"));
+      const rmMain = rmBody.appendChild(new MockNode("main"));
+      const trashRemBtn = rmMain.appendChild(new MockNode("button", { type: "button" }, "Remove"));
+      trashRemBtn.appendChild(new MockNode("svg", { "data-icon": "trash", class: "fa-trash" }));
+      const trashConvBtn = rmMain.appendChild(new MockNode("button", { type: "button" }, "Trash conversation"));
+      trashConvBtn.appendChild(new MockNode("svg", { "data-icon": "trash" }));
+      const trashDelAcctBtn = rmMain.appendChild(new MockNode("button", { type: "button" }, "Delete Account"));
+      global.document = attachDocumentHelpers(rmRoot, "Trash Remove Test", rmBody);
+
+      const rmMd = evalFunc(10000, true, null, null, true, true);
+      const trRef = trashRemBtn.getAttribute("data-nexus-ref");
+      if (!trRef || !rmMd.markdown.includes(`Remove (remove-gated), ref=${trRef}`)) {
+        throw new Error(`Test 37d trash-icon Remove missing (remove-gated) ref: ${rmMd.markdown}`);
+      }
+      if (trashConvBtn.getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 37d Trash conversation must stay hard-blocked");
+      }
+      if (trashDelAcctBtn.getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 37d Delete Account must stay hard-blocked");
+      }
+      let trClicks = 0;
+      trashRemBtn.click = () => { trClicks += 1; };
+      const trClickRes = evalClick(trRef, true, true);
+      if (trClickRes.status !== "clicked" || trClickRes.remove_gated !== true || trClicks !== 1) {
+        throw new Error(`Test 37d trash-icon Remove click failed: ${JSON.stringify(trClickRes)}`);
+      }
+      trashConvBtn.setAttribute("data-nexus-ref", "f0_trconv");
+      const tcBlk = evalClick("f0_trconv", true, true);
+      if (tcBlk.status !== "blocked") {
+        throw new Error(`Test 37d Trash conversation click must stay hard-blocked: ${JSON.stringify(tcBlk)}`);
+      }
+
+      global.document = origDoc37;
     }
 
     global.window.location.href = origHref;

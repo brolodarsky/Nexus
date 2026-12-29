@@ -880,8 +880,40 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
           outcome.trigger_reason = check.reason;
         }
       }
-      // Emit blur/focusout on non-combobox, non-deferred fields so inline blur-saved editors (e.g. Handshake Projects) persist
-      if (!searchWillDefer && roleAttr !== "combobox" && hasPopup !== "listbox") {
+      // Detect typeahead/autocomplete inputs (including plain <input> widgets lacking ARIA combobox attributes)
+      // so eager `blur()` never closes suggestion popups (e.g. Wellfound Company lookup) before option click.
+      const ariaAuto = ((el.getAttribute && el.getAttribute("aria-autocomplete")) || "").trim().toLowerCase();
+      const autoAttr = ((el.getAttribute && el.getAttribute("autocomplete")) || "").trim().toLowerCase();
+      const hasDatalist = Boolean(el.getAttribute && el.getAttribute("list"));
+      const typeaheadHaystack = [
+        (el.getAttribute && el.getAttribute("placeholder")) || "",
+        (el.getAttribute && el.getAttribute("aria-label")) || "",
+        (el.getAttribute && el.getAttribute("name")) || "",
+        label || "",
+      ].join(" ");
+      const TYPEAHEAD_HINT_RE =
+        /\b(search|typeahead|autocomplete|select or create|type to|company|organization|employer|school|university|skill|location|city)\b/i;
+      const isAutocompleteLikeInput =
+        tag === "INPUT" &&
+        (roleAttr === "combobox" ||
+          hasPopup === "listbox" ||
+          (ariaAuto !== "" && ariaAuto !== "none") ||
+          hasDatalist ||
+          autoAttr === "off" ||
+          TYPEAHEAD_HINT_RE.test(typeaheadHaystack));
+      let shouldBlur;
+      if (options && options.blur_after_fill === true) {
+        shouldBlur = !searchWillDefer;
+      } else if (options && options.blur_after_fill === false) {
+        shouldBlur = false;
+      } else {
+        shouldBlur = !searchWillDefer && !isAutocompleteLikeInput;
+      }
+      // Attach `prev_value` & `blurred` so `background.js` can mirror `_valueTracker` reset in the MAIN world
+      outcome.prev_value = prevVal;
+      outcome.blurred = Boolean(shouldBlur);
+      // Emit blur/focusout when `shouldBlur` is true so inline blur-saved editors (e.g. Handshake Projects) persist
+      if (shouldBlur) {
         if (typeof el.blur === "function") {
           try {
             el.blur();
@@ -1517,6 +1549,156 @@ function triggerDeferredSearchEnterInFrame(refIds) {
   return results;
 }
 
+/**
+ * Self-contained page MAIN-world sync pass resetting React's `_valueTracker` expando and
+ * dispatching `input`/`change` (+ optional `blur`/`focusout`) on `[data-nexus-ref]` text controls.
+ *
+ * Why needed: Chrome's isolated content-script world cannot read or mutate expando properties
+ * such as `el._valueTracker` attached by React in the page's MAIN world. Running this tiny
+ * self-contained function with `world: "MAIN"` ensures controlled inline editors (e.g. Handshake
+ * Projects auto-save cards) detect the dirty value delta on blur/change.
+ *
+ * @param {Array<{ref: string, prev_value: string, new_value: string, should_blur?: boolean}>} entries
+ */
+function syncFilledTextControlsInMainWorld(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) return { synced: 0 };
+
+  const getOpenRoot = (node) => {
+    if (!node) return null;
+    try {
+      if (typeof chrome !== "undefined" && chrome && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === "function") {
+        const sr = chrome.dom.openOrClosedShadowRoot(node);
+        if (sr) return sr;
+      }
+    } catch (_e) {}
+    return node.shadowRoot || null;
+  };
+
+  const findByRef = (refId) => {
+    const safeRef = String(refId || "").replace(/["\\]/g, "");
+    if (!safeRef) return null;
+    const sel = `[data-nexus-ref="${safeRef}"]`;
+    const stack = [document];
+    const seen = new Set();
+    while (stack.length > 0) {
+      const root = stack.pop();
+      if (!root || seen.has(root)) continue;
+      seen.add(root);
+      if (typeof root.querySelector === "function") {
+        try {
+          const hit = root.querySelector(sel);
+          if (hit) return hit;
+        } catch (_e) {}
+      }
+      if (typeof root.querySelectorAll === "function") {
+        try {
+          const all = root.querySelectorAll("*");
+          for (let i = 0; i < all.length; i += 1) {
+            const sr = getOpenRoot(all[i]);
+            if (sr && !seen.has(sr)) stack.push(sr);
+          }
+        } catch (_e) {}
+      } else if (root.childNodes && root.childNodes.length > 0) {
+        for (let i = 0; i < root.childNodes.length; i += 1) {
+          const child = root.childNodes[i];
+          const sr = getOpenRoot(child);
+          if (sr && !seen.has(sr)) stack.push(sr);
+          if (child && child.childNodes && child.childNodes.length > 0) stack.push(child);
+        }
+      }
+    }
+    return null;
+  };
+
+  let synced = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const item = list[i];
+    if (!item || !item.ref) continue;
+    const el = findByRef(item.ref);
+    if (!el) continue;
+    const tag = String(el.tagName || "").toUpperCase();
+    if (tag !== "INPUT" && tag !== "TEXTAREA") continue;
+
+    const prevVal = String(item.prev_value ?? "");
+    const nextVal = String(item.new_value ?? "");
+    try {
+      const proto =
+        tag === "TEXTAREA"
+          ? typeof HTMLTextAreaElement !== "undefined"
+            ? HTMLTextAreaElement.prototype
+            : null
+          : typeof HTMLInputElement !== "undefined"
+          ? HTMLInputElement.prototype
+          : null;
+      const desc = proto ? Object.getOwnPropertyDescriptor(proto, "value") : null;
+      if (desc && typeof desc.set === "function") {
+        desc.set.call(el, nextVal);
+      } else {
+        el.value = nextVal;
+      }
+    } catch (_e) {
+      el.value = nextVal;
+    }
+
+    if (el._valueTracker && typeof el._valueTracker.setValue === "function") {
+      try {
+        el._valueTracker.setValue(prevVal);
+      } catch (_e) {}
+    }
+
+    if (typeof el.dispatchEvent === "function") {
+      try {
+        const inputEvt =
+          typeof InputEvent === "function"
+            ? new InputEvent("input", { bubbles: true, composed: true, data: nextVal, inputType: "insertText" })
+            : typeof Event === "function"
+            ? new Event("input", { bubbles: true, composed: true })
+            : { type: "input", bubbles: true, composed: true };
+        el.dispatchEvent(inputEvt);
+      } catch (_e) {}
+      try {
+        const changeEvt =
+          typeof Event === "function"
+            ? new Event("change", { bubbles: true, composed: true })
+            : { type: "change", bubbles: true, composed: true };
+        el.dispatchEvent(changeEvt);
+      } catch (_e) {}
+    }
+
+    if (item.should_blur === true) {
+      if (typeof el.blur === "function") {
+        try {
+          el.blur();
+        } catch (_e) {}
+      }
+      if (typeof el.dispatchEvent === "function") {
+        for (const [bName, bBubbles] of [
+          ["blur", false],
+          ["focusout", true],
+        ]) {
+          try {
+            const bEvt =
+              typeof FocusEvent === "function"
+                ? new FocusEvent(bName, { bubbles: bBubbles, composed: true })
+                : typeof Event === "function"
+                ? new Event(bName, { bubbles: bBubbles, composed: true })
+                : { type: bName, bubbles: bBubbles, composed: true };
+            el.dispatchEvent(bEvt);
+          } catch (_e) {}
+        }
+      }
+    }
+    synced += 1;
+  }
+
+  return { synced };
+}
+
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { fillFormFieldsInFrame, triggerDeferredSearchEnterInFrame };
+  module.exports = {
+    fillFormFieldsInFrame,
+    triggerDeferredSearchEnterInFrame,
+    syncFilledTextControlsInMainWorld,
+  };
 }

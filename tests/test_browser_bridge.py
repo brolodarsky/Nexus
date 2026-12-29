@@ -698,7 +698,7 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
     """Verify v1.4.3 `navigate_url`/`scroll_direction` validation, `save_media` disk staging, and cache state deltas."""
     import base64
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.1"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.2"
 
     # Local parameter validation rejects unsafe navigate_url, invalid scroll_direction, and out-of-range scroll_passes
     bad_nav = browser_bridge.read_tabs(tab_ids=[1], navigate_url="javascript:alert(1)")
@@ -1960,7 +1960,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import shared
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.1"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.2"
 
     # 1. PDF staging writes `.pdf` under BROWSER_MEDIA_DIR and rejects oversized blobs
     media_root = tmp_path / "browser_media"
@@ -2061,24 +2061,24 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
 
 
 def test_v180_version_sync_and_hydration_outcome_compat() -> None:
-    """Verify v1.9.1 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
+    """Verify v1.9.2 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
     import re
     from pathlib import Path
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.1"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.2"
     ext_dir = Path(browser_bridge.EXTENSION_DIR)
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.9.1"
+    assert manifest["version"] == "1.9.2"
     bg_src = (ext_dir / "background.js").read_text(encoding="utf-8")
     m_ver = re.search(r'const\s+BRIDGE_VERSION\s*=\s*"([^"]+)"', bg_src)
-    assert m_ver is not None and m_ver.group(1) == "1.9.1"
+    assert m_ver is not None and m_ver.group(1) == "1.9.2"
 
     # Formatter must tolerate optional `hydration_outcome` metadata cleanly without drift banners
     sample = {
         "ok": True,
-        "bridge_version": "1.9.1",
+        "bridge_version": "1.9.2",
         "data": {
-            "bridge_version": "1.9.1",
+            "bridge_version": "1.9.2",
             "requested_count": 1,
             "succeeded_count": 1,
             "tabs": [
@@ -2228,7 +2228,7 @@ def test_v190_allowlisted_file_upload_and_allow_save_plumbing(tmp_path, monkeypa
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import browser_audit
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.1"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.2"
 
     # Point PROJECT_ROOT and Path.home() to isolated temp dirs for safe allowlist testing
     fake_root = tmp_path / "proj"
@@ -2351,3 +2351,51 @@ def test_v190_allowlisted_file_upload_and_allow_save_plumbing(tmp_path, monkeypa
 
     r_empty = client.post("/api/browser/fill", json={"tab_id": 77})
     assert r_empty.status_code == 422
+
+
+def test_v192_focus_tab_and_blur_after_fill_forwarding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify v1.9.2 focus_tab and blur_after_fill flags forward cleanly through bridge and FastAPI routes."""
+    from fastapi import FastAPI
+    from nexus.api.security import verify_api_token
+
+    captured_dispatch: Dict[str, Any] = {}
+
+    def fake_dispatch(action: str, params: Dict[str, Any], **kwargs: Any) -> Dict[str, Any]:
+        captured_dispatch["action"] = action
+        captured_dispatch["params"] = params
+        return {"ok": True, "data": {"bridge_version": "1.9.2", "tabs": [], "results": []}}
+
+    with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", side_effect=fake_dispatch):
+        browser_bridge.read_tabs(tab_ids=[12], include_refs=True, focus_tab=True)
+    assert captured_dispatch["action"] == "read_tabs"
+    assert captured_dispatch["params"]["focus_tab"] is True
+
+    with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", side_effect=fake_dispatch):
+        browser_bridge.fill_form(tab_id=12, fields={"f0_1": "Nexus"}, blur_after_fill=False)
+    assert captured_dispatch["action"] == "fill_form"
+    assert captured_dispatch["params"]["blur_after_fill"] is False
+
+    with patch("nexus.shared_tools.browser_bridge._dispatch_browser_command", side_effect=fake_dispatch):
+        browser_bridge.fill_form(tab_id=12, fields={"f0_1": "Nexus"}, blur_after_fill=True)
+    assert captured_dispatch["params"]["blur_after_fill"] is True
+
+    app = FastAPI()
+    app.include_router(browser_router.router, prefix="/api/browser")
+    app.dependency_overrides[verify_api_token] = lambda: None
+    api_captured: Dict[str, Any] = {}
+
+    async def fake_send_command(action: str, params: Dict[str, Any], timeout: float = 15.0, profile: Any = None) -> Dict[str, Any]:
+        api_captured["action"] = action
+        api_captured["params"] = params
+        return {"requested_count": 1, "succeeded_count": 1, "tabs": []}
+
+    monkeypatch.setattr(browser_router.bridge_manager, "send_command", fake_send_command)
+    client = TestClient(app)
+
+    r_read = client.post("/api/browser/read", json={"tab_ids": [12], "include_refs": True, "focus_tab": True})
+    assert r_read.status_code == 200
+    assert api_captured["params"]["focus_tab"] is True
+
+    r_fill = client.post("/api/browser/fill", json={"tab_id": 12, "fields": {"f0_1": "Nexus"}, "blur_after_fill": False})
+    assert r_fill.status_code == 200
+    assert api_captured["params"]["blur_after_fill"] is False

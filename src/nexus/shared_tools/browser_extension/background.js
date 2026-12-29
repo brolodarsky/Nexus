@@ -14,7 +14,7 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.9.1";
+const BRIDGE_VERSION = "1.9.2";
 
 // Storage keys persisting stable per-profile identity in `chrome.storage.local`
 const STORAGE_PROFILE_ID_KEY = "nexus_profile_id";
@@ -624,6 +624,7 @@ async function handleReadTabs(params = {}) {
   const includeRefs = Boolean(params.include_refs);
   const allowSave = Boolean(params.allow_save);
   const allowRemoveItem = Boolean(params.allow_remove_item);
+  const focusTab = Boolean(params.focus_tab);
   const selector = typeof params.selector === "string" && params.selector.trim() ? params.selector.trim() : null;
   const textFilter =
     typeof params.text_filter === "string" && params.text_filter.trim() ? params.text_filter.trim() : null;
@@ -941,7 +942,26 @@ async function handleReadTabs(params = {}) {
           } catch (_scrollErr) {}
         }
 
-        let injectionResults = await extractTabFrames(currentTab.tab_id);
+        // When an unfocused unpinned tab was clicked, navigated with refs, or explicitly requested
+        // `focus_tab=true`, briefly activate it inside its window while running `extractTabFrames`
+        // so Chromium finishes CSS modal fade-in transitions (`opacity: 0 -> 1`), then restore prior focus.
+        let injectionResults;
+        if (
+          !currentTab.active &&
+          !currentTab.pinned &&
+          (focusTab || (clickOutcome && clickOutcome.status === "clicked") || (navigateUrl && includeRefs))
+        ) {
+          const focusExtract = await extractTabWithBriefFocus(
+            currentTab.tab_id,
+            currentTab.window_id,
+            batchFocusDeadline,
+            () => extractTabFrames(currentTab.tab_id),
+            320
+          );
+          injectionResults = focusExtract.injectionResults;
+        } else {
+          injectionResults = await extractTabFrames(currentTab.tab_id);
+        }
         let { validFrames, primaryFrame, first } = pickPrimaryFrame(injectionResults);
         if (validFrames.length === 0) {
           return {
@@ -1526,6 +1546,73 @@ async function waitForTabAndSpaReady(tabId, maxWaitMs = 4000) {
 }
 
 /**
+ * Briefly activates an unfocused, unpinned background tab inside its existing window so Chromium
+ * paints CSS modal fade-in transitions (`opacity: 0 -> 1`), runs `extractFn()` while active, and
+ * ALWAYS restores the window's prior active tab in `finally` — never calling `chrome.windows.update`.
+ */
+async function extractTabWithBriefFocus(tabId, windowId, batchFocusDeadline, extractFn, settleMs = 320) {
+  if (!chrome.tabs || typeof chrome.tabs.update !== "function") {
+    return { injectionResults: await extractFn(), focusApplied: false, focusRestored: false };
+  }
+  if (typeof batchFocusDeadline === "number" && Date.now() + 120 > batchFocusDeadline) {
+    return { injectionResults: await extractFn(), focusApplied: false, focusRestored: false };
+  }
+
+  return withWindowFocusLock(windowId, async () => {
+    let liveTab;
+    try {
+      liveTab = await chrome.tabs.get(tabId);
+    } catch (_e) {
+      return { injectionResults: await extractFn(), focusApplied: false, focusRestored: false };
+    }
+    if (!liveTab || liveTab.pinned || liveTab.active) {
+      return { injectionResults: await extractFn(), focusApplied: false, focusRestored: false };
+    }
+
+    let priorActiveTabId = null;
+    const targetWinId = typeof liveTab.windowId === "number" ? liveTab.windowId : windowId;
+    try {
+      const queryOpts =
+        typeof targetWinId === "number" ? { windowId: targetWinId, active: true } : { active: true };
+      const activeTabs = await chrome.tabs.query(queryOpts);
+      if (
+        Array.isArray(activeTabs) &&
+        activeTabs[0] &&
+        typeof activeTabs[0].id === "number" &&
+        activeTabs[0].id !== tabId
+      ) {
+        priorActiveTabId = activeTabs[0].id;
+      }
+    } catch (_queryErr) {}
+
+    let focusApplied = false;
+    let focusRestored = false;
+    let injectionResults = [];
+    try {
+      await chrome.tabs.update(tabId, { active: true });
+      focusApplied = true;
+      if (settleMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, settleMs));
+      }
+      injectionResults = await extractFn();
+    } finally {
+      if (focusApplied && priorActiveTabId !== null) {
+        try {
+          const priorStillOpen = await chrome.tabs.get(priorActiveTabId);
+          if (priorStillOpen) {
+            await chrome.tabs.update(priorActiveTabId, { active: true });
+            focusRestored = true;
+          }
+        } catch (_restoreErr) {
+          focusRestored = false;
+        }
+      }
+    }
+    return { injectionResults, focusApplied, focusRestored };
+  });
+}
+
+/**
  * Briefly activates a throttled, unfocused, unpinned background SPA tab inside its existing window
  * so Chrome unthrottles client-side hydration (e.g., HiringCafe React/Next.js feeds), then ALWAYS
  * restores the window's prior active tab in `finally` — never navigating, mutating, or submitting.
@@ -1988,6 +2075,7 @@ async function handleFillForm(params = {}) {
   const fillOptions = {
     submit_search: submitSearch,
     defer_search_enter: submitSearch,
+    ...(typeof params.blur_after_fill === "boolean" ? { blur_after_fill: params.blur_after_fill } : {}),
     ...(fileKeys.length > 0 ? { files: filesMap } : {}),
   };
 
@@ -2016,6 +2104,47 @@ async function handleFillForm(params = {}) {
           }
         }
       }
+    }
+  }
+
+  // Mirror React `_valueTracker` reset and `input`/`change` (+ optional `blur`/`focusout`) in the page's MAIN world
+  // so controlled React inline auto-save editors (e.g. Handshake Projects) detect the value delta.
+  const mainWorldEntries = [];
+  for (const refId of fieldKeys) {
+    const entry = mergedOutcomes[refId];
+    if (entry && entry.status === "filled" && (entry.tag === "INPUT" || entry.tag === "TEXTAREA")) {
+      mainWorldEntries.push({
+        ref: refId,
+        prev_value: String(entry.prev_value ?? ""),
+        new_value: String(entry.new_value ?? ""),
+        should_blur: Boolean(entry.blurred),
+      });
+    }
+  }
+  if (mainWorldEntries.length > 0 && typeof syncFilledTextControlsInMainWorld === "function") {
+    try {
+      await chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        world: "MAIN",
+        func: syncFilledTextControlsInMainWorld,
+        args: [mainWorldEntries],
+      });
+    } catch (_mwAllErr) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId },
+          world: "MAIN",
+          func: syncFilledTextControlsInMainWorld,
+          args: [mainWorldEntries],
+        });
+      } catch (_mwTopErr) {}
+    }
+  }
+
+  for (const refId of allKeys) {
+    const entry = mergedOutcomes[refId];
+    if (entry && Object.prototype.hasOwnProperty.call(entry, "prev_value")) {
+      delete entry.prev_value;
     }
   }
 

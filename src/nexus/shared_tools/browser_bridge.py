@@ -41,7 +41,7 @@ FASTAPI_BASE_URL = "http://127.0.0.1:8000/api/browser"
 CLI_WS_HOST = "127.0.0.1"
 CLI_WS_PORT = 8765
 API_WS_PORT = 8000
-EXPECTED_BRIDGE_VERSION = "1.9.1"
+EXPECTED_BRIDGE_VERSION = "1.9.2"
 # Default per-tab Markdown budget (35K chars captures full job-board feeds like HiringCafe in 1 pass without adding cost on short pages)
 DEFAULT_MAX_TAB_CHARS = 35000
 MAX_OPEN_TABS = 10
@@ -1335,6 +1335,7 @@ def read_tabs(
     text_filter: Optional[str] = None,
     allow_save: bool = False,
     allow_remove_item: bool = False,
+    focus_tab: bool = False,
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extracts clean Markdown from the live rendered DOM of matching Chrome tabs concurrently (`Promise.all`).
@@ -1419,10 +1420,12 @@ def read_tabs(
         params["allow_save"] = True
     if allow_remove_item:
         params["allow_remove_item"] = True
+    if focus_tab:
+        params["focus_tab"] = True
 
     clean_profile = profile.strip() if isinstance(profile, str) and profile.strip() else None
     needs_extended_timeout = bool(
-        clean_nav or clean_hover_ref or clean_click_ref or clean_scroll_dir or scroll_passes > 0 or save_media or capture_screenshot
+        clean_nav or clean_hover_ref or clean_click_ref or clean_scroll_dir or scroll_passes > 0 or save_media or capture_screenshot or focus_tab
     )
     dispatch_kwargs: Dict[str, Any] = {
         "action": "read_tabs",
@@ -1537,6 +1540,7 @@ def fill_form(
     submit_search: bool = False,
     profile: Optional[str] = None,
     files: Optional[Dict[str, str]] = None,
+    blur_after_fill: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Draft-fills form controls and attaches allowlisted local files inside an open Chrome tab using transient `ref` IDs.
 
@@ -1576,6 +1580,8 @@ def fill_form(
     }
     if submit_search:
         fill_params["submit_search"] = True
+    if blur_after_fill is not None:
+        fill_params["blur_after_fill"] = bool(blur_after_fill)
     if encoded_files:
         fill_params["files"] = encoded_files
     dispatch_kwargs: Dict[str, Any] = {
@@ -1815,6 +1821,24 @@ def main() -> None:
         help="Internal-only gate allowing scoped card/row Remove/Delete cleanup (never account/profile/inbox/all).",
     )
     parser.add_argument(
+        "--focus-tab",
+        action="store_true",
+        help="Briefly focus an unfocused unpinned tab during extraction so CSS fade-in modals paint (`opacity: 1`).",
+    )
+    parser.add_argument(
+        "--blur-after-fill",
+        dest="blur_after_fill",
+        action="store_true",
+        default=None,
+        help="Force blur/focusout after filling text controls (e.g. inline auto-save editors).",
+    )
+    parser.add_argument(
+        "--no-blur",
+        dest="blur_after_fill",
+        action="store_false",
+        help="Suppress blur/focusout after filling text controls (keeps non-ARIA autocomplete popups open).",
+    )
+    parser.add_argument(
         "--files-json",
         type=str,
         default=None,
@@ -2003,6 +2027,7 @@ def main() -> None:
             fields=parsed_fields,
             files=parsed_files,
             submit_search=bool(args.submit_search),
+            blur_after_fill=args.blur_after_fill,
             profile=args.profile,
         )
         if args.json:
@@ -2034,6 +2059,7 @@ def main() -> None:
             text_filter=args.text_filter,
             allow_save=bool(args.allow_save),
             allow_remove_item=bool(args.allow_remove_item),
+            focus_tab=bool(args.focus_tab),
             profile=args.profile,
         )
         if args.json:

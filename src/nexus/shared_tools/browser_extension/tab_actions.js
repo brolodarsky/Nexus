@@ -449,7 +449,30 @@ function clickElementByRefInFrame(refId, allowSave = false, allowRemoveItem = fa
   )
     .replace(/\s+/g, " ")
     .trim();
-  const labelBundle = [target.textContent || "", valueText, ariaLabelText, titleText, labelledByText, shadowHostLabel]
+  // Collect icon hint tokens (matching `dom_extractor.js`'s `collectClickBundles`) so trash-icon Remove/Delete checks stay 1:1
+  let iconHintParts = "";
+  try {
+    const elDataIcon = target.getAttribute ? target.getAttribute("data-icon") || "" : "";
+    const elDataAction = target.getAttribute ? target.getAttribute("data-action") || "" : "";
+    const childHints = [];
+    if (typeof target.querySelector === "function") {
+      const iconNode = target.querySelector("svg, i, [data-icon]");
+      if (iconNode) {
+        childHints.push(
+          (iconNode.getAttribute && iconNode.getAttribute("data-icon")) || "",
+          (iconNode.getAttribute && iconNode.getAttribute("aria-label")) || "",
+          iconNode.className ? String(iconNode.className.baseVal || iconNode.className) : ""
+        );
+      }
+      const useNode = target.querySelector("use");
+      if (useNode && useNode.getAttribute) {
+        childHints.push(useNode.getAttribute("href") || useNode.getAttribute("xlink:href") || "");
+      }
+    }
+    iconHintParts = [elDataIcon, elDataAction, ...childHints].filter(Boolean).join(" ").toLowerCase();
+  } catch (_e) {}
+
+  const labelBundle = [target.textContent || "", valueText, ariaLabelText, titleText, labelledByText, shadowHostLabel, iconHintParts]
     .join(" ")
     .replace(/\s+/g, " ")
     .trim();
@@ -466,12 +489,14 @@ function clickElementByRefInFrame(refId, allowSave = false, allowRemoveItem = fa
     /(?:^|[-_\s])(?:send|publish|relist|appeal|delete|remove|payment|pay|checkout|apply|logout|signout)[-_](?:btn|button)(?:$|[-_\s])/i;
   const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm|continue|next)\b/i;
   const GATED_SAVE_ATTR_RE = /(?:^|[-_\s])(?:save|continue|next)[-_](?:btn|button)(?:$|[-_\s])/i;
-  const GATED_REMOVE_ITEM_RE = /\b(remove|delete)\b/i;
-  const GATED_REMOVE_ATTR_RE = /(?:^|[-_\s])(?:remove|delete)[-_](?:btn|button|item|entry|row)(?:$|[-_\s])/i;
+  // Scoped array/card item cleanup (`allowRemoveItem=true` internal-only flag): never permits account/profile/repo/inbox/message deletion.
+  const GATED_REMOVE_ITEM_RE = /\b(remove|delete|trash)\b/i;
+  const GATED_REMOVE_ATTR_RE =
+    /(?:^|[-_\s])(?:remove|delete|trash)[-_](?:btn|button|item|entry|row|icon|can)(?:$|[-_\s])|\b(?:fa-trash|lucide-trash|bi-trash|mdi-trash|mdi-delete|icon-trash)\b/i;
   const HARD_BLOCKED_REMOVE_SCOPE_RE =
-    /\b(account|profile|user|workspace|organization|repo|repository|inbox|conversation|thread|all)\b/i;
+    /\b(account|profile|user|workspace|organization|repo|repository|inbox|conversation|thread|message|email|mail|all)\b/i;
   const HARD_BLOCKED_NON_REMOVE_RE =
-    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
   const SENSITIVE_FORM_FIELD_RE =
     /(?:\bcc[-_]|credit[-_ ]?card|card[-_ ]?number|\bcv[cv]\b|\bcsc\b|security[-_ ]?code|\bssn\b|social[-_ ]?security|password|routing[-_ ]?number|bank[-_ ]?account|iban)/i;
 
@@ -587,6 +612,7 @@ function clickElementByRefInFrame(refId, allowSave = false, allowRemoveItem = fa
     (target.getAttribute && target.getAttribute("name")) || "",
     (target.getAttribute && target.getAttribute("data-testid")) || "",
     (target.getAttribute && target.getAttribute("data-e2e")) || "",
+    iconHintParts,
   ]
     .join(" ")
     .toLowerCase();

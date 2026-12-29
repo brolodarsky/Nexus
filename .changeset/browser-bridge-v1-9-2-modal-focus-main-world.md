@@ -1,0 +1,8 @@
+---
+type: patch
+---
+### Fixed
+- **Browser Bridge `v1.9.2` — Background-Tab Modal Unfreeze (`focus_tab`):** Added `extractTabWithBriefFocus()` in `src/nexus/shared_tools/browser_extension/background.js` plus optional `focus_tab` / `--focus-tab` on `read_tabs` and `POST /api/browser/read` so unfocused, unpinned background tabs briefly activate during extraction (letting Chromium paint CSS modal fade-in transitions from `opacity: 0 -> 1`) and always restore the prior active tab in `finally`.
+- **Browser Bridge `v1.9.2` — Autocomplete-Safe Blur & MAIN-World React `_valueTracker` Sync:** Updated `form_filler.js` to skip eager `blur()`/`focusout` on typeahead/autocomplete `<input>` controls (preventing premature popup closure), added explicit `blur_after_fill` (`--blur-after-fill` / `--no-blur`) overrides, and added a self-contained `world: "MAIN"` `syncFilledTextControlsInMainWorld()` pass so controlled React inputs see `_valueTracker` deltas.
+- **Browser Bridge `v1.9.2` — Trash-Icon Scoped `Remove` Ref Parity (`allow_remove_item`):** Updated `dom_extractor.js` and `tab_actions.js` so internal-only `allow_remove_item=True` unlocks scoped form/card `Remove`/`Delete` buttons carrying decorative trash icons (`fa-trash`, `data-icon="trash"`) while expanding `HARD_BLOCKED_REMOVE_SCOPE_RE` to block `email`, `mail`, and `message` deletions alongside `account`/`profile`/`inbox`/`conversation`/`thread`/`all`.
+- **Tests:** Added JS Test Group 37 (`37a`–`37d`) in `tests/test_browser_extension_dom.js` and `test_v192_focus_tab_and_blur_after_fill_forwarding` in `tests/test_browser_bridge.py`.
