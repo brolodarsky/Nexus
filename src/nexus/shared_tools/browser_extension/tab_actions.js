@@ -44,9 +44,11 @@ function checkSpaDomReadyInFrame() {
   const SHORT_SHELL_LOADING_RE = /\b(?:loading|fetching|initializing)\s*(?:\.\.\.|…)|\bplease\s+wait\b/i;
   const EXACT_SHORT_LOADING_RE = /^(?:loading|fetching|please\s+wait|just\s+a\s+moment|initializing)[.!…\s]*$/i;
 
-  // Skip explicitly hidden or CSS-suppressed nodes so closed spinners never stall hydrated tabs
+  // Skip explicitly hidden or CSS-suppressed nodes (never treat HTML/BODY scroll-lock aria-hidden as hidden)
   const isNodeHidden = (el) => {
     if (!el) return true;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "HTML" || tag === "BODY") return false;
     if (el.hasAttribute && (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true")) {
       return true;
     }
@@ -186,10 +188,23 @@ function checkSpaDomReadyInFrame() {
  * deletions (`Delete`/`Remove`), logouts, and forms containing `password` or payment/SSN fields.
  *
  * @param {string} refId - Transient `data-nexus-ref` handle stamped by `extractTabMarkdownReadOnly`
- * @param {boolean} [allowSave=false] - Opt-in gate permitting local draft/profile Save/Update/Done/Confirm clicks
+ * @param {boolean} [allowSave=false] - Opt-in gate permitting local draft/profile Save/Update/Done/Confirm/Continue/Next clicks
+ * @param {boolean} [allowRemoveItem=false] - Internal-only gate permitting scoped item Remove/Delete cleanup (never account/profile/inbox/all)
  */
-function clickElementByRefInFrame(refId, allowSave = false) {
+function clickElementByRefInFrame(refId, allowSave = false, allowRemoveItem = false) {
   const permitSaveClick = Boolean(allowSave);
+  const permitRemoveItemClick = Boolean(allowRemoveItem);
+  // Pierces open and closed Shadow DOM roots in Chrome MV3 isolated worlds
+  const getOpenOrClosedShadowRoot = (node) => {
+    if (!node) return null;
+    if (node.shadowRoot) return node.shadowRoot;
+    try {
+      if (typeof chrome !== "undefined" && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === "function") {
+        return chrome.dom.openOrClosedShadowRoot(node) || null;
+      }
+    } catch (_e) {}
+    return null;
+  };
   // Recursively traverses `rootNode` and nested open `shadowRoot` trees so Shadow DOM refs resolve cleanly.
   const querySelectorAllDeep = (selector, rootNode = document) => {
     const results = [];
@@ -217,8 +232,9 @@ function clickElementByRefInFrame(refId, allowSave = false) {
             }
           } catch (_e) {}
         }
-        if (node.shadowRoot) {
-          visitScope(node.shadowRoot);
+        const sr = getOpenOrClosedShadowRoot(node);
+        if (sr) {
+          visitScope(sr);
         }
         const kids = node.children || node.childNodes;
         if (kids && kids.length > 0) {
@@ -261,8 +277,9 @@ function clickElementByRefInFrame(refId, allowSave = false) {
     'input:not([type="hidden"]), textarea, select, [role="combobox"], [role="listbox"], [role="checkbox"], [role="radio"], [role="switch"], [contenteditable="true"]';
 
   const isSingleControlShadowHost = (host) => {
-    if (!host || !host.shadowRoot) return false;
-    return querySelectorAllDeep(CONTROL_SELECTOR, host.shadowRoot).length <= 1;
+    const hostSr = getOpenOrClosedShadowRoot(host);
+    if (!host || !hostSr) return false;
+    return querySelectorAllDeep(CONTROL_SELECTOR, hostSr).length <= 1;
   };
 
   const getSingleControlShadowHosts = (el) => {
@@ -441,14 +458,20 @@ function clickElementByRefInFrame(refId, allowSave = false) {
     /\b(send|submit|save|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply now|complete application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|confirm|sign out|log out)\b/i;
   const BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|submit|save|publish|relist|appeal|delete|payment|pay|checkout)[-_](?:btn|button)(?:$|[-_\s])/i;
-  // Two-tier safety split: when `allowSave === true`, irreversible/outbound/financial/destructive controls
-  // stay PERMANENTLY blocked while non-sensitive local modal/profile Save/Update/Done/Confirm controls unlock.
+  // Two-tier safety split: when `allowSave === true`, irreversible/outbound/financial/destructive/OAuth controls
+  // stay PERMANENTLY blocked while non-sensitive local modal/profile Save/Update/Done/Confirm/Continue/Next unlock.
   const HARD_BLOCKED_CLICK_RE =
-    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out)\b/i;
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
   const HARD_BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|publish|relist|appeal|delete|remove|payment|pay|checkout|apply|logout|signout)[-_](?:btn|button)(?:$|[-_\s])/i;
-  const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm)\b/i;
-  const GATED_SAVE_ATTR_RE = /(?:^|[-_\s])save[-_](?:btn|button)(?:$|[-_\s])/i;
+  const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm|continue|next)\b/i;
+  const GATED_SAVE_ATTR_RE = /(?:^|[-_\s])(?:save|continue|next)[-_](?:btn|button)(?:$|[-_\s])/i;
+  const GATED_REMOVE_ITEM_RE = /\b(remove|delete)\b/i;
+  const GATED_REMOVE_ATTR_RE = /(?:^|[-_\s])(?:remove|delete)[-_](?:btn|button|item|entry|row)(?:$|[-_\s])/i;
+  const HARD_BLOCKED_REMOVE_SCOPE_RE =
+    /\b(account|profile|user|workspace|organization|repo|repository|inbox|conversation|thread|all)\b/i;
+  const HARD_BLOCKED_NON_REMOVE_RE =
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
   const SENSITIVE_FORM_FIELD_RE =
     /(?:\bcc[-_]|credit[-_ ]?card|card[-_ ]?number|\bcv[cv]\b|\bcsc\b|security[-_ ]?code|\bssn\b|social[-_ ]?security|password|routing[-_ ]?number|bank[-_ ]?account|iban)/i;
 
@@ -507,7 +530,7 @@ function clickElementByRefInFrame(refId, allowSave = false) {
 
     const controls = [];
     const seenControls = new Set();
-    if (typeof formEl.querySelectorAll === "function" || formEl.shadowRoot) {
+    if (typeof formEl.querySelectorAll === "function" || getOpenOrClosedShadowRoot(formEl)) {
       try {
         for (const c of querySelectorAllDeep("input, textarea, select", formEl)) {
           if (c && !seenControls.has(c)) {
@@ -615,9 +638,20 @@ function clickElementByRefInFrame(refId, allowSave = false) {
     return true;
   };
 
+  const isSafeGatedRemoveItemControl = (el) => {
+    if (!permitRemoveItemClick || !el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.hasAttribute && el.hasAttribute("data-e2e-send-text-button")) return false;
+    if (attrBundle.includes("send-button") || attrBundle.includes("send_button")) return false;
+    if (HARD_BLOCKED_NON_REMOVE_RE.test(labelBundle || "")) return false;
+    if (HARD_BLOCKED_REMOVE_SCOPE_RE.test(`${labelBundle || ""} ${attrBundle}`)) return false;
+    return GATED_REMOVE_ATTR_RE.test(attrBundle) || Boolean(labelBundle && GATED_REMOVE_ITEM_RE.test(labelBundle));
+  };
+
   const gatedSaveAllowed = isSafeGatedSaveControl(target);
+  const gatedRemoveAllowed = isSafeGatedRemoveItemControl(target);
   const isSubmitOrDestructive =
     !gatedSaveAllowed &&
+    !gatedRemoveAllowed &&
     (explicitType === "reset" ||
       propType === "reset" ||
       (isSubmitControl && !isSafeReadOnlyGetSubmit(target)) ||
@@ -625,6 +659,7 @@ function clickElementByRefInFrame(refId, allowSave = false) {
       attrBundle.includes("send-button") ||
       attrBundle.includes("send_button") ||
       BLOCKED_ATTR_RE.test(attrBundle) ||
+      Boolean(labelBundle && HARD_BLOCKED_CLICK_RE.test(labelBundle) && !isSafeReadOnlyGetSubmit(target)) ||
       Boolean(labelBundle && BLOCKED_CLICK_RE.test(labelBundle)));
 
   if (isSubmitOrDestructive) {
@@ -753,6 +788,9 @@ function clickElementByRefInFrame(refId, allowSave = false) {
   };
   if (gatedSaveAllowed) {
     clickResult.save_gated = true;
+  }
+  if (gatedRemoveAllowed) {
+    clickResult.remove_gated = true;
   }
   if (targetBlankHref) {
     clickResult.target_blank_href = targetBlankHref;
@@ -1175,6 +1213,16 @@ async function scrollTabViewportInFrame(direction, passes) {
  *   when false, returns `items` directly for backward compatibility with direct callers.
  */
 async function extractStampedMediaBlobsInFrame(maxItems = 8, maxBytes = 15728640, includeErrors = false) {
+  const getOpenOrClosedShadowRoot = (node) => {
+    if (!node) return null;
+    if (node.shadowRoot) return node.shadowRoot;
+    try {
+      if (typeof chrome !== "undefined" && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === "function") {
+        return chrome.dom.openOrClosedShadowRoot(node) || null;
+      }
+    } catch (_e) {}
+    return null;
+  };
   const querySelectorAllDeep = (selector, rootNode = document) => {
     const results = [];
     const seen = new Set();
@@ -1192,7 +1240,8 @@ async function extractStampedMediaBlobsInFrame(maxItems = 8, maxBytes = 15728640
       }
       const walkChildren = (node) => {
         if (!node) return;
-        if (node.shadowRoot) visitScope(node.shadowRoot);
+        const nodeSr = getOpenOrClosedShadowRoot(node);
+        if (nodeSr) visitScope(nodeSr);
         const kids = node.children || node.childNodes;
         if (kids && kids.length > 0) {
           for (const child of kids) {
@@ -1336,6 +1385,16 @@ async function extractStampedMediaBlobsInFrame(maxItems = 8, maxBytes = 15728640
  * @param {string} refId - Transient `data-nexus-ref` handle stamped by `extractTabMarkdownReadOnly`
  */
 function hoverElementByRefInFrame(refId) {
+  const getOpenOrClosedShadowRoot = (node) => {
+    if (!node) return null;
+    if (node.shadowRoot) return node.shadowRoot;
+    try {
+      if (typeof chrome !== "undefined" && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === "function") {
+        return chrome.dom.openOrClosedShadowRoot(node) || null;
+      }
+    } catch (_e) {}
+    return null;
+  };
   const querySelectorAllDeep = (selector, rootNode = document) => {
     const results = [];
     const seen = new Set();
@@ -1362,7 +1421,8 @@ function hoverElementByRefInFrame(refId) {
             }
           } catch (_e) {}
         }
-        if (node.shadowRoot) visitScope(node.shadowRoot);
+        const nodeSr = getOpenOrClosedShadowRoot(node);
+        if (nodeSr) visitScope(nodeSr);
         const kids = node.children || node.childNodes;
         if (kids && kids.length > 0) {
           for (const child of kids) {
@@ -1544,6 +1604,16 @@ function hoverElementByRefInFrame(refId) {
  * - Returns `Promise<object>`: Layout archetype, detected landmark regions, fold counts, and visible refs.
  */
 async function renderSetOfMarkOverlayInFrame(options = {}) {
+  const getOpenOrClosedShadowRoot = (node) => {
+    if (!node) return null;
+    if (node.shadowRoot) return node.shadowRoot;
+    try {
+      if (typeof chrome !== "undefined" && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === "function") {
+        return chrome.dom.openOrClosedShadowRoot(node) || null;
+      }
+    } catch (_e) {}
+    return null;
+  };
   const annotate = options.annotate !== false;
   const maxBadges = Math.min(150, Math.max(1, Number(options.maxBadges) || 90));
 
@@ -1574,7 +1644,8 @@ async function renderSetOfMarkOverlayInFrame(options = {}) {
             }
           } catch (_e) {}
         }
-        if (node.shadowRoot) visitScope(node.shadowRoot);
+        const nodeSr = getOpenOrClosedShadowRoot(node);
+        if (nodeSr) visitScope(nodeSr);
         const kids = node.children || node.childNodes;
         if (kids && kids.length > 0) {
           for (const child of kids) {
@@ -1612,6 +1683,8 @@ async function renderSetOfMarkOverlayInFrame(options = {}) {
 
   const isNodeHidden = (el) => {
     if (!el) return true;
+    const tag = (el.tagName || "").toUpperCase();
+    if (tag === "HTML" || tag === "BODY") return false;
     if (el.hasAttribute && (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true")) {
       return true;
     }
@@ -1795,18 +1868,20 @@ async function renderSetOfMarkOverlayInFrame(options = {}) {
         return false;
       }
       if (!hit) return false;
-      // Pierce open shadow roots to test actual topmost inner target
+      // Pierce open or closed shadow roots to test actual topmost inner target
       let pierceGuard = 0;
-      while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === "function" && pierceGuard < 8) {
+      let hitSr = getOpenOrClosedShadowRoot(hit);
+      while (hit && hitSr && typeof hitSr.elementFromPoint === "function" && pierceGuard < 8) {
         pierceGuard += 1;
         let inner = null;
         try {
-          inner = hit.shadowRoot.elementFromPoint(px, py);
+          inner = hitSr.elementFromPoint(px, py);
         } catch (_e) {
           break;
         }
         if (!inner || inner === hit) break;
         hit = inner;
+        hitSr = getOpenOrClosedShadowRoot(hit);
       }
       if (hit === el) return false;
       if (typeof el.contains === "function" && el.contains(hit)) return false;
@@ -1834,10 +1909,10 @@ async function renderSetOfMarkOverlayInFrame(options = {}) {
 
     let rect = getSafeRect(el);
     if (!rect || rect.width < 4 || rect.height < 4) {
-      // Hidden `<input type="file">` anchor fallback: badge its associated `<label for>` or nearest visible wrapper
+      // Hidden `<input type="file|checkbox|radio">` anchor fallback: badge its associated `<label for>` or nearest visible wrapper
       const elTag = (el.tagName || "").toUpperCase();
       const elType = elTag === "INPUT" ? ((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase() : "";
-      if (elTag === "INPUT" && elType === "file") {
+      if (elTag === "INPUT" && (elType === "file" || elType === "checkbox" || elType === "radio")) {
         const elId = el.id || "";
         if (elId && typeof document.querySelector === "function") {
           try {

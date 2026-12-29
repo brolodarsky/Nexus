@@ -92,8 +92,10 @@ class BrowserReadRequest(BaseModel):
     include_refs: bool = Field(default=False, description="Stamp transient element refs onto visible form controls and non-submit buttons.")
     # Optional single-tab HTTP(S) navigation target (same-origin enforced on pinned tabs) before extraction
     navigate_url: Optional[str] = Field(default=None, description="Optional HTTP(S) URL to navigate a single target tab to before reading.")
-    # Opt-in two-tier save gate permitting local modal/profile Save/Update/Done/Confirm clicks while keeping send/apply/pay/delete hard-blocked
-    allow_save: bool = Field(default=False, description="Opt-in flag stamping and allowing gated profile/modal Save clicks while keeping send/apply/pay/delete hard-blocked.")
+    # Opt-in two-tier save gate permitting local modal/profile Save/Update/Done/Confirm/Continue/Next clicks
+    allow_save: bool = Field(default=False, description="Opt-in flag stamping and allowing gated profile/modal Save/Continue clicks while keeping send/apply/pay/delete-account hard-blocked.")
+    # Internal-only scoped item removal gate (never exposed on LLM @tool schemas)
+    allow_remove_item: bool = Field(default=False, description="Internal-only flag allowing scoped form/card item Remove/Delete cleanup (never account/profile/inbox/all).")
     # Optional SPA/page container scroll direction ('up', 'down', 'top', 'bottom') before extraction
     scroll_direction: Optional[str] = Field(default=None, description="Optional viewport scroll direction ('up', 'down', 'top', 'bottom').")
     # Number of viewport scroll passes (0-10) with virtual-DOM settle delay before extraction
@@ -1254,6 +1256,7 @@ async def read_browser_tabs_endpoint(req: BrowserReadRequest) -> Dict[str, Any]:
             "max_chars": req.max_chars,
             "include_refs": req.include_refs,
             "allow_save": req.allow_save,
+            "allow_remove_item": req.allow_remove_item,
             "navigate_url": req.navigate_url,
             "scroll_direction": req.scroll_direction,
             "scroll_passes": req.scroll_passes,

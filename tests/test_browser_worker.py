@@ -787,7 +787,7 @@ def test_parent_tool_batch_timeout_cancels_detached_browser_relay_worker(
     from types import SimpleNamespace
 
     node = SimpleNamespace(
-        invoke=lambda state_in: {
+        invoke=lambda state_in, config=None: {
             "messages": [
                 run_browser_task_stub.invoke({"goal": state_in["messages"][-1].tool_calls[0]["args"]["goal"]})
             ]

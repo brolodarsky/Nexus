@@ -41,7 +41,7 @@ FASTAPI_BASE_URL = "http://127.0.0.1:8000/api/browser"
 CLI_WS_HOST = "127.0.0.1"
 CLI_WS_PORT = 8765
 API_WS_PORT = 8000
-EXPECTED_BRIDGE_VERSION = "1.9.0"
+EXPECTED_BRIDGE_VERSION = "1.9.1"
 # Default per-tab Markdown budget (35K chars captures full job-board feeds like HiringCafe in 1 pass without adding cost on short pages)
 DEFAULT_MAX_TAB_CHARS = 35000
 MAX_OPEN_TABS = 10
@@ -1334,6 +1334,7 @@ def read_tabs(
     selector: Optional[str] = None,
     text_filter: Optional[str] = None,
     allow_save: bool = False,
+    allow_remove_item: bool = False,
     profile: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Extracts clean Markdown from the live rendered DOM of matching Chrome tabs concurrently (`Promise.all`).
@@ -1416,6 +1417,8 @@ def read_tabs(
         params["text_filter"] = clean_text_filter
     if allow_save:
         params["allow_save"] = True
+    if allow_remove_item:
+        params["allow_remove_item"] = True
 
     clean_profile = profile.strip() if isinstance(profile, str) and profile.strip() else None
     needs_extended_timeout = bool(
@@ -1804,7 +1807,12 @@ def main() -> None:
     parser.add_argument(
         "--allow-save",
         action="store_true",
-        help="Opt-in gate allowing Save/Update/Done/Confirm modal clicks (send/apply/pay/delete stay hard-blocked).",
+        help="Opt-in gate allowing Save/Update/Done/Confirm/Continue/Next modal clicks (send/apply/pay/delete-account stay hard-blocked).",
+    )
+    parser.add_argument(
+        "--allow-remove-item",
+        action="store_true",
+        help="Internal-only gate allowing scoped card/row Remove/Delete cleanup (never account/profile/inbox/all).",
     )
     parser.add_argument(
         "--files-json",
@@ -2025,6 +2033,7 @@ def main() -> None:
             selector=args.selector,
             text_filter=args.text_filter,
             allow_save=bool(args.allow_save),
+            allow_remove_item=bool(args.allow_remove_item),
             profile=args.profile,
         )
         if args.json:

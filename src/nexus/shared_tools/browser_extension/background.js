@@ -14,7 +14,7 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.9.0";
+const BRIDGE_VERSION = "1.9.1";
 
 // Storage keys persisting stable per-profile identity in `chrome.storage.local`
 const STORAGE_PROFILE_ID_KEY = "nexus_profile_id";
@@ -623,6 +623,7 @@ async function handleReadTabs(params = {}) {
   const maxChars = typeof params.max_chars === "number" && params.max_chars > 0 ? params.max_chars : 20000;
   const includeRefs = Boolean(params.include_refs);
   const allowSave = Boolean(params.allow_save);
+  const allowRemoveItem = Boolean(params.allow_remove_item);
   const selector = typeof params.selector === "string" && params.selector.trim() ? params.selector.trim() : null;
   const textFilter =
     typeof params.text_filter === "string" && params.text_filter.trim() ? params.text_filter.trim() : null;
@@ -677,14 +678,14 @@ async function handleReadTabs(params = {}) {
       return await chrome.scripting.executeScript({
         target: { tabId, allFrames: true },
         func: extractTabMarkdownReadOnly,
-        args: [maxChars, includeRefs, selector, textFilter, allowSave],
+        args: [maxChars, includeRefs, selector, textFilter, allowSave, allowRemoveItem],
       });
     } catch (_allFramesErr) {
       // Fall back to top frame if an iframe policy rejects allFrames injection
       return await chrome.scripting.executeScript({
         target: { tabId },
         func: extractTabMarkdownReadOnly,
-        args: [maxChars, includeRefs, selector, textFilter, allowSave],
+        args: [maxChars, includeRefs, selector, textFilter, allowSave, allowRemoveItem],
       });
     }
   };
@@ -836,13 +837,13 @@ async function handleReadTabs(params = {}) {
               clickInjections = await chrome.scripting.executeScript({
                 target: { tabId: currentTab.tab_id, allFrames: true },
                 func: clickElementByRefInFrame,
-                args: [clickRef, allowSave],
+                args: [clickRef, allowSave, allowRemoveItem],
               });
             } catch (_e) {
               clickInjections = await chrome.scripting.executeScript({
                 target: { tabId: currentTab.tab_id },
                 func: clickElementByRefInFrame,
-                args: [clickRef, allowSave],
+                args: [clickRef, allowSave, allowRemoveItem],
               });
             }
             const matchedClick = Array.isArray(clickInjections)

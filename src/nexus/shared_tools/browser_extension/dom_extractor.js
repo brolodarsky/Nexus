@@ -22,12 +22,26 @@
  * - `selector` (`string | null`, default `null`): Optional CSS selector scoping extraction to matching elements.
  * - `textFilter` (`string | null`, default `null`): Optional case-insensitive heading/text slice filter applied before truncation.
  */
-function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = null, textFilter = null, allowSave = false) {
+function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = null, textFilter = null, allowSave = false, allowRemoveItem = false) {
   const charBudget = typeof maxChars === "number" && maxChars > 0 ? maxChars : 20000;
   const stampRefs = Boolean(includeRefs);
   const permitSaveRefs = Boolean(allowSave);
+  const permitRemoveItemRefs = Boolean(allowRemoveItem);
   const cssSelector = typeof selector === "string" && selector.trim() ? selector.trim() : null;
   const rawTextFilter = typeof textFilter === "string" && textFilter.trim() ? textFilter.trim() : null;
+
+  // Resolves open OR closed Shadow DOM roots in Chrome MV3 isolated worlds (`chrome.dom.openOrClosedShadowRoot`
+  // needs zero extra manifest permissions; falls back gracefully to `node.shadowRoot` in Node/VM tests).
+  const getOpenOrClosedShadowRoot = (node) => {
+    if (!node) return null;
+    if (node.shadowRoot) return node.shadowRoot;
+    try {
+      if (typeof chrome !== "undefined" && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === "function") {
+        return chrome.dom.openOrClosedShadowRoot(node) || null;
+      }
+    } catch (_e) {}
+    return null;
+  };
 
   // Detect whether this script instance is executing inside an embedded <iframe> vs. top frame
   let isSubframe = false;
@@ -116,8 +130,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
             }
           } catch (_e) {}
         }
-        if (node.shadowRoot) {
-          visitScope(node.shadowRoot);
+        const sr = getOpenOrClosedShadowRoot(node);
+        if (sr) {
+          visitScope(sr);
         }
         const kids = node.children || node.childNodes;
         if (kids && kids.length > 0) {
@@ -203,14 +218,21 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   // Catches icon-only mutating controls whose text is empty or symbolic (e.g. `class="delete-btn"` or `data-testid="save_button"`)
   const BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|submit|save|publish|relist|appeal|delete|payment|pay|checkout)[-_](?:btn|button)(?:$|[-_\s])/i;
-  // Two-tier safety split when `allowSave === true`: outbound/financial/destructive controls stay PERMANENTLY blocked
-  // while non-sensitive local modal/profile Save/Update/Done/Confirm controls expose `(save-gated)` refs.
+  // Two-tier safety split when `allowSave === true`: outbound/financial/destructive/OAuth controls stay PERMANENTLY blocked
+  // while non-sensitive local modal/profile Save/Update/Done/Confirm/Continue/Next controls expose `(save-gated)` refs.
   const HARD_BLOCKED_CLICK_RE =
-    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out)\b/i;
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
   const HARD_BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|publish|relist|appeal|delete|remove|payment|pay|checkout|apply|logout|signout)[-_](?:btn|button)(?:$|[-_\s])/i;
-  const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm)\b/i;
-  const GATED_SAVE_ATTR_RE = /(?:^|[-_\s])save[-_](?:btn|button)(?:$|[-_\s])/i;
+  const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm|continue|next)\b/i;
+  const GATED_SAVE_ATTR_RE = /(?:^|[-_\s])(?:save|continue|next)[-_](?:btn|button)(?:$|[-_\s])/i;
+  // Scoped array/card item cleanup (`allowRemoveItem=true` internal-only flag): never permits account/profile/repo/inbox deletion.
+  const GATED_REMOVE_ITEM_RE = /\b(remove|delete)\b/i;
+  const GATED_REMOVE_ATTR_RE = /(?:^|[-_\s])(?:remove|delete)[-_](?:btn|button|item|entry|row)(?:$|[-_\s])/i;
+  const HARD_BLOCKED_REMOVE_SCOPE_RE =
+    /\b(account|profile|user|workspace|organization|repo|repository|inbox|conversation|thread|all)\b/i;
+  const HARD_BLOCKED_NON_REMOVE_RE =
+    /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
 
   // Detects password, file, payment card, SSN, or banking controls inside a form so sensitive GET forms stay blocked
   const SENSITIVE_FORM_FIELD_RE =
@@ -276,7 +298,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     // Collect every control owned by `formEl` (descendants + HTMLFormControlsCollection `.elements`)
     const controls = [];
     const seenControls = new Set();
-    if (typeof formEl.querySelectorAll === "function" || formEl.shadowRoot) {
+    if (typeof formEl.querySelectorAll === "function" || getOpenOrClosedShadowRoot(formEl)) {
       try {
         for (const c of querySelectorAllDeep("input, textarea, select", formEl)) {
           if (c && !seenControls.has(c)) {
@@ -435,6 +457,17 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return true;
   };
 
+  // Returns true only when `allowRemoveItem` is active and the button removes a form/card item (never account/profile/inbox/all).
+  const isSafeGatedRemoveItemControl = (el, precomputedBundles = null) => {
+    if (!permitRemoveItemRefs || !el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.hasAttribute && el.hasAttribute("data-e2e-send-text-button")) return false;
+    const { attrBundle, labelBundle } = precomputedBundles || collectClickBundles(el);
+    if (attrBundle.includes("send-button") || attrBundle.includes("send_button")) return false;
+    if (HARD_BLOCKED_NON_REMOVE_RE.test(labelBundle || "")) return false;
+    if (HARD_BLOCKED_REMOVE_SCOPE_RE.test(`${labelBundle || ""} ${attrBundle}`)) return false;
+    return GATED_REMOVE_ATTR_RE.test(attrBundle) || Boolean(labelBundle && GATED_REMOVE_ITEM_RE.test(labelBundle));
+  };
+
   const isBlockedClickElement = (el) => {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
     const tag = (el.tagName || "").toUpperCase();
@@ -446,7 +479,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     const bundles = collectClickBundles(el);
     const { attrBundle, labelBundle } = bundles;
 
-    if (isSafeGatedSaveControl(el, bundles)) {
+    if (isSafeGatedSaveControl(el, bundles) || isSafeGatedRemoveItemControl(el, bundles)) {
       return false;
     }
 
@@ -463,6 +496,15 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     if (el.hasAttribute && el.hasAttribute("data-e2e-send-text-button")) return true;
 
     if (attrBundle.includes("send-button") || attrBundle.includes("send_button") || BLOCKED_ATTR_RE.test(attrBundle)) {
+      return true;
+    }
+
+    if (
+      labelBundle &&
+      HARD_BLOCKED_CLICK_RE.test(labelBundle) &&
+      !isSafeReadOnlyGetSubmit(el) &&
+      !isSafeGatedRemoveItemControl(el, bundles)
+    ) {
       return true;
     }
 
@@ -919,8 +961,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       const cTag = (node.tagName || "").toUpperCase();
       if (SKIP_TAGS.has(cTag) || isElementHidden(node, false)) return "";
       let out = "";
-      if (node.shadowRoot && node.shadowRoot.childNodes) {
-        for (const sc of node.shadowRoot.childNodes) out += collectVisibleText(sc);
+      const nodeSr = getOpenOrClosedShadowRoot(node);
+      if (nodeSr && nodeSr.childNodes) {
+        for (const sc of nodeSr.childNodes) out += collectVisibleText(sc);
       }
       if (node.childNodes) {
         for (const lc of node.childNodes) out += collectVisibleText(lc);
@@ -1074,7 +1117,12 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     // 1. Native <button>
     if (tag === "BUTTON") {
       if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
-      const saveTag = permitSaveRefs && isSafeGatedSaveControl(el) ? " (save-gated)" : "";
+      const saveTag =
+        permitSaveRefs && isSafeGatedSaveControl(el)
+          ? " (save-gated)"
+          : permitRemoveItemRefs && isSafeGatedRemoveItemControl(el)
+          ? " (remove-gated)"
+          : "";
       return { kind: "Button", stateSuffix: `${getControlStateSuffix(el, tag)}${saveTag}`, allowEmptyIcon: true };
     }
 
@@ -1338,19 +1386,33 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return !el.parentElement || !isElementHidden(el.parentElement, false);
   };
 
-  // Preserves visually hidden `<input type="file">` controls (e.g. Handshake `Choose File`, MyGreenhouse `browse`)
-  // as long as the control is enabled and anchored inside a visible wrapper or linked to a visible `<label for=...>`.
-  const isAttachedFileInput = (el) => {
+  // Preserves visually hidden `<input type="file|checkbox|radio">` controls (e.g. Handshake `Choose File` /
+  // `Visible to employers`, LinkedIn/Wellfound `I currently work here`) when anchored inside a visible wrapper or label.
+  const isAttachedHiddenInputControl = (el) => {
     if (!el || el.nodeType !== Node.ELEMENT_NODE || el.tagName.toUpperCase() !== "INPUT") return false;
     const fType = ((el.getAttribute && el.getAttribute("type")) || el.type || "").toLowerCase();
-    if (fType !== "file" || isControlDisabled(el)) return false;
+    if (fType !== "file" && fType !== "checkbox" && fType !== "radio") return false;
+
+    // Non-recursive disabled check breaks the `isElementHidden -> isControlDisabled -> isSingleControlShadowHost -> isElementHidden` cycle
+    const isSelfOrNodeDisabled = (n) =>
+      Boolean(
+        n &&
+          (Boolean(n.disabled) ||
+            (n.hasAttribute && n.hasAttribute("disabled")) ||
+            (n.getAttribute && n.getAttribute("aria-disabled") === "true"))
+      );
+    if (isSelfOrNodeDisabled(el)) return false;
 
     const isAncestorChainVisible = (startNode) => {
       let curr = startNode;
       let steps = 0;
-      while (curr && curr.nodeType === Node.ELEMENT_NODE) {
+      const seenAnc = new Set();
+      while (curr && curr.nodeType === Node.ELEMENT_NODE && steps < 32) {
+        if (seenAnc.has(curr)) return false;
+        seenAnc.add(curr);
         const cTag = (curr.tagName || "").toUpperCase();
         if (cTag === "BODY" || cTag === "HTML") return steps > 0;
+        if (isSelfOrNodeDisabled(curr)) return false;
         if (curr.hasAttribute && (curr.hasAttribute("hidden") || curr.getAttribute("aria-hidden") === "true")) {
           return false;
         }
@@ -1388,6 +1450,8 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   const isElementHidden = (el, skipBoilerplate) => {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
     const tag = el.tagName.toUpperCase();
+    // Never treat `<html>` or `<body>` as hidden when modal scroll/a11y locks apply `<body aria-hidden="true">`
+    if (tag === "HTML" || tag === "BODY") return false;
     if (SKIP_TAGS.has(tag)) return true;
     if (skipBoilerplate) {
       if (BOILERPLATE_TAGS.has(tag)) return true;
@@ -1406,9 +1470,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         return true;
       }
     }
-    // Allow enabled `<input type="file">` nodes disguised behind visible `Choose File` / `browse` buttons
-    if (isAttachedFileInput(el)) return false;
-    if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") return true;
+    if (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true") {
+      return !isAttachedHiddenInputControl(el);
+    }
     const hoverLink = isHoverHiddenLink(el);
     // `display: contents` suppresses an element's own layout box while keeping children rendered
     // (common in Google Contacts `<c-wiz>` wrappers, CSS Grid/Subgrid, and SPA fragments).
@@ -1416,17 +1480,19 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     let isDisplayContents = false;
     try {
       const style = window.getComputedStyle(el);
-      if (style.display === "none" || style.visibility === "hidden") return true;
+      if (style.display === "none" || style.visibility === "hidden") {
+        return !isAttachedHiddenInputControl(el);
+      }
       isDisplayContents = style.display === "contents";
       // Catch CSS fade-out / closed transition modals while preserving hover-only external links & MockNode
       if (!hoverLink && style.opacity !== undefined && style.opacity !== "" && parseFloat(style.opacity) === 0) {
-        return true;
+        return !isAttachedHiddenInputControl(el);
       }
     } catch (_e) {}
     if (!hoverLink && !isDisplayContents && typeof el.checkVisibility === "function") {
       try {
         if (el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) === false) {
-          return true;
+          return !isAttachedHiddenInputControl(el);
         }
       } catch (_e) {}
     }
@@ -1450,8 +1516,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   // Returns true if `host` wraps at most one visible form control inside its open `shadowRoot`
   // (preventing page/dialog shell hosts from leaking container text onto child inputs).
   const isSingleControlShadowHost = (host) => {
-    if (!host || !host.shadowRoot) return false;
-    const innerControls = querySelectorAllDeep(CONTROL_SELECTOR, host.shadowRoot);
+    const hostSr = getOpenOrClosedShadowRoot(host);
+    if (!host || !hostSr) return false;
+    const innerControls = querySelectorAllDeep(CONTROL_SELECTOR, hostSr);
     let visibleCount = 0;
     for (const ctrl of innerControls) {
       if (!isElementHidden(ctrl, false)) {
@@ -1651,9 +1718,10 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       return "";
     }
 
-    // Collect children (including open shadowRoot children if web components are used)
-    const hasShadowChildren = Boolean(el.shadowRoot && el.shadowRoot.childNodes);
-    const shadowNodes = hasShadowChildren ? Array.from(el.shadowRoot.childNodes) : [];
+    // Collect children (including open or closed shadowRoot children if web components are used)
+    const elSr = getOpenOrClosedShadowRoot(el);
+    const hasShadowChildren = Boolean(elSr && elSr.childNodes);
+    const shadowNodes = hasShadowChildren ? Array.from(elSr.childNodes) : [];
     const lightNodes = el.childNodes ? Array.from(el.childNodes) : [];
     const childNodes = hasShadowChildren ? [...shadowNodes, ...lightNodes] : lightNodes;
 
@@ -1952,11 +2020,16 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           ""
         ).trim();
         if (!btnVal) return "";
-        // Stamp ref on non-blocked action buttons, safe `<form method="get">` filter submits, and `allowSave` Save buttons
+        // Stamp ref on non-blocked action buttons, safe `<form method="get">` filter submits, `allowSave` Save/Continue, and scoped `allowRemoveItem`
         if (stampRefs && btnVal.length <= 80 && !isBlockedClickElement(el)) {
           const refId = assignFormRef(el);
           if (refId) {
-            const saveTag = permitSaveRefs && isSafeGatedSaveControl(el) ? " (save-gated)" : "";
+            const saveTag =
+              permitSaveRefs && isSafeGatedSaveControl(el)
+                ? " (save-gated)"
+                : permitRemoveItemRefs && isSafeGatedRemoveItemControl(el)
+                ? " (remove-gated)"
+                : "";
             return `\n\`[Button: ${btnVal}${saveTag}, ref=${refId}]\`\n`;
           }
         }
@@ -2015,7 +2088,40 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           return `\n${box}${refTag} `;
         }
         const directAria = (el.getAttribute("aria-label") || "").trim() || resolveAriaLabelledBy(el);
-        const resolvedLbl = directAria || resolveShadowHostLabel(el);
+        let resolvedLbl = directAria || resolveShadowHostLabel(el);
+        // Fallback 1: explicit `<label for="<id>">` linked to custom visually hidden checkbox/radio
+        if (!resolvedLbl && el.id && typeof document.querySelector === "function") {
+          try {
+            const safeId =
+              typeof CSS !== "undefined" && typeof CSS.escape === "function"
+                ? CSS.escape(el.id)
+                : el.id.replace(/["\\]/g, "");
+            const root = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+            const forLbl =
+              (root && typeof root.querySelector === "function" && root.querySelector(`label[for="${safeId}"]`)) ||
+              document.querySelector(`label[for="${safeId}"]`);
+            if (forLbl && forLbl.textContent) {
+              resolvedLbl = forLbl.textContent.replace(/\s+/g, " ").trim().slice(0, 120);
+            }
+          } catch (_e) {}
+        }
+        // Fallback 2: compact wrapper containing at most 1 checkbox/radio (e.g. LinkedIn/Wellfound SDUI toggle div)
+        if (!resolvedLbl) {
+          let wrap = el.parentElement;
+          for (let depth = 0; wrap && depth < 2; depth += 1) {
+            const wTag = (wrap.tagName || "").toUpperCase();
+            if (wTag === "BODY" || wTag === "HTML" || wTag === "FORM" || wTag === "MAIN") break;
+            const toggleCount = querySelectorAllDeep('input[type="checkbox"], input[type="radio"]', wrap).length;
+            if (toggleCount === 1 && wrap.textContent) {
+              const wt = wrap.textContent.replace(/\s+/g, " ").trim();
+              if (wt && wt.length <= 120) {
+                resolvedLbl = wt;
+                break;
+              }
+            }
+            wrap = wrap.parentElement;
+          }
+        }
         return `\n${box}${refTag}${resolvedLbl ? ` ${resolvedLbl}` : ""}\n`;
       }
 
@@ -2258,8 +2364,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
 
     if (elRole === "checkbox" || elRole === "radio" || elRole === "switch") {
       // Avoid double-stamping when a custom host with `role="checkbox"` wraps a visible inner native input
-      if (el.shadowRoot) {
-        const innerNativeToggles = querySelectorAllDeep('input[type="checkbox"], input[type="radio"]', el.shadowRoot);
+      const roleSr = getOpenOrClosedShadowRoot(el);
+      if (roleSr) {
+        const innerNativeToggles = querySelectorAllDeep('input[type="checkbox"], input[type="radio"]', roleSr);
         if (innerNativeToggles.some((ctrl) => !isElementHidden(ctrl, false))) {
           return renderChildren();
         }
@@ -3197,8 +3304,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
             }
           }
 
-          if (node.shadowRoot && node.shadowRoot.childNodes) {
-            for (const sc of node.shadowRoot.childNodes) visitChrome(sc);
+          const chromeSr = getOpenOrClosedShadowRoot(node);
+          if (chromeSr && chromeSr.childNodes) {
+            for (const sc of chromeSr.childNodes) visitChrome(sc);
           }
           if (node.children) {
             for (const child of node.children) visitChrome(child);
@@ -3663,9 +3771,21 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
 
           if (kind === "portal" || kind === "form") {
             if (!hasControls && !hasMedia && isSubstantiallyCovered(rawContent, cleanMarkdown)) continue;
+            // Preserve portal/form modals whose interactive controls are NOT all already stamped in `cleanMarkdown`
+            // (prevents innerText fallbacks from masking active modal forms inside `<body aria-hidden>` or portals).
+            const hasUnstampedModalControls =
+              hasControls &&
+              rawContent.includes("ref=") &&
+              !getVisibleFormControls(el).every((c) => Boolean(c.getAttribute && c.getAttribute("data-nexus-ref")));
             // Allow fixed form portals inside a document.body fallback to be promoted when long pages risk truncation
             const protectFromTruncation = isFixed && (hasControls || hasMedia) && cleanMarkdown.length > charBudget * 0.7;
-            if (isInsideSelectedRoot && !hasMedia && isSubstantiallyCovered(rawContent, cleanMarkdown) && !protectFromTruncation) {
+            if (
+              isInsideSelectedRoot &&
+              !hasMedia &&
+              !hasUnstampedModalControls &&
+              isSubstantiallyCovered(rawContent, cleanMarkdown) &&
+              !protectFromTruncation
+            ) {
               continue;
             }
           }

@@ -37,6 +37,18 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
   const shouldTriggerSearch = Boolean(options && options.submit_search);
   const deferSearchEnter = Boolean(options && options.defer_search_enter);
 
+  // Pierces open and closed Shadow DOM roots in Chrome MV3 isolated worlds
+  const getOpenOrClosedShadowRoot = (node) => {
+    if (!node) return null;
+    if (node.shadowRoot) return node.shadowRoot;
+    try {
+      if (typeof chrome !== "undefined" && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === "function") {
+        return chrome.dom.openOrClosedShadowRoot(node) || null;
+      }
+    } catch (_e) {}
+    return null;
+  };
+
   // Recursively queries `rootNode` and nested open `shadowRoot` trees so Shadow DOM `[data-nexus-ref]`
   // handles stamped by `dom_extractor.js` (e.g. inside `<kat-checkbox>`) resolve accurately.
   const querySelectorAllDeep = (selector, rootNode = document) => {
@@ -65,8 +77,9 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
             }
           } catch (_e) {}
         }
-        if (node.shadowRoot) {
-          visitScope(node.shadowRoot);
+        const sr = getOpenOrClosedShadowRoot(node);
+        if (sr) {
+          visitScope(sr);
         }
         const kids = node.children || node.childNodes;
         if (kids && kids.length > 0) {
@@ -111,8 +124,9 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
 
   // Ensures host-level attribute/state inheritance applies only to single-control components (e.g. `<kat-checkbox>`).
   const isSingleControlShadowHost = (host) => {
-    if (!host || !host.shadowRoot) return false;
-    const innerControls = querySelectorAllDeep(CONTROL_SELECTOR, host.shadowRoot);
+    const hostSr = getOpenOrClosedShadowRoot(host);
+    if (!host || !hostSr) return false;
+    const innerControls = querySelectorAllDeep(CONTROL_SELECTOR, hostSr);
     return innerControls.length <= 1;
   };
 
@@ -692,11 +706,29 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
         return hVal !== targetBool;
       });
       const currChecked = Boolean(el.checked);
+      // Resolve associated `<label>` for custom visually hidden checkboxes/radios (LinkedIn/Wellfound/Handshake)
+      let assocLabel = el.closest ? el.closest("label") : null;
+      if (!assocLabel && el.id && typeof document.querySelector === "function") {
+        try {
+          const safeId =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+              ? CSS.escape(el.id)
+              : el.id.replace(/["\\]/g, "");
+          const root = typeof el.getRootNode === "function" ? el.getRootNode() : null;
+          assocLabel =
+            (root && typeof root.querySelector === "function" && root.querySelector(`label[for="${safeId}"]`)) ||
+            document.querySelector(`label[for="${safeId}"]`);
+        } catch (_e) {}
+      }
 
       if (currChecked !== targetBool || hostNeedsSync) {
         if (currChecked !== targetBool) {
           if (typeof el.click === "function") {
             el.click();
+          }
+          // Retry via associated `<label>` click when custom overlays intercept direct hidden-input clicks
+          if (Boolean(el.checked) !== targetBool && assocLabel && typeof assocLabel.click === "function") {
+            assocLabel.click();
           }
           if (Boolean(el.checked) !== targetBool) {
             try {
@@ -720,7 +752,7 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
           syncShadowHostToggleState(h, targetBool);
         }
       }
-      highlightControlAndHost(el, shadowHosts);
+      highlightControlAndHost(assocLabel || el, shadowHosts);
       outcomes[refId] = {
         ref: refId,
         status: "filled",
@@ -791,6 +823,7 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
     // Fill Path C: Native text/email/url/tel/number/date <input> or <textarea>
     if (tag === "INPUT" || tag === "TEXTAREA") {
       const strVal = String(rawValue ?? "");
+      const prevVal = typeof el.value === "string" ? el.value : "";
       if (typeof el.focus === "function") {
         try {
           el.focus();
@@ -814,6 +847,12 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
       } catch (_e) {
         el.value = strVal;
       }
+      // Reset React 16-19 internal `_valueTracker` to the pre-fill value so controlled inputs register a dirty delta
+      if (el._valueTracker && typeof el._valueTracker.setValue === "function") {
+        try {
+          el._valueTracker.setValue(prevVal);
+        } catch (_e) {}
+      }
       dispatchInputAndChange(el);
       highlightControlAndHost(el, shadowHosts);
       const outcome = {
@@ -823,11 +862,13 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
         label,
         new_value: strVal,
       };
+      let searchWillDefer = false;
       if (shouldTriggerSearch && tag === "INPUT") {
         const check = evaluateSafeSearchTrigger(el, inputType, roleAttr, shadowHosts, label);
         if (check.ok) {
           if (deferSearchEnter) {
             outcome.search_deferred = true;
+            searchWillDefer = true;
           } else {
             dispatchSearchEnterEvents(el, inputType);
             outcome.search_triggered = true;
@@ -837,6 +878,30 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
           outcome.search_triggered = false;
           outcome.trigger_status = "blocked";
           outcome.trigger_reason = check.reason;
+        }
+      }
+      // Emit blur/focusout on non-combobox, non-deferred fields so inline blur-saved editors (e.g. Handshake Projects) persist
+      if (!searchWillDefer && roleAttr !== "combobox" && hasPopup !== "listbox") {
+        if (typeof el.blur === "function") {
+          try {
+            el.blur();
+          } catch (_e) {}
+        }
+        if (typeof el.dispatchEvent === "function") {
+          for (const [bName, bBubbles] of [
+            ["blur", false],
+            ["focusout", true],
+          ]) {
+            try {
+              const bEvt =
+                typeof FocusEvent === "function"
+                  ? new FocusEvent(bName, { bubbles: bBubbles, composed: true })
+                  : typeof Event === "function"
+                  ? new Event(bName, { bubbles: bBubbles, composed: true })
+                  : { type: bName, bubbles: bBubbles, composed: true };
+              el.dispatchEvent(bEvt);
+            } catch (_e) {}
+          }
         }
       }
       outcomes[refId] = outcome;
@@ -1283,6 +1348,16 @@ function triggerDeferredSearchEnterInFrame(refIds) {
   }
 
   // Inline composed-tree query so Chrome `executeScript` serialization stays 100% self-contained
+  const getOpenOrClosedShadowRoot = (node) => {
+    if (!node) return null;
+    if (node.shadowRoot) return node.shadowRoot;
+    try {
+      if (typeof chrome !== "undefined" && chrome.dom && typeof chrome.dom.openOrClosedShadowRoot === "function") {
+        return chrome.dom.openOrClosedShadowRoot(node) || null;
+      }
+    } catch (_e) {}
+    return null;
+  };
   const querySelectorAllDeep = (selector, rootNode = document) => {
     const out = [];
     const seen = new Set();
@@ -1309,7 +1384,8 @@ function triggerDeferredSearchEnterInFrame(refIds) {
             }
           } catch (_e) {}
         }
-        if (node.shadowRoot) visitScope(node.shadowRoot);
+        const sr = getOpenOrClosedShadowRoot(node);
+        if (sr) visitScope(sr);
         const kids = node.children || node.childNodes;
         if (kids && kids.length > 0) {
           for (const child of kids) {
@@ -1328,6 +1404,8 @@ function triggerDeferredSearchEnterInFrame(refIds) {
 
   const isVisibleNode = (node) => {
     if (!node) return false;
+    const tag = (node.tagName || "").toUpperCase();
+    if (tag === "HTML" || tag === "BODY") return true;
     if (node.hasAttribute && (node.hasAttribute("hidden") || node.getAttribute("aria-hidden") === "true")) {
       return false;
     }

@@ -1225,7 +1225,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.9.0" || BRIDGE_VERSION !== "1.9.0" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.9.1" || BRIDGE_VERSION !== "1.9.1" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3837,9 +3837,9 @@ runCloseTabsTests()
 
     // ── Test 35: Browser Bridge v1.9.0 — Hidden file inputs, DataTransfer attachment, two-tier allowSave & LinkedIn SDUI ──
     {
-      // 35a. Extension version bumped to 1.9.0
-      if (BRIDGE_VERSION !== "1.9.0") {
-        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.0', got '${BRIDGE_VERSION}'`);
+      // 35a. Extension version bumped to 1.9.1
+      if (BRIDGE_VERSION !== "1.9.1") {
+        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.1', got '${BRIDGE_VERSION}'`);
       }
 
       // 35b. Hidden <input type="file"> inside visible wrapper is stamped; hidden wrapper stays excluded
@@ -4020,6 +4020,106 @@ runCloseTabsTests()
       }
 
       global.document = origDoc35;
+    }
+
+    // ── Test 36: Browser Bridge v1.9.1 — Custom hidden checkboxes, <body aria-hidden>, closed Shadow DOM, React _valueTracker+blur, Continue & allowRemoveItem ──
+    {
+      const origDoc36 = global.document;
+      const origChrome36 = global.chrome;
+
+      // 36a. <body aria-hidden="true"> + custom hidden checkbox + closed Shadow DOM + Continue/OAuth + scoped Remove
+      const cRoot = new MockNode("html");
+      const cBody = cRoot.appendChild(new MockNode("body", { "aria-hidden": "true" }));
+      const cMain = cBody.appendChild(new MockNode("main"));
+      const chkWrap = cMain.appendChild(new MockNode("div", { class: "custom-toggle" }));
+      const hiddenChk = chkWrap.appendChild(
+        new MockNode("input", { type: "checkbox", id: "curr_work", style: { opacity: "0" } })
+      );
+      chkWrap.appendChild(new MockNode("label", { for: "curr_work" }, "I currently work here"));
+      const contBtn = cMain.appendChild(new MockNode("button", { type: "submit" }, "Continue"));
+      const oauthBtn = cMain.appendChild(new MockNode("button", { type: "button" }, "Continue with Google"));
+      const remItemBtn = cMain.appendChild(new MockNode("button", { type: "button" }, "Remove"));
+      const delAcctBtn = cMain.appendChild(new MockNode("button", { type: "button" }, "Delete Account"));
+
+      // Simulated closed Shadow DOM host (node.shadowRoot is null; chrome.dom.openOrClosedShadowRoot returns it)
+      const closedHost = cMain.appendChild(new MockNode("my-closed-modal"));
+      const closedRoot = new MockNode("#shadow-root", { host: closedHost, nodeType: 11 });
+      closedRoot.getElementById = (id) => closedRoot.querySelector(`#${id}`);
+      const closedInput = closedRoot.appendChild(new MockNode("input", { type: "text", "aria-label": "Closed Title", value: "Old" }));
+      const closedSave = closedRoot.appendChild(new MockNode("button", { type: "button" }, "Save"));
+      closedHost.shadowRoot = null;
+      const closedMap = new WeakMap([[closedHost, closedRoot]]);
+      global.chrome = { dom: { openOrClosedShadowRoot: (n) => closedMap.get(n) || null } };
+      global.document = attachDocumentHelpers(cRoot, "v1.9.1 Test", cBody);
+
+      const md191 = evalFunc(15000, true, null, null, true, true);
+      const chkRef = hiddenChk.getAttribute("data-nexus-ref");
+      const contRef = contBtn.getAttribute("data-nexus-ref");
+      const remRef = remItemBtn.getAttribute("data-nexus-ref");
+      const closedInputRef = closedInput.getAttribute("data-nexus-ref");
+      const closedSaveRef = closedSave.getAttribute("data-nexus-ref");
+
+      if (!chkRef || !md191.markdown.includes(`[ ] [ref=${chkRef}] I currently work here`)) {
+        throw new Error(`Test 36a hidden checkbox missing ref/label: ${md191.markdown}`);
+      }
+      if (!contRef || !md191.markdown.includes(`Continue (save-gated), ref=${contRef}`)) {
+        throw new Error(`Test 36a Continue button missing (save-gated) ref: ${md191.markdown}`);
+      }
+      if (oauthBtn.getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 36a Continue with Google must stay hard-blocked");
+      }
+      if (!remRef || !md191.markdown.includes(`Remove (remove-gated), ref=${remRef}`)) {
+        throw new Error(`Test 36a Remove item button missing (remove-gated) ref: ${md191.markdown}`);
+      }
+      if (delAcctBtn.getAttribute("data-nexus-ref") !== null) {
+        throw new Error("Test 36a Delete Account must stay hard-blocked even with allowRemoveItem=true");
+      }
+      if (!closedInputRef || !closedSaveRef) {
+        throw new Error(`Test 36a closed Shadow DOM not pierced: input=${closedInputRef} save=${closedSaveRef}`);
+      }
+
+      // 36b. Checkbox toggle + React _valueTracker + blur/focusout inside closed Shadow DOM
+      const trackerCalls = [];
+      closedInput._valueTracker = { setValue: (v) => trackerCalls.push(v) };
+      const fill191 = evalFillFunc({ [chkRef]: true, [closedInputRef]: "New Title" });
+      if (fill191[chkRef].status !== "filled" || !hiddenChk.checked) {
+        throw new Error(`Test 36b hidden checkbox toggle failed: ${JSON.stringify(fill191[chkRef])}`);
+      }
+      if (fill191[closedInputRef].status !== "filled" || closedInput.value !== "New Title") {
+        throw new Error(`Test 36b closed Shadow DOM input fill failed: ${JSON.stringify(fill191[closedInputRef])}`);
+      }
+      if (trackerCalls[0] !== "Old") {
+        throw new Error(`Test 36b React _valueTracker not reset to previous value: ${JSON.stringify(trackerCalls)}`);
+      }
+      if (!closedInput._dispatchedEvents.includes("blur") || !closedInput._dispatchedEvents.includes("focusout")) {
+        throw new Error(`Test 36b blur/focusout not dispatched: ${JSON.stringify(closedInput._dispatchedEvents)}`);
+      }
+
+      // 36c. Click checks: Continue (allowSave=true), Remove (allowRemoveItem=true), Delete Account blocked
+      let contClicks = 0;
+      let remClicks = 0;
+      contBtn.click = () => { contClicks += 1; };
+      remItemBtn.click = () => { remClicks += 1; };
+      const contRes = evalClick(contRef, true, false);
+      if (contRes.status !== "clicked" || contClicks !== 1) {
+        throw new Error(`Test 36c Continue click failed: ${JSON.stringify(contRes)}`);
+      }
+      const remBlk = evalClick(remRef, true, false);
+      if (remBlk.status !== "blocked" || remClicks !== 0) {
+        throw new Error(`Test 36c Remove must be blocked when allowRemoveItem=false: ${JSON.stringify(remBlk)}`);
+      }
+      const remOk = evalClick(remRef, true, true);
+      if (remOk.status !== "clicked" || remOk.remove_gated !== true || remClicks !== 1) {
+        throw new Error(`Test 36c Remove should click with allowRemoveItem=true: ${JSON.stringify(remOk)}`);
+      }
+      delAcctBtn.setAttribute("data-nexus-ref", "f0_delacct");
+      const daBlk = evalClick("f0_delacct", true, true);
+      if (daBlk.status !== "blocked") {
+        throw new Error(`Test 36c Delete Account must remain hard-blocked: ${JSON.stringify(daBlk)}`);
+      }
+
+      global.document = origDoc36;
+      global.chrome = origChrome36;
     }
 
     global.window.location.href = origHref;
