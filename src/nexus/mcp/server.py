@@ -529,7 +529,29 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         default="stdio",
         help="MCP transport protocol (default: stdio).",
     )
+    parser.add_argument(
+        "--worker",
+        action="store_true",
+        help="Internal flag indicating this process is a supervised stdio worker.",
+    )
+    parser.add_argument(
+        "--no-reload",
+        action="store_true",
+        help="Disable the zero-drop stdio hot-reload supervisor and run in-process.",
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    # Delegate top-level stdio launches to the pure-stdlib hot-reload supervisor unless opted out.
+    if (
+        args.transport == "stdio"
+        and not args.worker
+        and not args.no_reload
+        and os.environ.get("NEXUS_MCP_WORKER") != "1"
+        and os.environ.get("NEXUS_MCP_NO_RELOAD") != "1"
+    ):
+        from nexus.mcp.supervisor import run_stdio_supervisor
+
+        raise SystemExit(run_stdio_supervisor([]))
 
     if args.transport == "stdio":
         os.environ["NEXUS_STDIO_MCP"] = "1"

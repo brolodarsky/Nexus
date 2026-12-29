@@ -352,3 +352,251 @@ def test_mcp_inline_byte_cap_and_overflow_cache_roundtrip(
     # 4. Env var `NEXUS_MCP_MAX_INLINE_BYTES=0` disables capping cleanly
     monkeypatch.setenv("NEXUS_MCP_MAX_INLINE_BYTES", "0")
     assert _cap_mcp_inline_output("fake_fetch_emails", huge_json) == huge_json
+
+
+# ── Stdio Hot-Reload Supervisor Tests (`src/nexus/mcp/supervisor.py`) ──────
+
+
+def _write_mock_mcp_worker(worker_path: Path, version_path: Path) -> None:
+    """Write a minimal pure-stdlib JSON-RPC stdio worker script that reads `VERSION` from `version_path`."""
+    worker_code = f"""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+VERSION_FILE = Path({str(version_path)!r})
+
+def load_version():
+    spec = importlib.util.spec_from_file_location("mock_version_mod", VERSION_FILE)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.VERSION
+
+# Fail immediately on boot if the watched module is broken (exercises rollback).
+ACTIVE_VERSION = load_version()
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    msg_id = msg.get("id")
+    if method == "initialize":
+        send({{
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {{
+                "protocolVersion": "2024-11-05",
+                "capabilities": {{"tools": {{"listChanged": False}}, "resources": {{"listChanged": False}}}},
+                "serverInfo": {{"name": "mock", "version": ACTIVE_VERSION}},
+            }},
+        }})
+    elif method == "tools/call":
+        args = (msg.get("params") or {{}}).get("arguments") or {{}}
+        if args.get("crash"):
+            sys.exit(1)
+        send({{
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "result": {{"version": ACTIVE_VERSION}},
+        }})
+"""
+    worker_path.write_text(worker_code, encoding="utf-8")
+
+
+def _bump_file_with_new_mtime(path: Path, content: str) -> None:
+    """Write `content` and force a strictly newer `mtime_ns` so tests never flake on coarse FS clocks."""
+    prev_ns = path.stat().st_mtime_ns if path.exists() else 0
+    path.write_text(content, encoding="utf-8")
+    now_ns = max(prev_ns + 2_000_000_000, path.stat().st_mtime_ns + 1_000_000_000)
+    os.utime(path, ns=(now_ns, now_ns))
+
+
+def _start_supervisor_pipes(worker_script: Path, watch_root: Path):
+    """Launch `StdioHotReloadSupervisor` over `os.pipe()` streams with non-blocking queue reader."""
+    import queue
+    import threading
+    from nexus.mcp.supervisor import StdioHotReloadSupervisor
+
+    h2s_r, h2s_w = os.pipe()
+    s2h_r, s2h_w = os.pipe()
+    stdin_stream = os.fdopen(h2s_r, "rb", buffering=0)
+    stdout_stream = os.fdopen(s2h_w, "wb", buffering=0)
+    host_in = os.fdopen(h2s_w, "wb", buffering=0)
+    host_out = os.fdopen(s2h_r, "rb", buffering=0)
+
+    supervisor = StdioHotReloadSupervisor(
+        worker_cmd=[sys.executable, str(worker_script)],
+        watch_root=watch_root,
+        stdin_stream=stdin_stream,
+        stdout_stream=stdout_stream,
+        handshake_timeout_s=10.0,
+        poll_interval_s=0.0,  # Disable background thread so tests stay 100% deterministic.
+    )
+    sup_thread = threading.Thread(target=supervisor.run, daemon=True)
+    sup_thread.start()
+
+    rx_queue: "queue.Queue[dict]" = queue.Queue()
+
+    def _reader():
+        try:
+            for raw in iter(host_out.readline, b""):
+                if raw.strip():
+                    rx_queue.put(json.loads(raw.decode("utf-8")))
+        except OSError:
+            pass
+
+    rx_thread = threading.Thread(target=_reader, daemon=True)
+    rx_thread.start()
+
+    def send(payload: dict) -> None:
+        host_in.write((json.dumps(payload) + "\n").encode("utf-8"))
+        host_in.flush()
+
+    def recv_next(timeout: float = 5.0) -> dict:
+        return rx_queue.get(timeout=timeout)
+
+    def recv_until_id(target_id, timeout: float = 8.0) -> tuple[dict, list[dict]]:
+        seen: list[dict] = []
+        import time
+
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.05, deadline - time.monotonic())
+            msg = rx_queue.get(timeout=rem)
+            if msg.get("id") == target_id:
+                return msg, seen
+            seen.append(msg)
+
+    def close() -> None:
+        for f in (host_in,):
+            try:
+                f.close()
+            except OSError:
+                pass
+        sup_thread.join(timeout=5.0)
+        for f in (stdin_stream, stdout_stream, host_out):
+            try:
+                f.close()
+            except OSError:
+                pass
+
+    return send, recv_next, recv_until_id, close
+
+
+def test_supervisor_source_fingerprint_filters_noise(tmp_path: Path) -> None:
+    """Fingerprint tracks `.py`/`.js`/`.json`, ignores caches/DBs/node_modules, and scans `src/nexus` fast."""
+    import time
+    from nexus.mcp.supervisor import DEFAULT_WATCH_ROOT, compute_source_fingerprint
+
+    py_file = tmp_path / "tool.py"
+    _bump_file_with_new_mtime(py_file, "X = 1\n")
+    fp1 = compute_source_fingerprint(tmp_path)
+
+    # Ignored artifacts must not perturb the fingerprint
+    pycache = tmp_path / "__pycache__"
+    pycache.mkdir()
+    (pycache / "tool.cpython-312.pyc").write_bytes(b"bytecode")
+    node_mods = tmp_path / "node_modules" / "pkg"
+    node_mods.mkdir(parents=True)
+    (node_mods / "index.js").write_text("module.exports = {};\n", encoding="utf-8")
+    (tmp_path / "hitl.db").write_bytes(b"sqlite")
+    (tmp_path / "hitl.db-wal").write_bytes(b"wal")
+    assert compute_source_fingerprint(tmp_path) == fp1
+
+    # Tracked extensions (.py, .js, .json) must update the fingerprint
+    js_file = tmp_path / "ext.js"
+    _bump_file_with_new_mtime(js_file, "export const v = 1;\n")
+    fp2 = compute_source_fingerprint(tmp_path)
+    assert fp2 != fp1
+
+    json_file = tmp_path / "manifest.json"
+    _bump_file_with_new_mtime(json_file, '{"version": "1.0"}\n')
+    fp3 = compute_source_fingerprint(tmp_path)
+    assert fp3 != fp2
+
+    t0 = time.perf_counter()
+    live_fp = compute_source_fingerprint(DEFAULT_WATCH_ROOT)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert live_fp[0] > 0
+    assert elapsed_ms < 500.0
+
+
+def test_stdio_supervisor_hot_reload_and_failed_reload_rollback(tmp_path: Path) -> None:
+    """Supervisor upgrades `listChanged`, reloads cleanly on edit, hides init probe, and rolls back broken edits."""
+    watch_dir = tmp_path / "watched"
+    watch_dir.mkdir()
+    version_file = watch_dir / "version_mod.py"
+    _bump_file_with_new_mtime(version_file, 'VERSION = "v1"\n')
+    worker_script = tmp_path / "mock_worker.py"
+    _write_mock_mcp_worker(worker_script, version_file)
+
+    send, _recv_next, recv_until_id, close = _start_supervisor_pipes(worker_script, watch_dir)
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+        init_resp, init_extra = recv_until_id(1)
+        assert init_extra == []
+        caps = init_resp["result"]["capabilities"]
+        assert caps["tools"]["listChanged"] is True
+        assert caps["resources"]["listChanged"] is True
+        assert init_resp["result"]["serverInfo"]["version"] == "v1"
+
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ver", "arguments": {}}})
+        call_v1, extra_v1 = recv_until_id(2)
+        assert extra_v1 == []
+        assert call_v1["result"]["version"] == "v1"
+
+        # Update watched source -> supervisor swaps to v2 and pushes list_changed notifications
+        _bump_file_with_new_mtime(version_file, 'VERSION = "v2"\n')
+        send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ver", "arguments": {}}})
+        call_v2, extra_v2 = recv_until_id(3)
+        assert call_v2["result"]["version"] == "v2"
+        methods = [m.get("method") for m in extra_v2]
+        assert "notifications/tools/list_changed" in methods
+        assert "notifications/resources/list_changed" in methods
+        assert all(m.get("id") != "__nexus_supervisor_init__" for m in extra_v2)
+
+        # Introduce fatal boot error -> candidate fails, supervisor rolls back and keeps serving v2
+        _bump_file_with_new_mtime(version_file, 'raise RuntimeError("boom on boot")\n')
+        send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "ver", "arguments": {}}})
+        call_after_fail, extra_fail = recv_until_id(4)
+        assert call_after_fail["result"]["version"] == "v2"
+        assert all(m.get("method") != "notifications/tools/list_changed" for m in extra_fail)
+    finally:
+        close()
+
+
+def test_stdio_supervisor_recovers_from_unexpected_worker_crash(tmp_path: Path) -> None:
+    """When a worker dies mid-request, supervisor emits `-32603` immediately and respawns on the next call."""
+    watch_dir = tmp_path / "watched"
+    watch_dir.mkdir()
+    version_file = watch_dir / "version_mod.py"
+    _bump_file_with_new_mtime(version_file, 'VERSION = "v1"\n')
+    worker_script = tmp_path / "mock_worker.py"
+    _write_mock_mcp_worker(worker_script, version_file)
+
+    send, _recv_next, recv_until_id, close = _start_supervisor_pipes(worker_script, watch_dir)
+    try:
+        send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+        init_resp, _ = recv_until_id(1)
+        assert init_resp["result"]["serverInfo"]["version"] == "v1"
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        # Trigger mid-request crash; host must receive JSON-RPC -32603 instead of hanging forever
+        send({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ver", "arguments": {"crash": True}}})
+        crash_resp, _ = recv_until_id(2)
+        assert crash_resp["error"]["code"] == -32603
+
+        # Next request automatically respawns a healthy worker
+        send({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ver", "arguments": {}}})
+        recover_resp, _ = recv_until_id(3)
+        assert recover_resp["result"]["version"] == "v1"
+    finally:
+        close()
