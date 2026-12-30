@@ -832,3 +832,73 @@ def test_graph_traced_tool_node_uses_browser_task_timeout_budget(
     }
     graph.traced_tool_node(state)
     assert captured_timeout["value"] == 375.0
+
+
+def test_v194_epoch_ref_digest_and_stale_ref_fill_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Epoch-stamped refs (`f0_e1k9_5`) must surface in control digests and `stale_count` must mark `browser_fill` failed."""
+    from nexus.agent import browser_worker
+
+    sample_md = (
+        "## Navigation & Sidebar Controls\n"
+        "- [Inbox](https://messages.google.com/web) `[ref=f0_e1k9_1]`\n\n"
+        "`[Input (text): ref=f0_e1k9_5, placeholder=\"Text message\"]`\n"
+        "`[Button: Search jobs, ref=f0_e1k9_9]`\n"
+        "---\n## Active Menus & Popovers\n\n"
+        "- `[Button: AI Engineer, ref=f0_e1k9_12]`\n"
+    )
+    digest = browser_worker._extract_key_controls_digest(sample_md)
+    assert any("f0_e1k9_12" in item and "[Popover]" in item for item in digest)
+    assert any("f0_e1k9_5" in item for item in digest)
+    assert any("f0_e1k9_9" in item for item in digest)
+
+    monkeypatch.setattr(
+        browser_worker,
+        "fill_form",
+        lambda **_kw: {
+            "ok": True,
+            "data": {
+                "tab_id": 77,
+                "url": "https://messages.google.com/web/conversations/Cgi",
+                "filled_count": 0,
+                "blocked_count": 0,
+                "stale_count": 1,
+                "skipped_count": 0,
+                "not_found_count": 0,
+                "results": [
+                    {
+                        "ref": "f0_e1k9_5",
+                        "status": "stale_ref",
+                        "label": "Text message",
+                        "reason": "Tab URL changed",
+                    }
+                ],
+            },
+        },
+    )
+    state = browser_worker.BrowserRelayState(
+        task_id="t_stale",
+        goal="Draft text",
+        cache_key="cache://browser_task/t_stale",
+        allowed_tab_ids=[77],
+        allowed_domains=["messages.google.com"],
+    )
+    sandbox = browser_worker.BrowserTaskSandbox(allowed_tab_ids={77})
+    sandbox.allow_url_origin("https://messages.google.com/")
+    tools = {
+        t.name: t
+        for t in browser_worker._build_worker_tools(
+            sandbox,
+            state,
+            visual_mode="off",
+            conversation_id="conv-test",
+        )
+    }
+    tools["browser_fill"].invoke({"tab_id": 77, "fields": {"f0_e1k9_5": "Accord draft"}})
+    assert state.draft_fills[-1]["ok"] is False
+    assert "stale=1" in state.action_log[-1]
+    last_audit = state.consume_last_tool_audit()
+    assert last_audit is not None
+    assert last_audit["action_status"] == "stale_ref"
+    assert last_audit["ok"] is False

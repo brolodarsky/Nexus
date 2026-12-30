@@ -14,6 +14,8 @@ Security Boundary:
 """
 # asyncio: Standard Python asynchronous I/O library used for Future-based request/response correlation & fan-out
 import asyncio
+# asynccontextmanager: Builds async `with` blocks for ordered multi-tab lock acquisition/release
+from contextlib import asynccontextmanager
 # dataclass / field: Concise structured state container for per-profile WebSocket sessions
 from dataclasses import dataclass, field
 import time
@@ -118,6 +120,8 @@ class BrowserReadRequest(BaseModel):
     text_filter: Optional[str] = Field(default=None, description="Optional case-insensitive Markdown heading or text slice filter.")
     # Optional Chrome profile filter (case-insensitive exact or substring match on `profile_label` or `profile_id`)
     profile: Optional[str] = Field(default=None, description="Optional Chrome profile label or profile_id filter.")
+    # Optional conversation/agent caller ID enabling short co-operative tab leases across concurrent agents
+    caller_id: Optional[str] = Field(default=None, description="Optional conversation/agent caller ID for co-operative tab leasing.")
 
 
 # Schema describing the JSON payload accepted by `POST /api/browser/open`
@@ -139,6 +143,7 @@ class BrowserCloseRequest(BaseModel):
     # Guard flag protecting pinned tabs unless the caller explicitly opts in
     allow_pinned: bool = Field(default=False, description="Allow closing pinned Chrome tabs (default: False skips pinned tabs).")
     profile: Optional[str] = Field(default=None, description="Optional Chrome profile label or profile_id filter.")
+    caller_id: Optional[str] = Field(default=None, description="Optional conversation/agent caller ID for co-operative tab leasing.")
 
 
 # Schema describing the JSON payload accepted by `POST /api/browser/fill`
@@ -150,6 +155,7 @@ class BrowserFillRequest(BaseModel):
     submit_search: bool = Field(default=False, description="Opt-in safe client-side Enter trigger for idempotent search/filter inputs only (hard-blocks POST/un-methoded forms).")
     blur_after_fill: Optional[bool] = Field(default=None, description="Optional override controlling post-fill blur/focusout (True forces blur; False keeps autocomplete popups open).")
     profile: Optional[str] = Field(default=None, description="Optional Chrome profile label or profile_id filter.")
+    caller_id: Optional[str] = Field(default=None, description="Optional conversation/agent caller ID for co-operative tab leasing.")
 
 
 # ── Per-Profile Session & Multi-Session WebSocket RPC Manager ────────────────
@@ -196,6 +202,21 @@ class BrowserSession:
         return out
 
 
+# Default TTL (seconds) for a co-operative tab lease acquired after `read_tabs(..., include_refs=True)`.
+_DEFAULT_TAB_LEASE_TTL = 8.0
+_NON_LEASING_CALLER_IDS = frozenset({"", "nexus_primary", "mcp_session"})
+
+
+@dataclass
+class _TabLease:
+    """Short-lived co-operative ownership lease preventing sibling conversations from hijacking an active draft fill."""
+
+    owner_id: str
+    expires_at: float
+    # Event signalled immediately when the owner releases (e.g. finishes `fill_form`) or the lease is evicted
+    released: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 # Manages multiple simultaneous loopback WebSocket connections from distinct Chrome profile workers
 # and routes RPC calls by explicit `profile`, cached/refreshed `tab_id` ownership, or concurrent fan-out.
 class BrowserBridgeManager:
@@ -206,6 +227,115 @@ class BrowserBridgeManager:
         self._sessions: Dict[str, BrowserSession] = {}
         # Routing cache mapping Chrome `tab_id -> set[profile_id]` (a set detects duplicate IDs across profiles)
         self._tab_profile_map: Dict[int, Set[str]] = {}
+        # Per-(profile_id, tab_id) asyncio locks serializing in-flight RPCs on the same tab
+        self._tab_locks: Dict[Tuple[str, int], asyncio.Lock] = {}
+        # Per-(profile_id, tab_id) co-operative caller leases spanning `read(include_refs)` -> `fill`
+        self._tab_leases: Dict[Tuple[str, int], _TabLease] = {}
+        self._lease_ttl: float = _DEFAULT_TAB_LEASE_TTL
+
+    @staticmethod
+    def _normalize_caller_id(raw: Any) -> Optional[str]:
+        """Normalizes a caller ID, returning None for blank or generic non-leasing sentinel values."""
+        if not isinstance(raw, str):
+            return None
+        cleaned = raw.strip()
+        if not cleaned or cleaned in _NON_LEASING_CALLER_IDS:
+            return None
+        return cleaned
+
+    @staticmethod
+    def _is_interfering_read(params: Dict[str, Any]) -> bool:
+        """Returns True when a `read_tabs` call mutates refs/media tags, scrolls, navigates, or clicks."""
+        return bool(
+            params.get("include_refs")
+            or params.get("click_ref")
+            or params.get("hover_ref")
+            or params.get("navigate_url")
+            or params.get("scroll_direction")
+            or int(params.get("scroll_passes") or 0) > 0
+            or params.get("save_media")
+        )
+
+    def _clear_tab_concurrency_state(self, profile_id: str, tab_id: int) -> None:
+        """Releases any lease and prunes idle unlocked `asyncio.Lock` for `(profile_id, tab_id)`."""
+        key = (profile_id, tab_id)
+        lease = self._tab_leases.pop(key, None)
+        if lease is not None:
+            lease.released.set()
+        lock = self._tab_locks.get(key)
+        if lock is not None and not lock.locked():
+            self._tab_locks.pop(key, None)
+
+    async def _await_foreign_lease(self, profile_id: str, tab_id: int, caller_id: Optional[str]) -> None:
+        """Waits until any active lease on `(profile_id, tab_id)` owned by a different caller releases or expires."""
+        key = (profile_id, tab_id)
+        while True:
+            lease = self._tab_leases.get(key)
+            if lease is None:
+                return
+            if caller_id is not None and lease.owner_id == caller_id:
+                return
+            remaining = lease.expires_at - time.monotonic()
+            if remaining <= 0:
+                if self._tab_leases.get(key) is lease:
+                    self._tab_leases.pop(key, None)
+                lease.released.set()
+                return
+            try:
+                await asyncio.wait_for(lease.released.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                if self._tab_leases.get(key) is lease:
+                    self._tab_leases.pop(key, None)
+                lease.released.set()
+                return
+
+    async def _await_profile_foreign_leases(self, profile_id: str, caller_id: Optional[str]) -> None:
+        """Waits for any active foreign leases across `profile_id` when an interfering read omits explicit `tab_ids`."""
+        foreign_tids = sorted(
+            tid
+            for (pid, tid), lease in list(self._tab_leases.items())
+            if pid == profile_id and (caller_id is None or lease.owner_id != caller_id)
+        )
+        for tid in foreign_tids:
+            await self._await_foreign_lease(profile_id, tid, caller_id)
+
+    def _acquire_tab_lease(self, profile_id: str, tab_id: int, caller_id: Optional[str]) -> None:
+        """Acquires or refreshes a short co-operative lease on `(profile_id, tab_id)` for `caller_id`."""
+        if not caller_id or self._lease_ttl <= 0:
+            return
+        key = (profile_id, tab_id)
+        prior = self._tab_leases.pop(key, None)
+        if prior is not None and (prior.owner_id != caller_id or prior.expires_at <= time.monotonic()):
+            prior.released.set()
+        self._tab_leases[key] = _TabLease(
+            owner_id=caller_id,
+            expires_at=time.monotonic() + self._lease_ttl,
+        )
+
+    def _release_tab_lease(self, profile_id: str, tab_id: int, caller_id: Optional[str] = None) -> None:
+        """Releases the lease on `(profile_id, tab_id)` (when owned by `caller_id` or forced), waking waiters immediately."""
+        key = (profile_id, tab_id)
+        lease = self._tab_leases.get(key)
+        if lease is None:
+            return
+        if caller_id is None or lease.owner_id == caller_id:
+            self._tab_leases.pop(key, None)
+            lease.released.set()
+
+    @asynccontextmanager
+    async def _acquire_sorted_tab_locks(self, profile_id: str, tab_ids: List[int]):
+        """Acquires per-tab `asyncio.Lock` instances in ascending `tab_id` order (deadlock-free) and releases in reverse."""
+        ordered_ids = sorted({int(tid) for tid in tab_ids if isinstance(tid, int) and not isinstance(tid, bool) and tid > 0})
+        acquired: List[asyncio.Lock] = []
+        try:
+            for tid in ordered_ids:
+                lock = self._tab_locks.setdefault((profile_id, tid), asyncio.Lock())
+                await lock.acquire()
+                acquired.append(lock)
+            yield
+        finally:
+            for lock in reversed(acquired):
+                lock.release()
 
     @property
     def is_connected(self) -> bool:
@@ -305,7 +435,7 @@ class BrowserBridgeManager:
         return substring
 
     def _remove_profile_from_tab_map(self, profile_id: str) -> None:
-        """Removes a disconnected or superseded `profile_id` from all cached `tab_id` ownership sets."""
+        """Removes a disconnected or superseded `profile_id` from all cached `tab_id` ownership sets and concurrency state."""
         empty_tids: List[int] = []
         for tid, owners in self._tab_profile_map.items():
             owners.discard(profile_id)
@@ -313,6 +443,13 @@ class BrowserBridgeManager:
                 empty_tids.append(tid)
         for tid in empty_tids:
             self._tab_profile_map.pop(tid, None)
+        stale_keys = [
+            key
+            for key in (set(self._tab_leases.keys()) | set(self._tab_locks.keys()))
+            if key[0] == profile_id
+        ]
+        for pid, tid in stale_keys:
+            self._clear_tab_concurrency_state(pid, tid)
 
     def _update_tab_map(
         self,
@@ -338,6 +475,7 @@ class BrowserBridgeManager:
                 for tid, owners in self._tab_profile_map.items():
                     if tid not in returned_tids:
                         owners.discard(profile_id)
+                        self._clear_tab_concurrency_state(profile_id, tid)
                         if not owners:
                             empty_tids.append(tid)
                 for tid in empty_tids:
@@ -357,6 +495,7 @@ class BrowserBridgeManager:
                     and t.get("status") in ("closed", "not_found")
                 ):
                     tid = int(t["tab_id"])
+                    self._clear_tab_concurrency_state(profile_id, tid)
                     owners = self._tab_profile_map.get(tid)
                     if owners is not None:
                         owners.discard(profile_id)
@@ -538,6 +677,8 @@ class BrowserBridgeManager:
         session.pending_requests[request_id] = future
 
         clean_params = dict(params or {})
+        # Strip server-only co-operative lease provenance before emitting JSON RPC over Chrome WebSocket
+        clean_params.pop("caller_id", None)
         payload = {
             "request_id": request_id,
             "action": action,
@@ -762,10 +903,43 @@ class BrowserBridgeManager:
         """Routes `read_tabs` by explicit `profile`, per-`tab_id` ownership, or multi-profile filter fan-out."""
         raw_tab_ids = params.get("tab_ids")
         has_tab_ids = isinstance(raw_tab_ids, list) and len(raw_tab_ids) > 0
+        caller_id = self._normalize_caller_id(params.get("caller_id"))
+        interfering = self._is_interfering_read(params)
+
+        async def _read_on_session(sess: BrowserSession, sess_params: Dict[str, Any]) -> Dict[str, Any]:
+            tids = [
+                int(x)
+                for x in (sess_params.get("tab_ids") or [])
+                if isinstance(x, int) and not isinstance(x, bool)
+            ]
+            if interfering:
+                if tids:
+                    await asyncio.gather(
+                        *(self._await_foreign_lease(sess.profile_id, tid, caller_id) for tid in sorted(set(tids)))
+                    )
+                else:
+                    await self._await_profile_foreign_leases(sess.profile_id, caller_id)
+
+            if tids:
+                async with self._acquire_sorted_tab_locks(sess.profile_id, tids):
+                    data = await self._send_command_to_session(sess, "read_tabs", sess_params, timeout=timeout)
+            else:
+                data = await self._send_command_to_session(sess, "read_tabs", sess_params, timeout=timeout)
+
+            if sess_params.get("include_refs") and caller_id and isinstance(data, dict):
+                for tab in (data.get("tabs") or []):
+                    if (
+                        isinstance(tab, dict)
+                        and tab.get("ok")
+                        and isinstance(tab.get("tab_id"), int)
+                        and not isinstance(tab.get("tab_id"), bool)
+                    ):
+                        self._acquire_tab_lease(sess.profile_id, int(tab["tab_id"]), caller_id)
+            return data
 
         if profile and profile.strip():
             session = self._match_sessions(profile, require_single=True)[0]
-            data = await self._send_command_to_session(session, "read_tabs", params, timeout=timeout)
+            data = await _read_on_session(session, params)
             tagged_tabs = [self._stamp_profile_on_dict(t, session) for t in (data.get("tabs") or [])]
             out = dict(data)
             out["tabs"] = tagged_tabs
@@ -787,7 +961,7 @@ class BrowserBridgeManager:
         # Fast path: single connected profile skips extra `list_tabs` lookup
         if len(self._sessions) == 1:
             session = next(iter(self._sessions.values()))
-            data = await self._send_command_to_session(session, "read_tabs", params, timeout=timeout)
+            data = await _read_on_session(session, params)
             tagged_tabs = [self._stamp_profile_on_dict(t, session) for t in (data.get("tabs") or [])]
             out = dict(data)
             out["tabs"] = tagged_tabs
@@ -810,12 +984,7 @@ class BrowserBridgeManager:
             req_ids = [int(tid) for tid in raw_tab_ids]
             bucket_items, missing_ids = await self._group_tab_ids_by_owner(req_ids)
             coros = [
-                self._send_command_to_session(
-                    sess,
-                    "read_tabs",
-                    {**params, "tab_ids": tids},
-                    timeout=timeout,
-                )
+                _read_on_session(sess, {**params, "tab_ids": tids})
                 for sess, tids in bucket_items
             ]
             outcomes = await asyncio.gather(*coros, return_exceptions=True)
@@ -925,7 +1094,7 @@ class BrowserBridgeManager:
 
         sessions = list(self._sessions.values())
         outcomes = await asyncio.gather(
-            *(self._send_command_to_session(s, "read_tabs", params, timeout=timeout) for s in sessions),
+            *(_read_on_session(s, params) for s in sessions),
             return_exceptions=True,
         )
         merged_tabs = []
@@ -995,9 +1164,32 @@ class BrowserBridgeManager:
         profile: Optional[str],
     ) -> Dict[str, Any]:
         """Routes `close_tabs` strictly by `profile` or by per-`tab_id` ownership across profiles."""
+        caller_id = self._normalize_caller_id(params.get("caller_id"))
+
+        async def _close_on_session(sess: BrowserSession, sess_params: Dict[str, Any]) -> Dict[str, Any]:
+            tids = sorted(
+                {
+                    int(tid)
+                    for tid in (sess_params.get("tab_ids") or [])
+                    if isinstance(tid, int) and not isinstance(tid, bool)
+                }
+            )
+            if tids:
+                await asyncio.gather(
+                    *(self._await_foreign_lease(sess.profile_id, tid, caller_id) for tid in tids)
+                )
+                async with self._acquire_sorted_tab_locks(sess.profile_id, tids):
+                    data = await self._send_command_to_session(sess, "close_tabs", sess_params, timeout=timeout)
+            else:
+                data = await self._send_command_to_session(sess, "close_tabs", sess_params, timeout=timeout)
+            for item in (data.get("tabs") or []):
+                if isinstance(item, dict) and item.get("status") == "closed" and isinstance(item.get("tab_id"), int):
+                    self._release_tab_lease(sess.profile_id, int(item["tab_id"]))
+            return data
+
         if profile and profile.strip():
             session = self._match_sessions(profile, require_single=True)[0]
-            data = await self._send_command_to_session(session, "close_tabs", params, timeout=timeout)
+            data = await _close_on_session(session, params)
             tagged = [self._stamp_profile_on_dict(t, session) for t in (data.get("tabs") or [])]
             out = dict(data)
             out["tabs"] = tagged
@@ -1008,7 +1200,7 @@ class BrowserBridgeManager:
         self._require_connected()
         if len(self._sessions) == 1:
             session = next(iter(self._sessions.values()))
-            data = await self._send_command_to_session(session, "close_tabs", params, timeout=timeout)
+            data = await _close_on_session(session, params)
             tagged = [self._stamp_profile_on_dict(t, session) for t in (data.get("tabs") or [])]
             out = dict(data)
             out["tabs"] = tagged
@@ -1020,12 +1212,7 @@ class BrowserBridgeManager:
         bucket_items, missing_ids = await self._group_tab_ids_by_owner(req_ids)
         outcomes = await asyncio.gather(
             *(
-                self._send_command_to_session(
-                    sess,
-                    "close_tabs",
-                    {**params, "tab_ids": tids},
-                    timeout=timeout,
-                )
+                _close_on_session(sess, {**params, "tab_ids": tids})
                 for sess, tids in bucket_items
             ),
             return_exceptions=True,
@@ -1160,6 +1347,8 @@ class BrowserBridgeManager:
             return out
 
         if action == "fill_form":
+            caller_id = self._normalize_caller_id(clean_params.get("caller_id"))
+            raw_tid = clean_params.get("tab_id")
             if profile and profile.strip():
                 session = self._match_sessions(profile, require_single=True)[0]
             else:
@@ -1167,7 +1356,6 @@ class BrowserBridgeManager:
                 if len(self._sessions) == 1:
                     session = next(iter(self._sessions.values()))
                 else:
-                    raw_tid = clean_params.get("tab_id")
                     if raw_tid is None or isinstance(raw_tid, bool) or not isinstance(raw_tid, int):
                         raise HTTPException(status_code=400, detail="`tab_id` must be an integer.")
                     owners = await self._resolve_sessions_for_tab_ids([raw_tid])
@@ -1182,7 +1370,16 @@ class BrowserBridgeManager:
                             ),
                         )
                     session = owner
-            data = await self._send_command_to_session(session, "fill_form", clean_params, timeout=timeout)
+            if isinstance(raw_tid, int) and not isinstance(raw_tid, bool):
+                await self._await_foreign_lease(session.profile_id, raw_tid, caller_id)
+                try:
+                    async with self._acquire_sorted_tab_locks(session.profile_id, [raw_tid]):
+                        data = await self._send_command_to_session(session, "fill_form", clean_params, timeout=timeout)
+                finally:
+                    # Immediately wake any sibling conversation waiting on this caller's draft-fill lease
+                    self._release_tab_lease(session.profile_id, raw_tid, caller_id)
+            else:
+                data = await self._send_command_to_session(session, "fill_form", clean_params, timeout=timeout)
             out = dict(data)
             out["profile_id"] = session.profile_id
             out["profile_label"] = session.profile_label
@@ -1272,6 +1469,7 @@ async def read_browser_tabs_endpoint(req: BrowserReadRequest) -> Dict[str, Any]:
             "annotate_refs": req.annotate_refs,
             "selector": req.selector,
             "text_filter": req.text_filter,
+            "caller_id": req.caller_id,
         },
         timeout=40.0 if needs_extended_timeout else 25.0,
         profile=req.profile,
@@ -1303,6 +1501,7 @@ async def close_browser_tabs_endpoint(req: BrowserCloseRequest) -> Dict[str, Any
         params={
             "tab_ids": req.tab_ids,
             "allow_pinned": req.allow_pinned,
+            "caller_id": req.caller_id,
         },
         timeout=15.0,
         profile=req.profile,
@@ -1330,6 +1529,8 @@ async def fill_browser_form_endpoint(req: BrowserFillRequest) -> Dict[str, Any]:
         "fields": req.fields or {},
         "submit_search": req.submit_search,
     }
+    if req.caller_id:
+        params["caller_id"] = req.caller_id
     if req.blur_after_fill is not None:
         params["blur_after_fill"] = bool(req.blur_after_fill)
     if req.files:

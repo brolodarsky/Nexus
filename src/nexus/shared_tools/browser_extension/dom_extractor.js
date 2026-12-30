@@ -81,6 +81,37 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return (h >>> 0).toString(36).slice(0, 5);
   };
   const framePrefix = isSubframe ? `s${computeShortHash(currentUrl || "sub")}` : "f0";
+  // 2-char base36 URL fingerprint combined with a monotonically increasing per-frame epoch
+  // prevents positional ref collisions across concurrent reads or SPA route switches (even on reloads).
+  const computeUrlTag = (urlStr) => computeShortHash(urlStr || "blank").padEnd(2, "0").slice(0, 2);
+  const prevWinEpoch = Number((typeof window !== "undefined" && window && window.__nexusRefEpoch) || 0);
+  const docElForEpoch = document && document.documentElement ? document.documentElement : null;
+  const prevDocEpoch = Number(
+    (docElForEpoch && docElForEpoch.getAttribute && docElForEpoch.getAttribute("data-nexus-ref-epoch")) ||
+      (document && document.__nexusRefState && document.__nexusRefState.epoch) ||
+      0
+  );
+  const currentRefEpoch = stampRefs ? Math.max(prevWinEpoch, prevDocEpoch) + 1 : 0;
+  const currentUrlTag = computeUrlTag(currentUrl);
+  if (stampRefs) {
+    if (typeof window !== "undefined" && window) {
+      window.__nexusRefEpoch = currentRefEpoch;
+    }
+    if (document) {
+      document.__nexusRefState = {
+        epoch: currentRefEpoch,
+        urlTag: currentUrlTag,
+        url: currentUrl,
+        prefix: framePrefix,
+      };
+    }
+    if (docElForEpoch && typeof docElForEpoch.setAttribute === "function") {
+      docElForEpoch.setAttribute("data-nexus-ref-epoch", String(currentRefEpoch));
+      docElForEpoch.setAttribute("data-nexus-ref-url-tag", currentUrlTag);
+      docElForEpoch.setAttribute("data-nexus-ref-url", currentUrl);
+      docElForEpoch.setAttribute("data-nexus-ref-prefix", framePrefix);
+    }
+  }
   let refCounter = 0;
   let mediaCounter = 0;
   // Cap icon-only fallback refs per frame so decorative icon grids never flood tool output or SoM badges
@@ -194,13 +225,14 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return null;
   };
 
-  // Clear stale `data-nexus-ref` and `data-nexus-media-id` stamps across light DOM and open Shadow DOM
+  // Clear stale `data-nexus-ref` (+ URL pin) and `data-nexus-media-id` stamps across light DOM and open Shadow DOM
   try {
     if (stampRefs) {
       const priorStamped = querySelectorAllDeep("[data-nexus-ref]", document);
       for (const node of priorStamped) {
         if (node && typeof node.removeAttribute === "function") {
           node.removeAttribute("data-nexus-ref");
+          node.removeAttribute("data-nexus-ref-url");
         }
       }
     }
@@ -1220,15 +1252,16 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return { kind: "Clickable", stateSuffix: getControlStateSuffix(el, tag), allowEmptyIcon: false };
   };
 
-  // Assigns (or reuses if visited in both main and modal walks) a transient `data-nexus-ref` handle
+  // Assigns (or reuses if visited in both main and modal walks) an epoch- and URL-pinned `data-nexus-ref` handle
   const assignFormRef = (el) => {
     if (!stampRefs || !el) return "";
     const existingRef = typeof el.getAttribute === "function" ? el.getAttribute("data-nexus-ref") : null;
     if (existingRef) return existingRef;
     refCounter += 1;
-    const refId = `${framePrefix}_${refCounter}`;
+    const refId = `${framePrefix}_e${currentRefEpoch}${currentUrlTag}_${refCounter}`;
     if (typeof el.setAttribute === "function") {
       el.setAttribute("data-nexus-ref", refId);
+      el.setAttribute("data-nexus-ref-url", currentUrl);
     }
     return refId;
   };
@@ -1251,6 +1284,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         truncated: false,
         is_subframe: true,
         has_form_controls: false,
+        ref_epoch: null,
       };
     }
     if (typeof window.innerWidth === "number" && (window.innerWidth < 120 || window.innerHeight < 80)) {
@@ -1262,6 +1296,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         truncated: false,
         is_subframe: true,
         has_form_controls: false,
+        ref_epoch: null,
       };
     }
   }
@@ -4333,6 +4368,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     is_subframe: isSubframe,
     has_form_controls: hasFormControls,
     include_refs: stampRefs,
+    ref_epoch: stampRefs ? currentRefEpoch : null,
     viewport: computeViewportMetrics(),
     form_stats: {
       total: visibleControls.length,

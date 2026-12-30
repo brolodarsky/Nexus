@@ -46,6 +46,7 @@ const {
   handleListTabs,
   handleCloseTabs,
   handleReadTabs,
+  withTabExecutionLock,
 } = require(bgPath);
 
 // Bind imported functions for tests below
@@ -1029,14 +1030,17 @@ runCloseTabsTests()
     }
 
     // ── Test 19: clickElementByRefInFrame (allow Load More, block Send/Delete) & scrollTabViewportInFrame ──
+    global.window.location.href = "https://messages.google.com/web/conversations/CghGd93jDh0tWhIBMg";
     global.document = attachDocumentHelpers(msgRoot, "Google Messages", msgBody);
+    evalFunc(20000, true);
+    const loadRef19 = loadMoreBtn.getAttribute("data-nexus-ref");
     const sendBlockedBtn = msgMain.appendChild(
       new MockNode("button", { type: "button", "data-nexus-ref": "f0_send_blocked" }, "Send")
     );
     const delBlockedBtn = msgMain.appendChild(
       new MockNode("button", { type: "button", "data-nexus-ref": "f0_del_blocked" }, "Delete conversation")
     );
-    const okClick = evalClick(loadRef);
+    const okClick = evalClick(loadRef19);
     if (!okClick || okClick.status !== "clicked" || !loadMoreBtn._dispatchedEvents.includes("click")) {
       throw new Error(`Test 19 expected Load More click to succeed: ${JSON.stringify(okClick)}`);
     }
@@ -1225,7 +1229,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.9.3" || BRIDGE_VERSION !== "1.9.3" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.9.4" || BRIDGE_VERSION !== "1.9.4" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3837,9 +3841,9 @@ runCloseTabsTests()
 
     // ── Test 35: Browser Bridge v1.9.0 — Hidden file inputs, DataTransfer attachment, two-tier allowSave & LinkedIn SDUI ──
     {
-      // 35a. Extension version bumped to 1.9.3
-      if (BRIDGE_VERSION !== "1.9.3") {
-        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.3', got '${BRIDGE_VERSION}'`);
+      // 35a. Extension version bumped to 1.9.4
+      if (BRIDGE_VERSION !== "1.9.4") {
+        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.4', got '${BRIDGE_VERSION}'`);
       }
 
       // 35b. Hidden <input type="file"> inside visible wrapper is stamped; hidden wrapper stays excluded
@@ -3924,8 +3928,10 @@ runCloseTabsTests()
       }
 
       // 35d. fillFormFieldsInFrame blocks string fields on file inputs, attaches options.files on direct & browse wrapper refs
-      const strBlock = evalFillFunc({ [fileRef]: "C:/Users/Willi/Downloads/resume.pdf" });
-      if (strBlock[fileRef].status !== "blocked" || !strBlock[fileRef].reason.includes("files")) {
+      const freshFileRef = visFileInput.getAttribute("data-nexus-ref");
+      const freshBrowseRef = browseBtn.getAttribute("data-nexus-ref");
+      const strBlock = evalFillFunc({ [freshFileRef]: "C:/Users/Willi/Downloads/resume.pdf" });
+      if (strBlock[freshFileRef].status !== "blocked" || !strBlock[freshFileRef].reason.includes("files")) {
         throw new Error(`Test 35d string fill on file input must stay blocked: ${JSON.stringify(strBlock)}`);
       }
       const pdfB64 = Buffer.from("%PDF-1.4\n%test\n").toString("base64");
@@ -3935,20 +3941,20 @@ runCloseTabsTests()
         data_base64: pdfB64,
         size_bytes: 15,
       };
-      const fileFillDirect = evalFillFunc({}, { files: { [fileRef]: filePayload } });
+      const fileFillDirect = evalFillFunc({}, { files: { [freshFileRef]: filePayload } });
       if (
-        fileFillDirect[fileRef].status !== "filled" ||
-        fileFillDirect[fileRef].fill_method !== "file_datatransfer" ||
+        fileFillDirect[freshFileRef].status !== "filled" ||
+        fileFillDirect[freshFileRef].fill_method !== "file_datatransfer" ||
         !visFileInput.files ||
         visFileInput.files.length !== 1
       ) {
         throw new Error(`Test 35d direct file DataTransfer fill failed: ${JSON.stringify(fileFillDirect)}`);
       }
-      if (!browseRef) throw new Error("Test 35d browse button ref missing");
-      const fileFillBrowse = evalFillFunc({}, { files: { [browseRef]: filePayload } });
+      if (!freshBrowseRef) throw new Error("Test 35d browse button ref missing");
+      const fileFillBrowse = evalFillFunc({}, { files: { [freshBrowseRef]: filePayload } });
       if (
-        fileFillBrowse[browseRef].status !== "filled" ||
-        fileFillBrowse[browseRef].fill_method !== "file_datatransfer"
+        fileFillBrowse[freshBrowseRef].status !== "filled" ||
+        fileFillBrowse[freshBrowseRef].fill_method !== "file_datatransfer"
       ) {
         throw new Error(`Test 35d browse-wrapper file fill failed: ${JSON.stringify(fileFillBrowse)}`);
       }
@@ -4480,6 +4486,168 @@ runCloseTabsTests()
       }
 
       global.document = origDoc38;
+    }
+
+    // ── Test 39: v1.9.4 Epoch-pinned [ref] CAS (STALE_REF), URL pinning, VM self-containment & per-tab mutex ──
+    {
+      const origDoc39 = global.document;
+      const origEpoch39 = global.window.__nexusRefEpoch;
+
+      // 39a. Dad vs. Mom Google Messages race: Read 1 stamps Dad's compose box at epoch e1;
+      // Read 2 switches to Rob and re-indexes at epoch e2, placing Rob's compose box at the same positional index.
+      delete global.window.__nexusRefEpoch;
+      const dadUrl = "https://messages.google.com/web/conversations/CggYbdEJ5DYOEhICMTI";
+      const robUrl = "https://messages.google.com/web/conversations/CgiLXr6jHiqEcxICMTU";
+
+      const mRoot = new MockNode("html");
+      const mBody = mRoot.appendChild(new MockNode("body"));
+      const mMain = mBody.appendChild(new MockNode("main"));
+      const composeBox = mMain.appendChild(
+        new MockNode("div", { contenteditable: "true", "aria-label": "Text message" })
+      );
+      const actionBtn = mMain.appendChild(new MockNode("button", { type: "button" }, "Details"));
+      global.document = attachDocumentHelpers(mRoot, "Google Messages", mBody);
+      global.window.location.href = dadUrl;
+
+      const r1 = evalFunc(15000, true);
+      const dadComposeRef = composeBox.getAttribute("data-nexus-ref");
+      const dadBtnRef = actionBtn.getAttribute("data-nexus-ref");
+      if (!dadComposeRef || !/^f0_e1[a-z0-9]{2}_\d+$/.test(dadComposeRef)) {
+        throw new Error(`Test 39a expected epoch-pinned ref f0_e1<tag>_<n>, got '${dadComposeRef}'`);
+      }
+      if (r1.ref_epoch !== 1 || composeBox.getAttribute("data-nexus-ref-url") !== dadUrl) {
+        throw new Error(`Test 39a expected ref_epoch=1 and stamped URL, got epoch=${r1.ref_epoch}`);
+      }
+
+      // Simulate Agent B navigating to Rob's thread and re-indexing the same DOM node
+      global.window.location.href = robUrl;
+      const r2 = evalFunc(15000, true);
+      const robComposeRef = composeBox.getAttribute("data-nexus-ref");
+      if (r2.ref_epoch !== 2 || !/^f0_e2[a-z0-9]{2}_\d+$/.test(robComposeRef) || robComposeRef === dadComposeRef) {
+        throw new Error(`Test 39a expected epoch=2 distinct ref, got epoch=${r2.ref_epoch} ref=${robComposeRef}`);
+      }
+
+      // Agent A tries filling/clicking/hovering with Read 1's stale ref -> MUST fail closed with stale_ref
+      const staleFill = evalFillFunc({ [dadComposeRef]: "Accord B12 draft for Dad" });
+      if (!staleFill[dadComposeRef] || staleFill[dadComposeRef].status !== "stale_ref") {
+        throw new Error(`Test 39a fill must reject stale ref: ${JSON.stringify(staleFill)}`);
+      }
+      if (composeBox.textContent !== "") {
+        throw new Error("Test 39a stale fill MUST NOT mutate composeBox");
+      }
+      const staleClick = evalClick(dadBtnRef);
+      if (!staleClick.found || staleClick.status !== "stale_ref") {
+        throw new Error(`Test 39a click must return found:true status:stale_ref, got ${JSON.stringify(staleClick)}`);
+      }
+      const staleHover = evalHover(dadBtnRef);
+      if (!staleHover.found || staleHover.status !== "stale_ref") {
+        throw new Error(`Test 39a hover must return found:true status:stale_ref, got ${JSON.stringify(staleHover)}`);
+      }
+
+      // 39b. SPA URL mutation WITHOUT re-stamping (Angular reuses stamped node on another conversation)
+      global.window.location.href = "https://messages.google.com/web/conversations/EgIzNQ";
+      const urlMismatchFill = evalFillFunc(
+        { [robComposeRef]: "Should not type on group chat" },
+        { files: { [robComposeRef]: { filename: "x.pdf", mime_type: "application/pdf", data_base64: "JVBERi0=", size_bytes: 5 } } }
+      );
+      if (!urlMismatchFill[robComposeRef] || urlMismatchFill[robComposeRef].status !== "stale_ref") {
+        throw new Error(`Test 39b URL-mismatch fill must return stale_ref: ${JSON.stringify(urlMismatchFill)}`);
+      }
+      const urlMismatchClick = evalClick(actionBtn.getAttribute("data-nexus-ref"));
+      if (urlMismatchClick.status !== "stale_ref") {
+        throw new Error(`Test 39b URL-mismatch click must return stale_ref: ${JSON.stringify(urlMismatchClick)}`);
+      }
+      const urlMismatchHover = evalHover(actionBtn.getAttribute("data-nexus-ref"));
+      if (urlMismatchHover.status !== "stale_ref") {
+        throw new Error(`Test 39b URL-mismatch hover must return stale_ref: ${JSON.stringify(urlMismatchHover)}`);
+      }
+
+      // 39c. In-batch URL query update by field 1's input listener must NOT falsely stale field 2
+      delete global.window.__nexusRefEpoch;
+      const bRoot = new MockNode("html");
+      const bBody = bRoot.appendChild(new MockNode("body"));
+      const bForm = bBody.appendChild(new MockNode("form", { method: "get" }));
+      const bIn1 = bForm.appendChild(new MockNode("input", { type: "text", name: "q" }));
+      const bIn2 = bForm.appendChild(new MockNode("input", { type: "text", name: "loc" }));
+      global.document = attachDocumentHelpers(bRoot, "Batch URL Test", bBody);
+      global.window.location.href = "https://jobs.example.com/search";
+      evalFunc(10000, true);
+      const bRef1 = bIn1.getAttribute("data-nexus-ref");
+      const bRef2 = bIn2.getAttribute("data-nexus-ref");
+      const origDispatch = bIn1.dispatchEvent.bind(bIn1);
+      bIn1.dispatchEvent = (evt) => {
+        if (evt && evt.type === "input") {
+          global.window.location.href = "https://jobs.example.com/search?q=engineer";
+        }
+        return origDispatch(evt);
+      };
+      const batchRes = evalFillFunc({ [bRef1]: "engineer", [bRef2]: "NYC" });
+      if (batchRes[bRef1].status !== "filled" || batchRes[bRef2].status !== "filled") {
+        throw new Error(`Test 39c in-batch URL change must not stale field 2: ${JSON.stringify(batchRes)}`);
+      }
+
+      // 39d. Isolated VM .toString() serialization check (zero outer-closure leaks)
+      const vmDoc39 = attachDocumentHelpers(mRoot, "VM Test", mBody);
+      vmDoc39.__nexusRefState = { epoch: 2, urlTag: "zz", url: robUrl, prefix: "f0" };
+      const vmCtx39 = vm.createContext({
+        window: { location: { href: robUrl }, self: null, top: null, __nexusRefEpoch: 2 },
+        document: vmDoc39,
+        Node: { ELEMENT_NODE: 1 },
+        Event: class { constructor(t, i) { this.type = t; Object.assign(this, i); } },
+      });
+      vmCtx39.window.self = vmCtx39.window;
+      vmCtx39.window.top = vmCtx39.window;
+      const vmFill = vm.runInContext(
+        `(${evalFillFunc.toString()})(${JSON.stringify({ [dadComposeRef]: "stale" })})`,
+        vmCtx39
+      );
+      const vmClick = vm.runInContext(
+        `(${evalClick.toString()})(${JSON.stringify(dadBtnRef)})`,
+        vmCtx39
+      );
+      const vmHover = vm.runInContext(
+        `(${evalHover.toString()})(${JSON.stringify(dadBtnRef)})`,
+        vmCtx39
+      );
+      if (
+        vmFill[dadComposeRef].status !== "stale_ref" ||
+        vmClick.status !== "stale_ref" ||
+        vmHover.status !== "stale_ref"
+      ) {
+        throw new Error(`Test 39d VM stale checks failed: ${JSON.stringify({ vmFill, vmClick, vmHover })}`);
+      }
+
+      // 39e. withTabExecutionLock serializes identical tab_id FIFO while allowing distinct tab_ids concurrently
+      const events39 = [];
+      let concurrentOtherStarted = false;
+      await Promise.all([
+        withTabExecutionLock(101, async () => {
+          events39.push("101-a-start");
+          await new Promise((r) => setTimeout(r, 40));
+          events39.push("101-a-end");
+        }),
+        withTabExecutionLock(101, async () => {
+          events39.push("101-b-start");
+          events39.push("101-b-end");
+        }),
+        withTabExecutionLock(202, async () => {
+          events39.push("202-start");
+          concurrentOtherStarted = events39.includes("101-a-start") && !events39.includes("101-a-end");
+          events39.push("202-end");
+        }),
+      ]);
+      const idxAEnd = events39.indexOf("101-a-end");
+      const idxBStart = events39.indexOf("101-b-start");
+      if (idxAEnd === -1 || idxBStart === -1 || idxBStart < idxAEnd) {
+        throw new Error(`Test 39e same tab_id did not serialize FIFO: ${JSON.stringify(events39)}`);
+      }
+      if (!concurrentOtherStarted) {
+        throw new Error(`Test 39e distinct tab_id was unnecessarily blocked: ${JSON.stringify(events39)}`);
+      }
+
+      if (origEpoch39 === undefined) delete global.window.__nexusRefEpoch;
+      else global.window.__nexusRefEpoch = origEpoch39;
+      global.document = origDoc39;
     }
 
     global.window.location.href = origHref;

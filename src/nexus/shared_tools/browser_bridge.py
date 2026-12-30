@@ -41,7 +41,7 @@ FASTAPI_BASE_URL = "http://127.0.0.1:8000/api/browser"
 CLI_WS_HOST = "127.0.0.1"
 CLI_WS_PORT = 8765
 API_WS_PORT = 8000
-EXPECTED_BRIDGE_VERSION = "1.9.3"
+EXPECTED_BRIDGE_VERSION = "1.9.4"
 # Default per-tab Markdown budget (35K chars captures full job-board feeds like HiringCafe in 1 pass without adding cost on short pages)
 DEFAULT_MAX_TAB_CHARS = 35000
 MAX_OPEN_TABS = 10
@@ -751,6 +751,23 @@ async def _execute_via_ephemeral_ws(
 
 # ── Dual-Mode Transport Dispatcher (FastAPI Relay -> Ephemeral WS Fallback) ──
 
+# Generic sentinel conversation IDs that must not claim exclusive co-operative tab leases.
+_NON_LEASING_CALLER_IDS = frozenset({"", "nexus_primary", "mcp_session"})
+
+
+def _resolve_browser_caller_id() -> Optional[str]:
+    """Resolves the active conversation/agent caller ID for co-operative FastAPI tab leasing."""
+    try:
+        from nexus.core.conversation_cache import get_active_conversation_id
+
+        resolved = str(get_active_conversation_id() or "").strip()
+        if resolved and resolved not in _NON_LEASING_CALLER_IDS:
+            return resolved
+    except Exception:
+        pass
+    return None
+
+
 def _dispatch_browser_command(
     action: str,
     params: Optional[Dict[str, Any]] = None,
@@ -772,6 +789,10 @@ def _dispatch_browser_command(
     clean_profile = profile.strip() if isinstance(profile, str) and profile.strip() else None
     if clean_profile is not None:
         clean_params["profile"] = clean_profile
+    if action in ("read_tabs", "fill_form", "close_tabs") and "caller_id" not in clean_params:
+        caller_id = _resolve_browser_caller_id()
+        if caller_id is not None:
+            clean_params["caller_id"] = caller_id
 
     # Phase 1a: Probe FastAPI `/api/browser/status` to detect whether `start.ps1` has a live socket.
     # Separated from the RPC call below so a connected-FastAPI timeout never gets masked as
@@ -847,7 +868,7 @@ def _dispatch_browser_command(
     return _run_coro_sync(
         _execute_via_ephemeral_ws(
             action=action,
-            params={k: v for k, v in clean_params.items() if k != "profile"},
+            params={k: v for k, v in clean_params.items() if k not in ("profile", "caller_id")},
             connect_timeout=4.5,
             response_timeout=timeout,
             profile=clean_profile,

@@ -379,8 +379,8 @@ def build_fill_form_audit(
             continue
         ref = str(entry.get("ref") or "")
         status = str(entry.get("status") or "unknown")
-        # CRITICAL PRIVACY INVARIANT: never persist values attempted on blocked/sensitive controls
-        if status == "blocked":
+        # CRITICAL PRIVACY INVARIANT: never persist values attempted on blocked/sensitive or stale-tab controls
+        if status in ("blocked", "stale_ref"):
             value_preview = REDACTED_BLOCKED_VALUE
         else:
             raw_val = entry.get("new_value")
@@ -403,22 +403,27 @@ def build_fill_form_audit(
         )
 
     blocked_count = int(data.get("blocked_count") or 0)
+    stale_count = int(data.get("stale_count") or 0)
     filled_count = int(data.get("filled_count") or 0)
     skipped_count = int(data.get("skipped_count") or 0)
     not_found_count = int(data.get("not_found_count") or 0)
     effective_ok = bool(ok) and not (
-        filled_count == 0 and (blocked_count > 0 or not_found_count > 0 or skipped_count > 0)
+        filled_count == 0 and (blocked_count > 0 or stale_count > 0 or not_found_count > 0 or skipped_count > 0)
     )
     action_status = (
         "blocked"
         if (filled_count == 0 and blocked_count > 0)
-        else ("ok" if effective_ok else "error")
+        else (
+            "stale_ref"
+            if (filled_count == 0 and stale_count > 0)
+            else ("ok" if effective_ok else "error")
+        )
     )
 
     reason_text: Optional[str] = None if ok else _truncate(res.get("error") or "", 200)
     if not reason_text and not effective_ok:
         first_fail = next(
-            (o for o in fill_outcomes if o.get("status") in ("blocked", "not_found", "skipped")),
+            (o for o in fill_outcomes if o.get("status") in ("blocked", "stale_ref", "not_found", "skipped")),
             None,
         )
         if first_fail:
@@ -426,7 +431,7 @@ def build_fill_form_audit(
             why = first_fail.get("reason") or first_fail.get("status")
             reason_text = _truncate(f"{first_fail['ref']}{lbl}: {why}", 220)
 
-    return {
+    payload: Dict[str, Any] = {
         "schema_version": BROWSER_AUDIT_SCHEMA_VERSION,
         "source": source,
         "action_kind": "fill_form",
@@ -437,6 +442,7 @@ def build_fill_form_audit(
         "url": str(data.get("url") or (verify_tab or {}).get("url") or ""),
         "title": _truncate(data.get("title") or (verify_tab or {}).get("title") or "", 120),
         "target_label": f"{filled_count} filled, {blocked_count} blocked"
+        + (f", {stale_count} stale" if stale_count else "")
         + (" (+search)" if submit_search else ""),
         "reason": reason_text,
         "filled_count": filled_count,
@@ -456,6 +462,9 @@ def build_fill_form_audit(
         "max_relays": max_relays,
         "step_in_leg": step_in_leg,
     }
+    if stale_count > 0:
+        payload["stale_count"] = stale_count
+    return payload
 
 
 def build_open_tabs_audit(

@@ -698,7 +698,7 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
     """Verify v1.4.3 `navigate_url`/`scroll_direction` validation, `save_media` disk staging, and cache state deltas."""
     import base64
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.3"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.4"
 
     # Local parameter validation rejects unsafe navigate_url, invalid scroll_direction, and out-of-range scroll_passes
     bad_nav = browser_bridge.read_tabs(tab_ids=[1], navigate_url="javascript:alert(1)")
@@ -1960,7 +1960,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import shared
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.3"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.4"
 
     # 1. PDF staging writes `.pdf` under BROWSER_MEDIA_DIR and rejects oversized blobs
     media_root = tmp_path / "browser_media"
@@ -2061,24 +2061,24 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
 
 
 def test_v180_version_sync_and_hydration_outcome_compat() -> None:
-    """Verify v1.9.3 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
+    """Verify v1.9.4 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
     import re
     from pathlib import Path
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.3"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.4"
     ext_dir = Path(browser_bridge.EXTENSION_DIR)
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.9.3"
+    assert manifest["version"] == "1.9.4"
     bg_src = (ext_dir / "background.js").read_text(encoding="utf-8")
     m_ver = re.search(r'const\s+BRIDGE_VERSION\s*=\s*"([^"]+)"', bg_src)
-    assert m_ver is not None and m_ver.group(1) == "1.9.3"
+    assert m_ver is not None and m_ver.group(1) == "1.9.4"
 
     # Formatter must tolerate optional `hydration_outcome` metadata cleanly without drift banners
     sample = {
         "ok": True,
-        "bridge_version": "1.9.3",
+        "bridge_version": "1.9.4",
         "data": {
-            "bridge_version": "1.9.3",
+            "bridge_version": "1.9.4",
             "requested_count": 1,
             "succeeded_count": 1,
             "tabs": [
@@ -2228,7 +2228,7 @@ def test_v190_allowlisted_file_upload_and_allow_save_plumbing(tmp_path, monkeypa
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import browser_audit
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.3"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.4"
 
     # Point PROJECT_ROOT and Path.home() to isolated temp dirs for safe allowlist testing
     fake_root = tmp_path / "proj"
@@ -2399,3 +2399,151 @@ def test_v192_focus_tab_and_blur_after_fill_forwarding(monkeypatch: pytest.Monke
     r_fill = client.post("/api/browser/fill", json={"tab_id": 12, "fields": {"f0_1": "Nexus"}, "blur_after_fill": False})
     assert r_fill.status_code == 200
     assert api_captured["params"]["blur_after_fill"] is False
+
+
+def test_v194_cooperative_tab_lease_and_stale_ref_formatting() -> None:
+    """Verify v1.9.4 co-operative tab leasing, TTL auto-expiry, and stale_ref formatting + audit redaction."""
+    import time
+    from unittest.mock import MagicMock
+    from nexus.shared_tools import browser_audit
+
+    async def _run_lease_checks() -> None:
+        mgr = browser_router.BrowserBridgeManager()
+        mgr._lease_ttl = 0.4
+        sess = browser_router.BrowserSession(
+            profile_id="prof-bill",
+            profile_label="Bill",
+            websocket=MagicMock(),
+            bridge_version="1.9.4",
+        )
+        mgr._sessions["prof-bill"] = sess
+        mgr._tab_profile_map[1690616318] = {"prof-bill"}
+
+        timeline = []
+
+        async def fake_send(s, action, params=None, timeout=15.0):
+            timeline.append((action, (params or {}).get("caller_id"), time.monotonic()))
+            await asyncio.sleep(0.01)
+            if action == "read_tabs":
+                return {
+                    "requested_count": 1,
+                    "succeeded_count": 1,
+                    "tabs": [{"tab_id": 1690616318, "ok": True, "url": "https://messages.google.com/web"}],
+                }
+            return {"tab_id": 1690616318, "filled_count": 1, "results": []}
+
+        mgr._send_command_to_session = fake_send  # type: ignore[method-assign]
+
+        # 1. Conversation A acquires a short lease via include_refs=True
+        await mgr.send_command(
+            "read_tabs",
+            {"tab_ids": [1690616318], "include_refs": True, "caller_id": "conv-dad"},
+        )
+        assert ("prof-bill", 1690616318) in mgr._tab_leases
+
+        # 2. Conversation B starts an interfering read on the same tab -> waits for conv-dad's lease
+        b_start = time.monotonic()
+        b_task = asyncio.create_task(
+            mgr.send_command(
+                "read_tabs",
+                {"tab_ids": [1690616318], "click_ref": "f0_e1aa_2", "include_refs": True, "caller_id": "conv-mom"},
+            )
+        )
+        await asyncio.sleep(0.04)
+        assert not b_task.done()
+
+        # 3. Conversation A fills (does NOT block on its own lease) and releases immediately, waking B before TTL
+        await mgr.send_command(
+            "fill_form",
+            {"tab_id": 1690616318, "fields": {"f0_e1aa_27": "draft"}, "caller_id": "conv-dad"},
+        )
+        await b_task
+        b_elapsed = time.monotonic() - b_start
+        assert b_elapsed < 0.30, f"Expected immediate wake on release, waited {b_elapsed:.3f}s"
+        assert [(a, c) for a, c, _ in timeline] == [
+            ("read_tabs", "conv-dad"),
+            ("fill_form", "conv-dad"),
+            ("read_tabs", "conv-mom"),
+        ]
+
+        # 4. TTL auto-expiry when owner never calls fill_form
+        mgr._tab_leases.clear()
+        mgr._acquire_tab_lease("prof-bill", 1690616318, "conv-dad")
+        t0 = time.monotonic()
+        await mgr._await_foreign_lease("prof-bill", 1690616318, "conv-mom")
+        assert 0.30 <= (time.monotonic() - t0) <= 0.85
+
+        # 5. Profile disconnect cleans up leases & idle locks
+        mgr._acquire_tab_lease("prof-bill", 1690616318, "conv-dad")
+        mgr._tab_locks[("prof-bill", 1690616318)] = asyncio.Lock()
+        mgr._remove_profile_from_tab_map("prof-bill")
+        assert not mgr._tab_leases
+        assert not mgr._tab_locks
+
+    asyncio.run(_run_lease_checks())
+
+    # 6. Verify formatter & privacy redaction for stale_ref
+    stale_fill_res = {
+        "ok": True,
+        "bridge_version": "1.9.4",
+        "data": {
+            "bridge_version": "1.9.4",
+            "tab_id": 1690616318,
+            "title": "Google Messages",
+            "url": "https://messages.google.com/web/conversations/CgiLXr6jHiqEcxICMTU",
+            "filled_count": 0,
+            "blocked_count": 0,
+            "stale_count": 1,
+            "skipped_count": 0,
+            "not_found_count": 0,
+            "results": [
+                {
+                    "ref": "f0_e1aa_27",
+                    "status": "stale_ref",
+                    "tag": "DIV",
+                    "label": "Text message",
+                    "reason": "Tab URL changed after ref was stamped.",
+                }
+            ],
+        },
+    }
+    fill_md = browser_bridge.format_fill_form_as_markdown(stale_fill_res)
+    assert "1 stale" in fill_md
+    assert "STALE REF" in fill_md
+    assert "f0_e1aa_27" in fill_md
+
+    audit = browser_audit.build_fill_form_audit(
+        stale_fill_res,
+        source="direct_tool",
+        requested_fields={"f0_e1aa_27": "PRIVATE DRAFT FOR DAD"},
+    )
+    assert audit["ok"] is False
+    assert audit["action_status"] == "stale_ref"
+    assert audit["stale_count"] == 1
+    assert audit["fill_outcomes"][0]["value_preview"] == browser_audit.REDACTED_BLOCKED_VALUE
+    assert "PRIVATE DRAFT FOR DAD" not in json.dumps(audit)
+
+    stale_read_res = {
+        "ok": True,
+        "bridge_version": "1.9.4",
+        "data": {
+            "bridge_version": "1.9.4",
+            "requested_count": 1,
+            "succeeded_count": 1,
+            "tabs": [
+                {
+                    "tab_id": 1690616318,
+                    "title": "Google Messages",
+                    "url": "https://messages.google.com/web/conversations/CgiLXr6jHiqEcxICMTU",
+                    "ok": True,
+                    "char_count": 100,
+                    "markdown": "Thread",
+                    "click_outcome": {"ref": "f0_e1aa_3", "status": "stale_ref", "reason": "Re-indexed"},
+                    "hover_outcome": {"ref": "f0_e1aa_4", "status": "stale_ref", "reason": "URL changed"},
+                }
+            ],
+        },
+    }
+    read_md = browser_bridge.format_tab_reads_as_markdown(stale_read_res)
+    assert "**Click Action:** 🔄 **STALE REF** `f0_e1aa_3`" in read_md
+    assert "**Hover Action:** 🔄 **STALE REF** `f0_e1aa_4`" in read_md

@@ -129,7 +129,12 @@ _KNOWN_SAFE_ATS_DOMAINS = frozenset(
     }
 )
 _PRIORITY_ACTION_LABEL_RE = re.compile(r"\b(?:search|filter|find|apply|results?)\b", re.IGNORECASE)
-_ANY_REF_ITEM_RE = re.compile(r"(?:`\[[^`\n]*ref=f\d+_\d+[^`\n]*\]`|\[[^\]\n]{1,60}\]\(https?://[^\s)\n]+\)\s*`\[ref=f\d+_\d+\]`)", re.IGNORECASE)
+# Matches both legacy (`f0_12`) and v1.9.4 epoch/URL-pinned (`f0_e3k9_12`, `s1a2b_e1c4_2`) ref handles.
+_REF_ID_PATTERN = r"(?:f\d+|s[a-z0-9]+)_(?:e\d+[a-z0-9]{2}_)?\d+"
+_ANY_REF_ITEM_RE = re.compile(
+    rf"(?:`\[[^`\n]*ref={_REF_ID_PATTERN}[^`\n]*\]`|\[[^\]\n]{{1,60}}\]\(https?://[^\s)\n]+\)\s*`\[ref={_REF_ID_PATTERN}\]`)",
+    re.IGNORECASE,
+)
 
 _BROWSER_WORKER_SYSTEM_PROMPT = """You are a focused, sandboxed browser execution worker for the Nexus Engine.
 Your job is to complete the assigned browser task cleanly using ONLY the 4 bound tools:
@@ -218,11 +223,11 @@ def _format_interaction_log_bit(kind: str, ref: str, outcome: Optional[dict[str,
 
 
 _CONTROL_LINE_RE = re.compile(
-    r"`\[(?:Input|Textarea|Select|Dropdown)[^`\n]*ref=f\d+_\d+[^`\n]*\]`",
+    rf"`\[(?:Input|Textarea|Select|Dropdown)[^`\n]*ref={_REF_ID_PATTERN}[^`\n]*\]`",
     re.IGNORECASE,
 )
 _BODY_BTN_RE = re.compile(
-    r"`\[(?:Button|Toggle|Tab|Accordion)(?: \(icon\))?:[^`\n]*ref=f\d+_\d+[^`\n]*\]`",
+    rf"`\[(?:Button|Toggle|Tab|Accordion)(?: \(icon\))?:[^`\n]*ref={_REF_ID_PATTERN}[^`\n]*\]`",
     re.IGNORECASE,
 )
 _BODY_LINK_RE = re.compile(r"\[[^\]\n]{1,60}\]\(https?://[^\s)\n]+\)")
@@ -1091,12 +1096,13 @@ def _build_worker_tools(
         data = res.get("data") or {}
         filled_count = int(data.get("filled_count") or 0)
         blocked_count = int(data.get("blocked_count") or 0)
+        stale_count = int(data.get("stale_count") or 0)
         skipped_count = int(data.get("skipped_count") or 0)
         not_found_count = int(data.get("not_found_count") or 0)
         search_triggered_count = int(data.get("search_triggered_count") or 0)
         search_blocked_count = int(data.get("search_blocked_count") or 0)
         effective_ok = bool(res.get("ok")) and not (
-            filled_count == 0 and (blocked_count > 0 or not_found_count > 0 or skipped_count > 0)
+            filled_count == 0 and (blocked_count > 0 or stale_count > 0 or not_found_count > 0 or skipped_count > 0)
         )
 
         # Build concise per-field outcome strings with exact block/not_found reasons (never leaking blocked values)
@@ -1143,9 +1149,10 @@ def _build_worker_tools(
             }
         )
         diag_part = f": {'; '.join(field_diagnostics[:4])}" if field_diagnostics else ""
+        stale_log = f" stale={stale_count}" if stale_count > 0 else ""
         state.action_log.append(
             f"tab={tab_id} [fill submit_search={bool(submit_search)}{diag_part}] "
-            f"ok={effective_ok} filled={filled_count} blocked={blocked_count}"
+            f"ok={effective_ok} filled={filled_count} blocked={blocked_count}{stale_log}"
         )
 
         # Capture a fresh SoM verification frame only when at least 1 field was actually filled

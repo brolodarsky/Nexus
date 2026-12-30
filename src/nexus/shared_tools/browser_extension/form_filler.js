@@ -36,6 +36,53 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
   const safeFieldsMap = hasFields ? fieldsMap : {};
   const shouldTriggerSearch = Boolean(options && options.submit_search);
   const deferSearchEnter = Boolean(options && options.defer_search_enter);
+  // Snapshot URL once at batch entry so query-param updates triggered by field 1's input listener
+  // never falsely mark field 2 as stale inside the same `fill_browser_form` call.
+  const liveUrlAtEntry =
+    typeof window !== "undefined" && window && window.location && window.location.href
+      ? String(window.location.href)
+      : "";
+  let isSubframe = false;
+  try {
+    isSubframe = window.self !== window.top;
+  } catch (_e) {
+    isSubframe = true;
+  }
+  const computeShortHash = (str) => {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36).slice(0, 5);
+  };
+  const framePrefix = isSubframe ? `s${computeShortHash(liveUrlAtEntry || "sub")}` : "f0";
+  const docEl = document && document.documentElement ? document.documentElement : null;
+  const docState = (document && document.__nexusRefState) || null;
+  const activeDocEpoch = Number(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-epoch")) ||
+      (docState && docState.epoch) ||
+      (typeof window !== "undefined" && window && window.__nexusRefEpoch) ||
+      0
+  );
+  const activeUrlTag = String(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-url-tag")) ||
+      (docState && docState.urlTag) ||
+      ""
+  );
+  const activeDocUrl = String(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-url")) ||
+      (docState && docState.url) ||
+      liveUrlAtEntry ||
+      ""
+  );
+  const activeDocPrefix = String(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-prefix")) ||
+      (docState && docState.prefix) ||
+      framePrefix
+  );
+  // Matches epoch-pinned refs like `f0_e3ab_12` or `s9x2k_e1c4_2` (legacy `f0_12` skips epoch check).
+  const EPOCH_REF_RE = /^(f\d+|s[a-z0-9]+)_e(\d+)([a-z0-9]{2})_(\d+)$/i;
 
   // Pierces open and closed Shadow DOM roots in Chrome MV3 isolated worlds
   const getOpenOrClosedShadowRoot = (node) => {
@@ -565,8 +612,66 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
     return null;
   };
 
+  // Fail-closed Compare-And-Swap (CAS) guard: rejects epoch-pinned refs if another agent re-indexed
+  // the frame or if the tab URL navigated since the ref was stamped (returns null when safe or legacy).
+  const evaluateStaleRef = (refId, el) => {
+    const m = String(refId || "").match(EPOCH_REF_RE);
+    const parsed = m ? { prefix: m[1].toLowerCase(), epoch: Number(m[2]), urlTag: m[3].toLowerCase() } : null;
+    const belongsToThisFrame = parsed
+      ? (!isSubframe && parsed.prefix === "f0") ||
+        (isSubframe && (parsed.prefix === framePrefix.toLowerCase() || parsed.prefix === activeDocPrefix.toLowerCase()))
+      : false;
+
+    if (!el) {
+      if (
+        parsed &&
+        belongsToThisFrame &&
+        (activeDocEpoch === 0 ||
+          parsed.epoch !== activeDocEpoch ||
+          (activeUrlTag && parsed.urlTag !== activeUrlTag.toLowerCase()))
+      ) {
+        return {
+          ref: refId,
+          status: "stale_ref",
+          reason: `Stale ref '${refId}' (tab was re-indexed or navigated; current epoch e${activeDocEpoch}${activeUrlTag || ""} on '${liveUrlAtEntry || activeDocUrl}'). Re-run read_browser_tabs(include_refs=True) before filling.`,
+        };
+      }
+      return null;
+    }
+
+    const stampedUrl = (el.getAttribute && el.getAttribute("data-nexus-ref-url")) || "";
+    if (stampedUrl && liveUrlAtEntry && stampedUrl !== liveUrlAtEntry) {
+      return {
+        ref: refId,
+        status: "stale_ref",
+        tag: (el.tagName || "").toUpperCase(),
+        label: resolveFieldLabel(el),
+        reason: `Stale ref '${refId}': tab URL changed after ref was stamped (expected '${stampedUrl}', current '${liveUrlAtEntry}'). Re-run read_browser_tabs(include_refs=True) before filling.`,
+      };
+    }
+    if (
+      parsed &&
+      activeDocEpoch > 0 &&
+      (parsed.epoch !== activeDocEpoch || (activeUrlTag && parsed.urlTag !== activeUrlTag.toLowerCase()))
+    ) {
+      return {
+        ref: refId,
+        status: "stale_ref",
+        tag: (el.tagName || "").toUpperCase(),
+        label: resolveFieldLabel(el),
+        reason: `Stale ref '${refId}' from epoch e${parsed.epoch}${parsed.urlTag} (current epoch e${activeDocEpoch}${activeUrlTag}). Re-run read_browser_tabs(include_refs=True) before filling.`,
+      };
+    }
+    return null;
+  };
+
   for (const [refId, rawValue] of Object.entries(safeFieldsMap)) {
     const el = refElements.get(refId);
+    const staleOutcome = evaluateStaleRef(refId, el);
+    if (staleOutcome) {
+      outcomes[refId] = staleOutcome;
+      continue;
+    }
     if (!el) continue;
 
     const tag = (el.tagName || "").toUpperCase();
@@ -1223,6 +1328,11 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
 
     for (const [refId, fileSpec] of Object.entries(filesMap)) {
       const el = refElements.get(refId);
+      const staleOutcome = evaluateStaleRef(refId, el);
+      if (staleOutcome) {
+        outcomes[refId] = staleOutcome;
+        continue;
+      }
       if (!el) continue;
 
       const label = resolveFieldLabel(el);

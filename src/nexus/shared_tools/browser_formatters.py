@@ -346,6 +346,8 @@ def format_tab_reads_as_markdown(
                 meta_lines.append(f"- **Hover Action:** ✅ Hovered `{h_ref}`{h_lbl_part}\n")
             elif h_status == "blocked":
                 meta_lines.append(f"- **Hover Action:** ⛔ BLOCKED `{h_ref}`{h_lbl_part} — {hover_out.get('reason')}\n")
+            elif h_status == "stale_ref":
+                meta_lines.append(f"- **Hover Action:** 🔄 **STALE REF** `{h_ref}`{h_lbl_part} — {hover_out.get('reason')}\n")
             else:
                 meta_lines.append(f"- **Hover Action:** ❌ `{h_ref}` ({h_status}) — {hover_out.get('reason', 'Not found')}\n")
 
@@ -369,6 +371,8 @@ def format_tab_reads_as_markdown(
                 meta_lines.append(f"- **Click Action:** ✅ Clicked `{c_ref}`{lbl_part}{extra_suffix}\n")
             elif c_status == "blocked":
                 meta_lines.append(f"- **Click Action:** ⛔ BLOCKED `{c_ref}`{lbl_part} — {click_out.get('reason')}\n")
+            elif c_status == "stale_ref":
+                meta_lines.append(f"- **Click Action:** 🔄 **STALE REF** `{c_ref}`{lbl_part} — {click_out.get('reason')}\n")
             else:
                 meta_lines.append(f"- **Click Action:** ❌ `{c_ref}` ({c_status}) — {click_out.get('reason', 'Not found')}\n")
 
@@ -575,6 +579,7 @@ def format_fill_form_as_markdown(
     url = data.get("url") or ""
     filled_count = data.get("filled_count", 0)
     blocked_count = data.get("blocked_count", 0)
+    stale_count = data.get("stale_count", 0)
     skipped_count = data.get("skipped_count", 0)
     not_found_count = data.get("not_found_count", 0)
     entries: List[Dict[str, Any]] = data.get("results") or []
@@ -593,8 +598,9 @@ def format_fill_form_as_markdown(
     ]
     if profile_line:
         lines.append(profile_line)
+    stale_summary = f" | {stale_count} stale" if stale_count else ""
     lines.append(
-        f"- **Summary:** {filled_count} filled | {blocked_count} blocked | "
+        f"- **Summary:** {filled_count} filled | {blocked_count} blocked{stale_summary} | "
         f"{skipped_count} skipped | {not_found_count} not found"
     )
     drift = version_drift_callout(
@@ -625,6 +631,8 @@ def format_fill_form_as_markdown(
                 lines.append(f"- ✅ `{ref}`{label_part}: set to `{item.get('new_value', '')}`{method_note}{note_part}{trigger_note}")
             elif status == "blocked":
                 lines.append(f"- ⛔ `{ref}`{label_part}: **BLOCKED** — {item.get('reason', 'Restricted field')}")
+            elif status == "stale_ref":
+                lines.append(f"- 🔄 `{ref}`{label_part}: **STALE REF** — {item.get('reason', 'Tab changed since ref was stamped')}")
             elif status == "skipped":
                 lines.append(f"- ⚠️ `{ref}`{label_part}: **SKIPPED** — {item.get('reason', 'Could not apply value')}")
             else:

@@ -418,8 +418,100 @@ function clickElementByRefInFrame(refId, allowSave = false, allowRemoveItem = fa
       ? CSS.escape(String(refId || ""))
       : String(refId || "").replace(/["\\]/g, "");
   const target = querySelectorAllDeep(`[data-nexus-ref="${safeRef}"]`, document)[0] || null;
+  // Inline epoch & stamped-URL CAS check prevents stale clicks after concurrent re-indexing or SPA route jumps.
+  const liveUrl =
+    typeof window !== "undefined" && window && window.location && window.location.href
+      ? String(window.location.href)
+      : "";
+  let isSubframe = false;
+  try {
+    isSubframe = window.self !== window.top;
+  } catch (_e) {
+    isSubframe = true;
+  }
+  const computeShortHash = (str) => {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36).slice(0, 5);
+  };
+  const framePrefix = isSubframe ? `s${computeShortHash(liveUrl || "sub")}` : "f0";
+  const docEl = document && document.documentElement ? document.documentElement : null;
+  const docState = (document && document.__nexusRefState) || null;
+  const activeDocEpoch = Number(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-epoch")) ||
+      (docState && docState.epoch) ||
+      (typeof window !== "undefined" && window && window.__nexusRefEpoch) ||
+      0
+  );
+  const activeUrlTag = String(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-url-tag")) ||
+      (docState && docState.urlTag) ||
+      ""
+  );
+  const activeDocUrl = String(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-url")) ||
+      (docState && docState.url) ||
+      liveUrl ||
+      ""
+  );
+  const activeDocPrefix = String(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-prefix")) ||
+      (docState && docState.prefix) ||
+      framePrefix
+  );
+  const epochMatch = String(refId || "").match(/^(f\d+|s[a-z0-9]+)_e(\d+)([a-z0-9]{2})_(\d+)$/i);
+  const parsedEpochRef = epochMatch
+    ? { prefix: epochMatch[1].toLowerCase(), epoch: Number(epochMatch[2]), urlTag: epochMatch[3].toLowerCase() }
+    : null;
+  const belongsToThisFrame = parsedEpochRef
+    ? (!isSubframe && parsedEpochRef.prefix === "f0") ||
+      (isSubframe &&
+        (parsedEpochRef.prefix === framePrefix.toLowerCase() ||
+          parsedEpochRef.prefix === activeDocPrefix.toLowerCase()))
+    : false;
   if (!target) {
+    if (
+      parsedEpochRef &&
+      belongsToThisFrame &&
+      (activeDocEpoch === 0 ||
+        parsedEpochRef.epoch !== activeDocEpoch ||
+        (activeUrlTag && parsedEpochRef.urlTag !== activeUrlTag.toLowerCase()))
+    ) {
+      return {
+        found: true,
+        ref: refId,
+        status: "stale_ref",
+        reason: `Stale ref '${refId}' (tab was re-indexed or navigated; current epoch e${activeDocEpoch}${activeUrlTag || ""} on '${liveUrl || activeDocUrl}'). Re-run read_browser_tabs(include_refs=True) before clicking.`,
+      };
+    }
     return { found: false, ref: refId, status: "not_found" };
+  }
+  const stampedRefUrl = (target.getAttribute && target.getAttribute("data-nexus-ref-url")) || "";
+  if (stampedRefUrl && liveUrl && stampedRefUrl !== liveUrl) {
+    return {
+      found: true,
+      ref: refId,
+      status: "stale_ref",
+      tag: (target.tagName || "").toLowerCase(),
+      reason: `Stale ref '${refId}': tab URL changed after ref was stamped (expected '${stampedRefUrl}', current '${liveUrl}'). Re-run read_browser_tabs(include_refs=True) before clicking.`,
+    };
+  }
+  if (
+    parsedEpochRef &&
+    activeDocEpoch > 0 &&
+    (parsedEpochRef.epoch !== activeDocEpoch ||
+      (activeUrlTag && parsedEpochRef.urlTag !== activeUrlTag.toLowerCase()))
+  ) {
+    return {
+      found: true,
+      ref: refId,
+      status: "stale_ref",
+      tag: (target.tagName || "").toLowerCase(),
+      reason: `Stale ref '${refId}' from epoch e${parsedEpochRef.epoch}${parsedEpochRef.urlTag} (current epoch e${activeDocEpoch}${activeUrlTag}). Re-run read_browser_tabs(include_refs=True) before clicking.`,
+    };
   }
 
   const tag = (target.tagName || "").toUpperCase();
@@ -1489,8 +1581,100 @@ function hoverElementByRefInFrame(refId) {
       ? CSS.escape(String(refId || ""))
       : String(refId || "").replace(/["\\]/g, "");
   const target = querySelectorAllDeep(`[data-nexus-ref="${safeRef}"]`, document)[0] || null;
+  // Inline epoch & stamped-URL CAS check prevents stale hovers after concurrent re-indexing or SPA route jumps.
+  const liveUrl =
+    typeof window !== "undefined" && window && window.location && window.location.href
+      ? String(window.location.href)
+      : "";
+  let isSubframe = false;
+  try {
+    isSubframe = window.self !== window.top;
+  } catch (_e) {
+    isSubframe = true;
+  }
+  const computeShortHash = (str) => {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36).slice(0, 5);
+  };
+  const framePrefix = isSubframe ? `s${computeShortHash(liveUrl || "sub")}` : "f0";
+  const docEl = document && document.documentElement ? document.documentElement : null;
+  const docState = (document && document.__nexusRefState) || null;
+  const activeDocEpoch = Number(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-epoch")) ||
+      (docState && docState.epoch) ||
+      (typeof window !== "undefined" && window && window.__nexusRefEpoch) ||
+      0
+  );
+  const activeUrlTag = String(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-url-tag")) ||
+      (docState && docState.urlTag) ||
+      ""
+  );
+  const activeDocUrl = String(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-url")) ||
+      (docState && docState.url) ||
+      liveUrl ||
+      ""
+  );
+  const activeDocPrefix = String(
+    (docEl && docEl.getAttribute && docEl.getAttribute("data-nexus-ref-prefix")) ||
+      (docState && docState.prefix) ||
+      framePrefix
+  );
+  const epochMatch = String(refId || "").match(/^(f\d+|s[a-z0-9]+)_e(\d+)([a-z0-9]{2})_(\d+)$/i);
+  const parsedEpochRef = epochMatch
+    ? { prefix: epochMatch[1].toLowerCase(), epoch: Number(epochMatch[2]), urlTag: epochMatch[3].toLowerCase() }
+    : null;
+  const belongsToThisFrame = parsedEpochRef
+    ? (!isSubframe && parsedEpochRef.prefix === "f0") ||
+      (isSubframe &&
+        (parsedEpochRef.prefix === framePrefix.toLowerCase() ||
+          parsedEpochRef.prefix === activeDocPrefix.toLowerCase()))
+    : false;
   if (!target) {
+    if (
+      parsedEpochRef &&
+      belongsToThisFrame &&
+      (activeDocEpoch === 0 ||
+        parsedEpochRef.epoch !== activeDocEpoch ||
+        (activeUrlTag && parsedEpochRef.urlTag !== activeUrlTag.toLowerCase()))
+    ) {
+      return {
+        found: true,
+        ref: refId,
+        status: "stale_ref",
+        reason: `Stale ref '${refId}' (tab was re-indexed or navigated; current epoch e${activeDocEpoch}${activeUrlTag || ""} on '${liveUrl || activeDocUrl}'). Re-run read_browser_tabs(include_refs=True) before hovering.`,
+      };
+    }
     return { found: false, ref: refId, status: "not_found" };
+  }
+  const stampedRefUrl = (target.getAttribute && target.getAttribute("data-nexus-ref-url")) || "";
+  if (stampedRefUrl && liveUrl && stampedRefUrl !== liveUrl) {
+    return {
+      found: true,
+      ref: refId,
+      status: "stale_ref",
+      tag: (target.tagName || "").toLowerCase(),
+      reason: `Stale ref '${refId}': tab URL changed after ref was stamped (expected '${stampedRefUrl}', current '${liveUrl}'). Re-run read_browser_tabs(include_refs=True) before hovering.`,
+    };
+  }
+  if (
+    parsedEpochRef &&
+    activeDocEpoch > 0 &&
+    (parsedEpochRef.epoch !== activeDocEpoch ||
+      (activeUrlTag && parsedEpochRef.urlTag !== activeUrlTag.toLowerCase()))
+  ) {
+    return {
+      found: true,
+      ref: refId,
+      status: "stale_ref",
+      tag: (target.tagName || "").toLowerCase(),
+      reason: `Stale ref '${refId}' from epoch e${parsedEpochRef.epoch}${parsedEpochRef.urlTag} (current epoch e${activeDocEpoch}${activeUrlTag}). Re-run read_browser_tabs(include_refs=True) before hovering.`,
+    };
   }
 
   const tag = (target.tagName || "").toUpperCase();

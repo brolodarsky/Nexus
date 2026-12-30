@@ -14,7 +14,7 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.9.3";
+const BRIDGE_VERSION = "1.9.4";
 
 // Storage keys persisting stable per-profile identity in `chrome.storage.local`
 const STORAGE_PROFILE_ID_KEY = "nexus_profile_id";
@@ -184,6 +184,34 @@ const BG_HIRINGCAFE_JOB_LINK_RE = /\/(?:viewjob|job)\/|ashbyhq|greenhouse|lever\
 // Per-window Promise chain serializing brief tab focus-and-restore so concurrent `Promise.all`
 // reads in the same window never steal focus from each other or record a sibling tab as prior active.
 const windowHydrationLocks = new Map();
+// Per-tab Promise chain mutex serializing read/fill/close RPCs on the same `tab_id` so multi-phase
+// script injections (e.g. `data-nexus-media-id` stamp -> blob capture) never interleave.
+// Lock hierarchy: `tabExecutionLock -> windowFocusLock` (strictly one-way, deadlock-free).
+const tabExecutionLocks = new Map();
+
+/**
+ * Serializes an async callback (`fn`) per Chrome `tabId` using a Promise-chain mutex.
+ * Distinct `tabId` values execute concurrently; identical `tabId` values run strictly FIFO.
+ */
+async function withTabExecutionLock(tabId, fn) {
+  const key = typeof tabId === "number" ? tabId : String(tabId ?? "__default__");
+  const prev = tabExecutionLocks.get(key) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  tabExecutionLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (tabExecutionLocks.get(key) === tail) {
+      tabExecutionLocks.delete(key);
+    }
+  }
+}
 
 // Loopback WebSocket endpoints:
 // - 8000: Primary Nexus FastAPI backend (`start.ps1`)
@@ -706,10 +734,12 @@ async function handleReadTabs(params = {}) {
     return { validFrames, primaryFrame, first: primaryFrame.result };
   };
 
-  // Extract content from each target tab in parallel
+  // Extract content from each target tab in parallel (serialized per `tab_id` so concurrent RPCs
+  // on the same tab never interleave multi-phase DOM/media/ref injections).
   const results = await Promise.all(
-    targetTabs.map(async (tab, idx) => {
-      let currentTab = tab;
+    targetTabs.map((tab, idx) =>
+      withTabExecutionLock(tab.tab_id, async () => {
+        let currentTab = tab;
       let url = currentTab.url || "";
       let initialSpaWaitRan = false;
       let initialSpaWaitResult = null;
@@ -1270,7 +1300,8 @@ async function handleReadTabs(params = {}) {
           truncated: false,
         };
       }
-    })
+      })
+    )
   );
 
   const identity = await getOrCreateProfileIdentity();
@@ -1943,63 +1974,66 @@ async function handleCloseTabs(params = {}) {
   let notFoundCount = 0;
   let errorCount = 0;
 
-  // Process tabs sequentially per ID so missing or protected tabs never abort valid closures in the same batch
+  // Process tabs sequentially per ID so missing or protected tabs never abort valid closures in the same batch;
+  // acquire per-tab mutex so close never races an in-flight read or form fill on the same tab.
   for (const tabId of uniqueIds) {
-    let tab;
-    try {
-      tab = await chrome.tabs.get(tabId);
-    } catch (_err) {
-      notFoundCount += 1;
-      results.push({
-        tab_id: tabId,
-        status: "not_found",
-        title: "",
-        url: "",
-        pinned: false,
-        error: "Tab not found or already closed.",
-      });
-      continue;
-    }
+    await withTabExecutionLock(tabId, async () => {
+      let tab;
+      try {
+        tab = await chrome.tabs.get(tabId);
+      } catch (_err) {
+        notFoundCount += 1;
+        results.push({
+          tab_id: tabId,
+          status: "not_found",
+          title: "",
+          url: "",
+          pinned: false,
+          error: "Tab not found or already closed.",
+        });
+        return;
+      }
 
-    const title = (tab && tab.title) || "(Untitled Tab)";
-    const url = (tab && tab.url) || "";
-    const isPinned = Boolean(tab && tab.pinned);
+      const title = (tab && tab.title) || "(Untitled Tab)";
+      const url = (tab && tab.url) || "";
+      const isPinned = Boolean(tab && tab.pinned);
 
-    // Protect pinned tabs unless the caller explicitly opted in via `allow_pinned: true`
-    if (isPinned && !allowPinned) {
-      skippedCount += 1;
-      results.push({
-        tab_id: tabId,
-        status: "skipped",
-        title,
-        url,
-        pinned: true,
-        reason: "Tab is pinned (pass allow_pinned=True to close pinned tabs).",
-      });
-      continue;
-    }
+      // Protect pinned tabs unless the caller explicitly opted in via `allow_pinned: true`
+      if (isPinned && !allowPinned) {
+        skippedCount += 1;
+        results.push({
+          tab_id: tabId,
+          status: "skipped",
+          title,
+          url,
+          pinned: true,
+          reason: "Tab is pinned (pass allow_pinned=True to close pinned tabs).",
+        });
+        return;
+      }
 
-    try {
-      await chrome.tabs.remove(tabId);
-      closedCount += 1;
-      results.push({
-        tab_id: tabId,
-        status: "closed",
-        title,
-        url,
-        pinned: isPinned,
-      });
-    } catch (err) {
-      errorCount += 1;
-      results.push({
-        tab_id: tabId,
-        status: "error",
-        title,
-        url,
-        pinned: isPinned,
-        error: err && err.message ? err.message : String(err),
-      });
-    }
+      try {
+        await chrome.tabs.remove(tabId);
+        closedCount += 1;
+        results.push({
+          tab_id: tabId,
+          status: "closed",
+          title,
+          url,
+          pinned: isPinned,
+        });
+      } catch (err) {
+        errorCount += 1;
+        results.push({
+          tab_id: tabId,
+          status: "error",
+          title,
+          url,
+          pinned: isPinned,
+          error: err && err.message ? err.message : String(err),
+        });
+      }
+    });
   }
 
   const identity = await getOrCreateProfileIdentity();
@@ -2060,7 +2094,8 @@ async function handleFillForm(params = {}) {
   }
   const submitSearch = Boolean(params.submit_search);
 
-  const tab = await chrome.tabs.get(tabId);
+  return withTabExecutionLock(tabId, async () => {
+    const tab = await chrome.tabs.get(tabId);
   const url = (tab && tab.url) || "";
   if (
     !url ||
@@ -2198,6 +2233,7 @@ async function handleFillForm(params = {}) {
   const orderedResults = [];
   let filledCount = 0;
   let blockedCount = 0;
+  let staleCount = 0;
   let skippedCount = 0;
   let notFoundCount = 0;
   let searchTriggeredCount = 0;
@@ -2215,6 +2251,7 @@ async function handleFillForm(params = {}) {
     } else {
       if (entry.status === "filled") filledCount += 1;
       else if (entry.status === "blocked") blockedCount += 1;
+      else if (entry.status === "stale_ref") staleCount += 1;
       else if (entry.status === "skipped") skippedCount += 1;
       if (entry.search_triggered === true) searchTriggeredCount += 1;
       else if (entry.trigger_status === "blocked") searchBlockedCount += 1;
@@ -2237,12 +2274,14 @@ async function handleFillForm(params = {}) {
     url,
     filled_count: filledCount,
     blocked_count: blockedCount,
+    stale_count: staleCount,
     skipped_count: skippedCount,
     not_found_count: notFoundCount,
     search_triggered_count: searchTriggeredCount,
     search_blocked_count: searchBlockedCount,
     results: orderedResults,
   };
+  });
 }
 
 // ── Extension Lifecycle & Message Listeners ──────────────────────────────────
@@ -2335,5 +2374,6 @@ if (typeof module !== "undefined" && module.exports) {
     handleCloseTabs,
     handleFillForm,
     captureTabScreenshotWithSoM,
+    withTabExecutionLock,
   };
 }
