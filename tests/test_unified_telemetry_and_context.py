@@ -329,7 +329,7 @@ def test_modular_instructions_and_subagent_capability_profiles(monkeypatch: pyte
 
     readonly_names = {t.name for t in readonly_tools}
     drafter_names = {t.name for t in drafter_tools}
-    vault_mutators = {"modify_file", "create_file", "move_file", "delete_file"}
+    vault_mutators = {"modify_file", "create_file", "move_file", "delete_file", "archive_vault_asset"}
     stripped_mutators = {
         "create_calendar_event",
         "update_calendar_event",

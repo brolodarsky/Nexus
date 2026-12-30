@@ -1,7 +1,7 @@
 import os
 from pathlib import Path
 from typing import Optional
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from dotenv import load_dotenv
 
 env_path = Path(__file__).resolve().parent.parent.parent.parent / ".env"
@@ -140,11 +140,8 @@ class EngineSettings(BaseSettings):
     langchain_project: Optional[str] = None
     langchain_api_key: Optional[str] = None
 
-    class Config:
-        import os
-        from pathlib import Path
-        env_file = str(Path(__file__).resolve().parent.parent.parent.parent / ".env")
-        extra = "ignore"
+    # Pydantic V2 settings config (`SettingsConfigDict` replaces deprecated inner `class Config:`).
+    model_config = SettingsConfigDict(env_file=str(env_path), extra="ignore")
 
 settings = EngineSettings()
 
