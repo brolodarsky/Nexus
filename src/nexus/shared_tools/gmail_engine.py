@@ -28,14 +28,11 @@ import base64
 import email as email_lib
 import email.header
 import html
-import io
 import json
 import mimetypes
 import os
 import re
 import sys
-import xml.etree.ElementTree as ET
-import zipfile
 from datetime import datetime
 from email.message import EmailMessage
 from email.utils import formataddr, parseaddr
@@ -906,149 +903,6 @@ def _extract_pdf_bytes_to_markdown(data: bytes, filename: str) -> str:
         return "\n\n".join(page_sections)
 
 
-# Signature breakdown for _extract_docx_bytes_to_markdown:
-# - data: Raw `.docx` ZIP/XML payload bytes decoded from the email attachment.
-# - filename: Attachment filename for fallback diagnostics.
-# - Returns str: Markdown rendering paragraphs and Word tables in original document order.
-def _extract_docx_bytes_to_markdown(data: bytes, filename: str) -> str:
-    """Extract paragraphs and GFM tables from in-memory Word `.docx` bytes using `python-docx`."""
-    import docx
-    from docx.table import Table
-    from docx.text.paragraph import Paragraph
-
-    doc = docx.Document(io.BytesIO(data))
-    parts: list[str] = []
-
-    # `iter_inner_content()` yields `Paragraph` and `Table` objects in exact document reading order
-    for block in doc.iter_inner_content():
-        if isinstance(block, Paragraph):
-            text = (block.text or "").strip()
-            if text:
-                parts.append(text)
-        elif isinstance(block, Table):
-            rows_md: list[str] = []
-            for row in block.rows:
-                # Escape pipe characters and collapse multi-line cells so GFM table syntax stays intact
-                cells = [
-                    re.sub(r"\s+", " ", (cell.text or "")).strip().replace("|", "\\|")
-                    for cell in row.cells
-                ]
-                if not any(cells):
-                    continue
-                rows_md.append("| " + " | ".join(cells) + " |")
-                if len(rows_md) == 1:
-                    rows_md.append("| " + " | ".join(["---"] * len(cells)) + " |")
-            if rows_md:
-                parts.append("\n".join(rows_md))
-
-    return "\n\n".join(parts) if parts else f"[Empty DOCX attachment: {filename}]"
-
-
-# Signature breakdown for _extract_xlsx_bytes_to_markdown:
-# - data: Raw `.xlsx` OpenXML archive bytes decoded from the email attachment.
-# - filename: Attachment filename for empty-workbook diagnostics.
-# - Returns str: Per-sheet Markdown tables parsed via stdlib `zipfile` + `ElementTree` (zero extra deps).
-def _extract_xlsx_bytes_to_markdown(data: bytes, filename: str) -> str:
-    """Extract worksheet tables from an in-memory `.xlsx` archive using stdlib `zipfile` and `ElementTree`."""
-    # XML namespace URIs used in OOXML SpreadsheetML parts
-    main_ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    rel_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
-
-    def _col_ref_to_idx(cell_ref: str) -> int:
-        # Convert column letters in cell reference (e.g. 'AB12' -> 27) into 0-based column index
-        letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
-        col_idx = 0
-        for ch in letters:
-            col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
-        return max(0, col_idx - 1)
-
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        names = set(zf.namelist())
-
-        # 1. Load shared string table (`xl/sharedStrings.xml`) referenced by `t="s"` cells
-        shared_strings: list[str] = []
-        if "xl/sharedStrings.xml" in names:
-            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
-            for si in ss_root.findall(f"{main_ns}si"):
-                shared_strings.append("".join(t_el.text or "" for t_el in si.iter(f"{main_ns}t")))
-
-        # 2. Resolve ordered `(sheet_name, zip_member_path)` pairs from `workbook.xml` + `.rels`
-        sheet_targets: list[tuple[str, str]] = []
-        rels_map: dict[str, str] = {}
-        if "xl/_rels/workbook.xml.rels" in names:
-            rels_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-            for rel in rels_root:
-                rid = rel.attrib.get("Id", "")
-                target = rel.attrib.get("Target", "").lstrip("/")
-                if target and not target.startswith("xl/"):
-                    target = f"xl/{target}"
-                if rid and target:
-                    rels_map[rid] = target
-
-        if "xl/workbook.xml" in names:
-            wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-            for idx, sheet_el in enumerate(wb_root.findall(f".//{main_ns}sheet"), start=1):
-                s_name = sheet_el.attrib.get("name") or f"Sheet{idx}"
-                rid = sheet_el.attrib.get(f"{rel_ns}id", "")
-                target = rels_map.get(rid) or f"xl/worksheets/sheet{idx}.xml"
-                if target in names:
-                    sheet_targets.append((s_name, target))
-
-        if not sheet_targets:
-            ws_paths = sorted(n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
-            sheet_targets = [(os.path.basename(p), p) for p in ws_paths]
-
-        rendered_sheets: list[str] = []
-        for s_name, ws_path in sheet_targets:
-            ws_root = ET.fromstring(zf.read(ws_path))
-            parsed_rows: list[list[str]] = []
-            max_cols = 0
-
-            for row_el in ws_root.findall(f".//{main_ns}row"):
-                row_cells: dict[int, str] = {}
-                for cell_el in row_el.findall(f"{main_ns}c"):
-                    ref = cell_el.attrib.get("r", "")
-                    col_idx = _col_ref_to_idx(ref) if ref else (max(row_cells.keys(), default=-1) + 1)
-                    cell_type = cell_el.attrib.get("t", "")
-                    val_str = ""
-
-                    if cell_type == "inlineStr":
-                        val_str = "".join(t_el.text or "" for t_el in cell_el.iter(f"{main_ns}t"))
-                    else:
-                        v_el = cell_el.find(f"{main_ns}v")
-                        raw_val = (v_el.text or "") if v_el is not None else ""
-                        if cell_type == "s" and raw_val.isdigit():
-                            s_idx = int(raw_val)
-                            val_str = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else raw_val
-                        elif cell_type == "b":
-                            val_str = "TRUE" if raw_val == "1" else "FALSE"
-                        else:
-                            val_str = raw_val
-
-                    cleaned_val = re.sub(r"\s+", " ", val_str).strip().replace("|", "\\|")
-                    if cleaned_val:
-                        row_cells[col_idx] = cleaned_val
-
-                if row_cells:
-                    row_width = max(row_cells.keys()) + 1
-                    max_cols = max(max_cols, row_width)
-                    parsed_rows.append([row_cells.get(c, "") for c in range(row_width)])
-
-            if not parsed_rows:
-                continue
-
-            # Pad ragged trailing cells so every Markdown table row has identical column count
-            md_lines: list[str] = [f"#### Sheet: {s_name}"]
-            for r_i, r_vals in enumerate(parsed_rows):
-                padded = r_vals + [""] * (max_cols - len(r_vals))
-                md_lines.append("| " + " | ".join(padded) + " |")
-                if r_i == 0:
-                    md_lines.append("| " + " | ".join(["---"] * max_cols) + " |")
-            rendered_sheets.append("\n".join(md_lines))
-
-        return "\n\n".join(rendered_sheets) if rendered_sheets else f"[Empty XLSX attachment: {filename}]"
-
-
 # Signature breakdown for _extract_attachment_text:
 # - data: Raw decoded bytes of an attachment MIME part.
 # - filename: Decoded attachment filename used alongside `mime_type` to dispatch the right parser.
@@ -1070,9 +924,13 @@ def _extract_attachment_text(data: bytes, filename: str, mime_type: str) -> Opti
         if ct == "application/pdf" or ext == ".pdf":
             return _extract_pdf_bytes_to_markdown(data, filename or "attachment.pdf")
         if ct == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" or ext == ".docx":
-            return _extract_docx_bytes_to_markdown(data, filename or "attachment.docx")
+            from nexus.shared_tools.vault_reader import extract_docx_bytes_to_markdown
+
+            return extract_docx_bytes_to_markdown(data, filename or "attachment.docx")
         if ct == "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" or ext == ".xlsx":
-            return _extract_xlsx_bytes_to_markdown(data, filename or "attachment.xlsx")
+            from nexus.shared_tools.vault_reader import extract_xlsx_bytes_to_markdown
+
+            return extract_xlsx_bytes_to_markdown(data, filename or "attachment.xlsx")
         if (
             ct in ("text/plain", "text/csv", "text/tab-separated-values", "application/json", "text/markdown")
             or ext in (".txt", ".csv", ".tsv", ".json", ".md", ".log")

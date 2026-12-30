@@ -151,6 +151,65 @@ def _format_cached_capture_for_read(
     return f"{banner}{body}"
 
 
+# Document extensions permitted for read-only inspection inside `logs/email_attachments/`.
+_READABLE_STAGED_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset({
+    ".pdf", ".docx", ".xlsx", ".csv", ".tsv", ".txt", ".md", ".log", ".json", ".ics", ".eml",
+})
+
+
+# Resolve strictly read-only paths inside `gmail_engine.ATTACHMENT_CACHE_DIR` (`logs/email_attachments/`).
+# Returns `(resolved_path, None)` when allowed, `(None, error_msg)` when explicitly targeting `logs/email_attachments/`
+# with traversal/symlink/disallowed extension/missing file, or `(None, None)` for non-attachment paths.
+def _resolve_allowlisted_email_attachment_path(file_path: str) -> tuple[Optional[Path], Optional[str]]:
+    """Allow strictly read-only access to policy-staged document files under `logs/email_attachments/`."""
+    from nexus.shared_tools import gmail_engine
+
+    clean = (file_path or "").strip()
+    if not clean:
+        return None, None
+
+    att_root = Path(gmail_engine.ATTACHMENT_CACHE_DIR).resolve()
+    raw_norm = clean.replace("\\", "/")
+    rel_part: Optional[str] = None
+
+    if raw_norm.lower().startswith("logs/email_attachments/"):
+        rel_part = raw_norm[len("logs/email_attachments/") :]
+    elif raw_norm.lower() == "logs/email_attachments":
+        return None, "Error: Specify a file path inside `logs/email_attachments/`, not the root folder."
+    else:
+        att_root_posix = att_root.as_posix()
+        # Case-insensitive prefix match handles Windows drive-letter casing (`C:/` vs `c:/`).
+        if raw_norm.lower().startswith(att_root_posix.lower() + "/"):
+            rel_part = raw_norm[len(att_root_posix) + 1 :]
+        else:
+            return None, None
+
+    parts = [seg for seg in rel_part.split("/") if seg not in ("", ".")]
+    if not parts or any(seg == ".." for seg in parts):
+        return None, f"Error: Refusing to access path outside allowlisted email attachments: '{file_path}'"
+
+    # Walk components checking symlinks before `.resolve()` so symlinks inside `logs/email_attachments/` cannot escape.
+    walk = att_root
+    for seg in parts:
+        walk = walk / seg
+        if walk.is_symlink():
+            return None, f"Error: Refusing symlink path inside email attachments: '{file_path}'"
+
+    resolved = walk.resolve()
+    if not resolved.is_relative_to(att_root) or resolved == att_root:
+        return None, f"Error: Refusing to access path outside allowlisted email attachments: '{file_path}'"
+    if not resolved.exists() or not resolved.is_file():
+        return None, f"Error: Staged email attachment not found: '{file_path}'"
+
+    ext = resolved.suffix.lower()
+    if ext not in _READABLE_STAGED_ATTACHMENT_EXTENSIONS:
+        return None, (
+            f"Error: Refusing to read unsupported attachment extension '{ext or '(none)'}' "
+            f"from `logs/email_attachments/`: '{file_path}'"
+        )
+    return resolved, None
+
+
 # Pure-Python shared helper used by both `@tool read_file` and `spawn_subagent(context_files=...)`
 # so HITL staged-edit overlays, disk reads, and per-conversation `cache://` captures share one canonical path.
 def read_vault_file_with_hitl_overlay(
@@ -163,7 +222,7 @@ def read_vault_file_with_hitl_overlay(
     apply_default_cap: bool = True,
     inject_section_instructions: bool = True,
 ) -> str:
-    """Resolve and read a Vault note (with HITL overlays) or per-conversation `cache://` capture."""
+    """Resolve and read a Vault note (with HITL overlays), staged email attachment, or `cache://` capture."""
     from nexus.core.config import EngineSettings
     from nexus.core.conversation_cache import (
         format_captures_manifest,
@@ -178,6 +237,10 @@ def read_vault_file_with_hitl_overlay(
         record_read_instructions,
     )
     from nexus.shared_tools.vault_reader import (
+        BINARY_DOCUMENT_EXTENSIONS,
+        _format_extracted_document_output,
+        _read_office_content,
+        _read_pdf_content,
         compute_unbounded_read_end_idx,
         extract_frontmatter_description,
         format_heading_outline,
@@ -216,6 +279,48 @@ def read_vault_file_with_hitl_overlay(
         return (
             f"Error: Cached capture `{cleaned_ref}` was not found in conversation `{active_convo}`.\n\n"
             f"{hint}"
+        )
+
+    # 0b. Read-only access to policy-staged email attachments under `logs/email_attachments/` (never touches Vault/HITL).
+    att_path, att_err = _resolve_allowlisted_email_attachment_path(cleaned_ref)
+    if att_err is not None:
+        return att_err
+    if att_path is not None:
+        from nexus.shared_tools import gmail_engine
+
+        att_root = Path(gmail_engine.ATTACHMENT_CACHE_DIR).resolve()
+        rel_att = Path("logs/email_attachments") / att_path.relative_to(att_root)
+        att_ext = att_path.suffix.lower()
+        if att_ext == ".pdf":
+            return _read_pdf_content(
+                att_path,
+                rel_path=rel_att,
+                start_page=start_page,
+                end_page=end_page,
+                start_line=start_line,
+                end_line=end_line,
+            )
+        if att_ext in (".xlsx", ".docx"):
+            return _read_office_content(
+                att_path,
+                rel_path=rel_att,
+                kind=att_ext[1:],
+                start_line=start_line,
+                end_line=end_line,
+                apply_default_cap=apply_default_cap,
+                header_prefix="Staged Email Attachment (read-only)",
+            )
+        try:
+            raw_att_text = att_path.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:
+            return f"Error reading staged email attachment {rel_att}: {exc}"
+        return _format_extracted_document_output(
+            rel_path=rel_att,
+            extracted_text=raw_att_text,
+            start_line=start_line,
+            end_line=end_line,
+            apply_default_cap=apply_default_cap,
+            header_prefix="Staged Email Attachment (read-only)",
         )
 
     # 1. Check if this file has a pending transaction in the HITL queue (`hitl.db`).
@@ -355,7 +460,7 @@ def read_vault_file_with_hitl_overlay(
         and not disk_result.startswith(("Error", "File not found", "Multiple files found"))
     ):
         rel_vault_path = str(resolved_path.relative_to(VAULT_PATH.resolve())).replace("\\", "/")
-        if record_seen and resolved_path.suffix.lower() != ".pdf":
+        if record_seen and resolved_path.suffix.lower() not in BINARY_DOCUMENT_EXTENSIONS:
             try:
                 raw_disk_text = resolved_path.read_text(encoding="utf-8")
                 eff_start = start_line
@@ -472,7 +577,11 @@ def hydrate_subagent_context_files(
         read_raw_vault_text_with_hitl,
         record_read_instructions,
     )
-    from nexus.shared_tools.vault_reader import find_nearest_directory_and_matches, resolve_vault_note_path
+    from nexus.shared_tools.vault_reader import (
+        BINARY_DOCUMENT_EXTENSIONS,
+        find_nearest_directory_and_matches,
+        resolve_vault_note_path,
+    )
 
     if not context_files and not (auto_discover_section_instructions and (task_prompt or "").strip()):
         return None, None
@@ -556,7 +665,7 @@ def hydrate_subagent_context_files(
             if dedup_key in seen_resolved_labels or rel_label.lower() in seen_resolved_labels:
                 continue
             raw_text = read_raw_vault_text_with_hitl(rel_label, vault_path=VAULT_PATH)
-            if slice_spec and raw_text is not None and resolved_path.suffix.lower() != ".pdf":
+            if slice_spec and raw_text is not None and resolved_path.suffix.lower() not in BINARY_DOCUMENT_EXTENSIONS:
                 spans = _resolve_slice_spec_spans(slice_spec, len(raw_text.splitlines()))
                 slice_chunks = [
                     read_vault_file_with_hitl_overlay(
@@ -574,7 +683,7 @@ def hydrate_subagent_context_files(
                 continue
 
             content = read_vault_file_with_hitl_overlay(file_path=base_ref, record_seen=False, apply_default_cap=False)
-            if content.startswith(("Error reading file", "Error reading PDF")):
+            if content.startswith("Error reading "):
                 failure_blocks.append(f"- `{ref}`: {content}")
                 continue
             seen_resolved_labels.add(rel_label.lower())
@@ -706,12 +815,12 @@ def read_file(
     start_page: Optional[int] = None,
     end_page: Optional[int] = None,
 ) -> str:
-    """Read a Vault note (including pending HITL edits), PDF, or `cache://` external capture.
+    """Read a Vault note (with HITL overlays), PDF/XLSX/DOCX, `logs/email_attachments/` file, or `cache://` capture.
 
     Sliced reads prepend frontmatter/heading rules; first read in a governed section auto-injects unread `Section Instructions.md`.
 
     Args:
-        file_path: Vault-relative path, unique filename, `"cache://"`, `"cache://chat"`, `"cache://<key>"`, or cached URL.
+        file_path: Vault path, unique filename, `logs/email_attachments/<id>/<file>`, `"cache://..."`, or cached URL.
         start_line: Optional 1-indexed start line (inclusive).
         end_line: Optional 1-indexed end line (inclusive).
         start_page: Optional 1-indexed PDF start page (inclusive).
@@ -729,10 +838,10 @@ def read_file(
         and not file_path.strip().lower().startswith(("cache:", "http://", "https://"))
     ):
         from nexus.core.instruction_guard import read_raw_vault_text_with_hitl
-        from nexus.shared_tools.vault_reader import resolve_vault_note_path
+        from nexus.shared_tools.vault_reader import BINARY_DOCUMENT_EXTENSIONS, resolve_vault_note_path
 
         resolved_p, _ = resolve_vault_note_path(file_path)
-        if resolved_p is not None and resolved_p.suffix.lower() != ".pdf":
+        if resolved_p is not None and resolved_p.suffix.lower() not in BINARY_DOCUMENT_EXTENSIONS:
             rel_v = str(resolved_p.relative_to(VAULT_PATH.resolve())).replace("\\", "/")
             cached_meta = active_digests.get(rel_v.lower())
             if cached_meta is not None:
@@ -1896,6 +2005,13 @@ def _hydrate_email_message_entry(
             att_copy["text_preview"] = extracted_text[:1500]
             if att_cache_key:
                 att_copy["cache_key"] = att_cache_key
+            if len(extracted_text) > 1500:
+                att_copy["text_truncated"] = True
+                if att_cache_key:
+                    att_copy["read_full_hint"] = (
+                        f"Preview truncated ({len(extracted_text):,} chars total); "
+                        f"call read_file('{att_cache_key}') for full attachment text/tables."
+                    )
 
             section_meta = []
             if att_cache_key:
@@ -1903,8 +2019,12 @@ def _hydrate_email_message_entry(
             if att.get("saved_path"):
                 section_meta.append(f"saved: {att['saved_path']}")
             meta_suffix = f" ({', '.join(section_meta)})" if section_meta else ""
+            doc_excerpt = extracted_text[:4000]
+            if len(extracted_text) > 4000:
+                hint_key = f' — call read_file("{att_cache_key}") for full attachment' if att_cache_key else ""
+                doc_excerpt += f"\n\n[Truncated at 4,000 of {len(extracted_text):,} chars{hint_key}.]"
             extracted_doc_sections.append(
-                f"## Attachment {att_idx}: {att.get('filename', '(unnamed)')}{meta_suffix}\n\n{extracted_text[:4000]}"
+                f"## Attachment {att_idx}: {att.get('filename', '(unnamed)')}{meta_suffix}\n\n{doc_excerpt}"
             )
         sanitized_attachments.append(att_copy)
 

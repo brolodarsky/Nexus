@@ -3,17 +3,47 @@ vault_reader.py — Pure Python filesystem operations for Vault navigation and r
 No LangChain @tool decorators here. These functions can be used by any agent, CLI call, or HTTP route.
 """
 import argparse
-from datetime import datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 import difflib
+import io
 import os
+import posixpath
 import re
 import sqlite3
 import sys
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 
 from nexus.core.constants import IGNORE_DIRS, VAULT_PATH
+
+# Binary document extensions parsed via specialized extractors instead of raw UTF-8 `.read_text()`.
+BINARY_DOCUMENT_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".xlsx", ".docx"})
+
+# Office ZIP-bomb & XML safety ceilings (Roadmap #45 S5):
+# - Cap entry count, single-member uncompressed size, and total archive expansion to stop DoS/OOM bombs.
+# - Apply the compression-ratio guard only once a member/archive reaches 1 MiB so tiny repetitive XML
+#   boilerplate (e.g. 2 KB of namespace declarations compressing to ~15 B) never false-positives.
+_MAX_OFFICE_ZIP_ENTRIES: int = 500
+_MAX_OFFICE_SINGLE_MEMBER_BYTES: int = 50 * 1024 * 1024
+_MAX_OFFICE_TOTAL_UNCOMPRESSED_BYTES: int = 100 * 1024 * 1024
+_MAX_OFFICE_COMPRESSION_RATIO: float = 100.0
+_MIN_RATIO_CHECK_BYTES: int = 1024 * 1024
+_MAX_OFFICE_FILE_BYTES: int = 100 * 1024 * 1024
+_ZIP_READ_CHUNK_BYTES: int = 65_536
+
+# Built-in OOXML SpreadsheetML `numFmtId` values designating dates, datetimes, and times.
+_EXCEL_DATE_NUM_FMT_IDS: frozenset[int] = frozenset({
+    14, 15, 16, 17, 27, 28, 29, 30, 31, 36, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+})
+_EXCEL_DATETIME_NUM_FMT_IDS: frozenset[int] = frozenset({22})
+_EXCEL_TIME_NUM_FMT_IDS: frozenset[int] = frozenset({18, 19, 20, 21, 45, 46, 47})
+# OOXML namespaces used in `.xlsx` and `.docx` archives.
+_XLSX_MAIN_NS: str = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_XLSX_REL_NS: str = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_DOCX_MAIN_NS: str = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 def read_toc_content() -> str:
     """Reads the Table of Contents.md file to understand the folder structure of the Vault."""
@@ -916,6 +946,565 @@ def _read_pdf_content(
         return f"Error reading PDF file {rel_path}: {str(exc)}"
 
 
+# `raw_bytes: bytes` -> `ET.Element` parsed safely with DTD, entity expansion, and XXE blocked.
+def _parse_xml_safe(raw_bytes: bytes) -> ET.Element:
+    """Parse XML bytes safely, blocking DTDs, billion-laughs entities, and external entities (XXE)."""
+    # Prefer `defusedxml` when installed (`forbid_dtd` defaults to False, so pass all 3 flags explicitly).
+    try:
+        from defusedxml import ElementTree as SafeET
+
+        return SafeET.fromstring(
+            raw_bytes,
+            forbid_dtd=True,
+            forbid_entities=True,
+            forbid_external=True,
+        )
+    except ImportError:
+        pass
+
+    # Pure-stdlib fallback: reject DTD/ENTITY declarations across UTF-8 and UTF-16 encodings before parsing.
+    raw_lower = raw_bytes.lower()
+    raw_ascii_folded = raw_lower.replace(b"\x00", b"")
+    if b"<!doctype" in raw_ascii_folded or b"<!entity" in raw_ascii_folded:
+        raise ValueError("Refusing XML payload containing forbidden DTD or ENTITY declarations.")
+    return ET.fromstring(raw_bytes)
+
+
+# `zf: zipfile.ZipFile` -> `Dict[str, zipfile.ZipInfo]` mapping normalized POSIX member paths to validated headers.
+def _validate_office_zip_archive(zf: zipfile.ZipFile) -> Dict[str, zipfile.ZipInfo]:
+    """Validate an OOXML ZIP archive's entry count, encryption flags, path safety, and zip-bomb limits."""
+    infos = zf.infolist()
+    if len(infos) > _MAX_OFFICE_ZIP_ENTRIES:
+        raise ValueError(
+            f"Office archive exceeds max entry count ({len(infos)} > {_MAX_OFFICE_ZIP_ENTRIES})."
+        )
+
+    members: Dict[str, zipfile.ZipInfo] = {}
+    total_uncompressed = 0
+    total_compressed = 0
+
+    for info in infos:
+        if info.is_dir():
+            continue
+        # Bit 0 (`0x1`) flags encrypted ZIP members; reject rather than prompting or failing mid-stream.
+        if info.flag_bits & 0x1:
+            raise ValueError(f"Office archive contains encrypted member '{info.filename}'.")
+
+        norm_name = posixpath.normpath(info.filename.replace("\\", "/")).lstrip("/")
+        if not norm_name or norm_name == "." or ".." in norm_name.split("/"):
+            raise ValueError(f"Office archive contains unsafe member path '{info.filename}'.")
+        if norm_name in members:
+            raise ValueError(f"Office archive contains duplicate member '{norm_name}'.")
+
+        if info.file_size < 0 or info.compress_size < 0:
+            raise ValueError(f"Office archive contains invalid size header for '{norm_name}'.")
+        if info.file_size > _MAX_OFFICE_SINGLE_MEMBER_BYTES:
+            raise ValueError(
+                f"Office archive member '{norm_name}' exceeds single-member limit "
+                f"({info.file_size:,} > {_MAX_OFFICE_SINGLE_MEMBER_BYTES:,} bytes)."
+            )
+        if info.file_size >= _MIN_RATIO_CHECK_BYTES:
+            ratio = info.file_size / max(1, info.compress_size)
+            if ratio > _MAX_OFFICE_COMPRESSION_RATIO:
+                raise ValueError(
+                    f"Office archive member '{norm_name}' exceeds compression-ratio limit "
+                    f"({ratio:.1f}x > {_MAX_OFFICE_COMPRESSION_RATIO:.0f}x)."
+                )
+
+        total_uncompressed += info.file_size
+        total_compressed += info.compress_size
+        if total_uncompressed > _MAX_OFFICE_TOTAL_UNCOMPRESSED_BYTES:
+            raise ValueError(
+                f"Office archive exceeds total uncompressed size limit "
+                f"({total_uncompressed:,} > {_MAX_OFFICE_TOTAL_UNCOMPRESSED_BYTES:,} bytes)."
+            )
+        members[norm_name] = info
+
+    if total_uncompressed >= _MIN_RATIO_CHECK_BYTES:
+        archive_ratio = total_uncompressed / max(1, total_compressed)
+        if archive_ratio > _MAX_OFFICE_COMPRESSION_RATIO:
+            raise ValueError(
+                f"Office archive exceeds total compression-ratio limit "
+                f"({archive_ratio:.1f}x > {_MAX_OFFICE_COMPRESSION_RATIO:.0f}x)."
+            )
+
+    return members
+
+
+# `budget: Dict[str, int]` tracks cumulative actual decompressed bytes across all members read in one archive,
+# preventing attackers from defeating header checks via spoofed `ZipInfo.file_size` values.
+def _read_zip_member_safe(zf: zipfile.ZipFile, info: zipfile.ZipInfo, budget: Dict[str, int]) -> bytes:
+    """Stream-read a validated ZIP member while enforcing actual decompressed byte and ratio caps."""
+    chunks: List[bytes] = []
+    member_read = 0
+    with zf.open(info, "r") as stream:
+        while True:
+            chunk = stream.read(_ZIP_READ_CHUNK_BYTES)
+            if not chunk:
+                break
+            chunk_len = len(chunk)
+            member_read += chunk_len
+            budget["total_read"] += chunk_len
+            if member_read > _MAX_OFFICE_SINGLE_MEMBER_BYTES:
+                raise ValueError(
+                    f"Office archive member '{info.filename}' exceeded single-member limit during decompression."
+                )
+            if budget["total_read"] > _MAX_OFFICE_TOTAL_UNCOMPRESSED_BYTES:
+                raise ValueError(
+                    "Office archive exceeded total uncompressed size limit during decompression."
+                )
+            chunks.append(chunk)
+
+    if member_read >= _MIN_RATIO_CHECK_BYTES:
+        actual_ratio = member_read / max(1, info.compress_size)
+        if actual_ratio > _MAX_OFFICE_COMPRESSION_RATIO:
+            raise ValueError(
+                f"Office archive member '{info.filename}' exceeded compression-ratio limit during decompression "
+                f"({actual_ratio:.1f}x > {_MAX_OFFICE_COMPRESSION_RATIO:.0f}x)."
+            )
+    return b"".join(chunks)
+
+
+# `format_code: str` is an Excel custom number format string (e.g. `"mm/dd/yyyy"`, `"$#,##0.00"`).
+# -> Optional[str] returns `"date"`, `"datetime"`, `"time"`, or `None` for non-date numeric/text formats.
+def _classify_excel_num_fmt(format_code: str) -> Optional[str]:
+    """Classify an Excel custom `formatCode` positive section as date, datetime, time, or non-temporal."""
+    positive_section = (format_code or "").split(";", 1)[0]
+    # Remove quoted literals (`"days"`), escaped chars (`\.`), and bracketed metadata (`[Red]`, `[$-409]`).
+    cleaned = re.sub(r'"[^"]*"', "", positive_section)
+    cleaned = re.sub(r"\\.", "", cleaned)
+    cleaned = re.sub(r"\[[^\]]*\]", "", cleaned).lower()
+    if not cleaned:
+        return None
+
+    has_date = bool(re.search(r"(?:y|d|m{3,})", cleaned))
+    has_time = bool(re.search(r"(?:h|s)", cleaned))
+    if has_date and has_time:
+        return "datetime"
+    if has_date:
+        return "date"
+    if has_time:
+        return "time"
+    return None
+
+
+# `raw_val: str` is the XML `<v>` string; `fmt_kind: str` is `"date"` | `"datetime"` | `"time"`.
+# `date1904: bool` switches between Mac 1904 epoch and Windows 1900 epoch (adjusting for Lotus 1-2-3's leap bug).
+def _format_excel_serial_date(raw_val: str, fmt_kind: str, date1904: bool) -> str:
+    """Convert an Excel numeric date/time serial into ISO-8601 (`YYYY-MM-DD`, `YYYY-MM-DD HH:MM[:SS]`, or `HH:MM[:SS]`)."""
+    try:
+        serial = float(raw_val)
+    except (ValueError, TypeError):
+        return raw_val
+    if not (0.0 <= serial < 2_958_466.0):
+        return raw_val
+
+    int_part = int(serial)
+    frac_part = serial - int_part
+    total_seconds = round(frac_part * 86_400)
+    if total_seconds >= 86_400:
+        int_part += 1
+        total_seconds = 0
+
+    if fmt_kind == "time" and int_part == 0:
+        hh, rem = divmod(total_seconds, 3600)
+        mm, ss = divmod(rem, 60)
+        return f"{hh:02d}:{mm:02d}:{ss:02d}" if ss else f"{hh:02d}:{mm:02d}"
+
+    if int_part == 0:
+        return raw_val
+    if date1904:
+        base_date = date(1904, 1, 1) + timedelta(days=int_part)
+    elif int_part < 60:
+        base_date = date(1900, 1, 1) + timedelta(days=int_part - 1)
+    elif int_part == 60:
+        # Preserve Excel's non-existent 1900-02-29 Lotus 1-2-3 compatibility serial without raising ValueError.
+        return raw_val
+    else:
+        base_date = date(1899, 12, 30) + timedelta(days=int_part)
+
+    date_str = base_date.isoformat()
+    if fmt_kind == "datetime" or (fmt_kind == "date" and total_seconds > 0):
+        hh, rem = divmod(total_seconds, 3600)
+        mm, ss = divmod(rem, 60)
+        return f"{date_str} {hh:02d}:{mm:02d}:{ss:02d}" if ss else f"{date_str} {hh:02d}:{mm:02d}"
+    return date_str
+
+
+# Recursively concatenate `<t>` text descendants while skipping phonetic ruby annotations (`<rPh>`).
+def _collect_xlsx_text(elem: ET.Element) -> str:
+    """Extract concatenated text from an OOXML `<si>` or `<is>` element, ignoring `<rPh>` phonetic runs."""
+    parts: List[str] = []
+    if elem.tag == f"{_XLSX_MAIN_NS}rPh":
+        return ""
+    if elem.tag == f"{_XLSX_MAIN_NS}t" and elem.text:
+        parts.append(elem.text)
+    for child in elem:
+        parts.append(_collect_xlsx_text(child))
+    return "".join(parts)
+
+
+# `data: bytes` is raw `.xlsx` ZIP/XML archive content; `filename: str` labels empty/fallback diagnostics.
+# -> str returns a sheet-inventory banner plus GFM pipe-delimited tables parsed safely with stdlib ZIP + XML guards.
+def extract_xlsx_bytes_to_markdown(data: bytes, filename: str) -> str:
+    """Extract sheet inventory and GFM tables (with Excel serial-date formatting) from `.xlsx` bytes."""
+    def _col_ref_to_idx(cell_ref: str) -> int:
+        # Convert base-26 column letters (e.g. `'AB12'` -> `27`) into a 0-based column index.
+        letters = "".join(ch for ch in cell_ref if ch.isalpha()).upper()
+        col_idx = 0
+        for ch in letters:
+            col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
+        return max(0, col_idx - 1)
+
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        members = _validate_office_zip_archive(zf)
+        budget: Dict[str, int] = {"total_read": 0}
+
+        # 1. Parse `xl/styles.xml` so `cell/@s` style indices map to date/datetime/time formats when applicable.
+        style_fmt_kinds: List[Optional[str]] = []
+        if "xl/styles.xml" in members:
+            styles_root = _parse_xml_safe(_read_zip_member_safe(zf, members["xl/styles.xml"], budget))
+            custom_fmts: Dict[int, str] = {}
+            for nf in styles_root.findall(f".//{_XLSX_MAIN_NS}numFmts/{_XLSX_MAIN_NS}numFmt"):
+                raw_id = nf.attrib.get("numFmtId", "")
+                if raw_id.isdigit():
+                    custom_fmts[int(raw_id)] = nf.attrib.get("formatCode", "")
+            for xf in styles_root.findall(f".//{_XLSX_MAIN_NS}cellXfs/{_XLSX_MAIN_NS}xf"):
+                raw_id = xf.attrib.get("numFmtId", "")
+                fmt_kind: Optional[str] = None
+                if raw_id.isdigit():
+                    fid = int(raw_id)
+                    if fid in _EXCEL_DATETIME_NUM_FMT_IDS:
+                        fmt_kind = "datetime"
+                    elif fid in _EXCEL_DATE_NUM_FMT_IDS:
+                        fmt_kind = "date"
+                    elif fid in _EXCEL_TIME_NUM_FMT_IDS:
+                        fmt_kind = "time"
+                    elif fid in custom_fmts:
+                        fmt_kind = _classify_excel_num_fmt(custom_fmts[fid])
+                style_fmt_kinds.append(fmt_kind)
+
+        # 2. Load shared string table (`xl/sharedStrings.xml`) referenced by `t="s"` cells.
+        shared_strings: List[str] = []
+        if "xl/sharedStrings.xml" in members:
+            ss_root = _parse_xml_safe(_read_zip_member_safe(zf, members["xl/sharedStrings.xml"], budget))
+            for si in ss_root.findall(f"{_XLSX_MAIN_NS}si"):
+                shared_strings.append(_collect_xlsx_text(si))
+
+        # 3. Resolve ordered `(sheet_name, member_path)` pairs and epoch (`date1904`) from `workbook.xml` + `.rels`.
+        rels_map: Dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in members:
+            rels_root = _parse_xml_safe(_read_zip_member_safe(zf, members["xl/_rels/workbook.xml.rels"], budget))
+            for rel in rels_root:
+                rid = rel.attrib.get("Id", "")
+                raw_target = rel.attrib.get("Target", "").replace("\\", "/")
+                if not raw_target:
+                    continue
+                if raw_target.startswith("/"):
+                    norm_target = posixpath.normpath(raw_target.lstrip("/"))
+                else:
+                    norm_target = posixpath.normpath(posixpath.join("xl", raw_target))
+                if rid and not norm_target.startswith("..") and norm_target in members:
+                    rels_map[rid] = norm_target
+
+        date1904 = False
+        sheet_targets: List[Tuple[str, str]] = []
+        if "xl/workbook.xml" in members:
+            wb_root = _parse_xml_safe(_read_zip_member_safe(zf, members["xl/workbook.xml"], budget))
+            wb_pr = wb_root.find(f"{_XLSX_MAIN_NS}workbookPr")
+            if wb_pr is not None:
+                date1904 = wb_pr.attrib.get("date1904", "").strip().lower() in ("1", "true")
+            for idx, sheet_el in enumerate(wb_root.findall(f".//{_XLSX_MAIN_NS}sheet"), start=1):
+                s_name = sheet_el.attrib.get("name") or f"Sheet{idx}"
+                rid = sheet_el.attrib.get(f"{_XLSX_REL_NS}id", "")
+                target = rels_map.get(rid) or f"xl/worksheets/sheet{idx}.xml"
+                if target in members:
+                    sheet_targets.append((s_name, target))
+
+        if not sheet_targets:
+            ws_paths = sorted(n for n in members if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+            sheet_targets = [(posixpath.basename(p), p) for p in ws_paths]
+
+        # 4. Parse each worksheet and track compact inventory stats for line-1 orientation.
+        inventory_parts: List[str] = []
+        rendered_sheets: List[str] = []
+        for s_name, ws_path in sheet_targets:
+            ws_root = _parse_xml_safe(_read_zip_member_safe(zf, members[ws_path], budget))
+            parsed_rows: List[List[str]] = []
+            max_cols = 0
+
+            for row_el in ws_root.findall(f".//{_XLSX_MAIN_NS}row"):
+                row_cells: Dict[int, str] = {}
+                for cell_el in row_el.findall(f"{_XLSX_MAIN_NS}c"):
+                    ref = cell_el.attrib.get("r", "")
+                    col_idx = _col_ref_to_idx(ref) if ref else (max(row_cells.keys(), default=-1) + 1)
+                    cell_type = cell_el.attrib.get("t", "")
+                    val_str = ""
+
+                    if cell_type == "inlineStr":
+                        is_el = cell_el.find(f"{_XLSX_MAIN_NS}is")
+                        val_str = _collect_xlsx_text(is_el if is_el is not None else cell_el)
+                    else:
+                        v_el = cell_el.find(f"{_XLSX_MAIN_NS}v")
+                        raw_val = (v_el.text or "") if v_el is not None else ""
+                        if cell_type == "s" and raw_val.isdigit():
+                            s_idx = int(raw_val)
+                            val_str = shared_strings[s_idx] if 0 <= s_idx < len(shared_strings) else raw_val
+                        elif cell_type == "b":
+                            val_str = "TRUE" if raw_val == "1" else "FALSE"
+                        elif cell_type in ("str", "e"):
+                            val_str = raw_val
+                        elif raw_val:
+                            # Apply Excel serial-date conversion only when the cell's style `xf` is temporal.
+                            style_attr = cell_el.attrib.get("s", "")
+                            fmt_kind = (
+                                style_fmt_kinds[int(style_attr)]
+                                if style_attr.isdigit() and 0 <= int(style_attr) < len(style_fmt_kinds)
+                                else None
+                            )
+                            val_str = (
+                                _format_excel_serial_date(raw_val, fmt_kind, date1904)
+                                if fmt_kind is not None
+                                else raw_val
+                            )
+                        else:
+                            # Surface uncached formulas rather than silently dropping cells written without recalc.
+                            f_el = cell_el.find(f"{_XLSX_MAIN_NS}f")
+                            if f_el is not None and f_el.text:
+                                val_str = f"={f_el.text.strip()}"
+
+                    cleaned_val = re.sub(r"\s+", " ", val_str).strip().replace("|", "\\|")
+                    if cleaned_val:
+                        row_cells[col_idx] = cleaned_val
+
+                if row_cells:
+                    row_width = max(row_cells.keys()) + 1
+                    max_cols = max(max_cols, row_width)
+                    parsed_rows.append([row_cells.get(c, "") for c in range(row_width)])
+
+            if not parsed_rows:
+                inventory_parts.append(f"`{s_name}` (empty)")
+                continue
+
+            inventory_parts.append(f"`{s_name}` ({len(parsed_rows)} rows × {max_cols} cols)")
+            md_lines: List[str] = [f"#### Sheet: {s_name}"]
+            for r_i, r_vals in enumerate(parsed_rows):
+                # Pad ragged trailing cells so every GFM table row has identical column count.
+                padded = r_vals + [""] * (max_cols - len(r_vals))
+                md_lines.append("| " + " | ".join(padded) + " |")
+                if r_i == 0:
+                    md_lines.append("| " + " | ".join(["---"] * max_cols) + " |")
+            rendered_sheets.append("\n".join(md_lines))
+
+        if not sheet_targets:
+            return f"[Empty XLSX attachment: {filename}]"
+        inv_banner = f"**Sheets ({len(sheet_targets)}):** " + ", ".join(inventory_parts)
+        if not rendered_sheets:
+            return f"{inv_banner}\n\n[No non-empty cells in workbook: {filename}]"
+        return inv_banner + "\n\n" + "\n\n".join(rendered_sheets)
+
+
+# Recursively extract inline WordprocessingML text runs while skipping deleted tracked changes (`w:del`).
+def _extract_docx_inline_text(elem: ET.Element) -> str:
+    """Collect visible text from a Word `<w:p>` element (preserving tabs/breaks, skipping `<w:del>` / `<w:instrText>`)."""
+    tag = elem.tag
+    if tag in (f"{_DOCX_MAIN_NS}del", f"{_DOCX_MAIN_NS}instrText", f"{_DOCX_MAIN_NS}pPr"):
+        return ""
+    if tag == f"{_DOCX_MAIN_NS}t":
+        return elem.text or ""
+    if tag == f"{_DOCX_MAIN_NS}tab":
+        return "\t"
+    if tag in (f"{_DOCX_MAIN_NS}br", f"{_DOCX_MAIN_NS}cr"):
+        return "\n"
+    return "".join(_extract_docx_inline_text(child) for child in elem)
+
+
+def _format_docx_paragraph(p_el: ET.Element) -> str:
+    """Render one Word `<w:p>` paragraph as plain text, Markdown heading (`#`..`######`), or `- ` list item."""
+    text = _extract_docx_inline_text(p_el).strip()
+    if not text:
+        return ""
+    p_pr = p_el.find(f"{_DOCX_MAIN_NS}pPr")
+    if p_pr is not None:
+        p_style = p_pr.find(f"{_DOCX_MAIN_NS}pStyle")
+        style_val = (p_style.attrib.get(f"{_DOCX_MAIN_NS}val", "") if p_style is not None else "").strip().lower()
+        heading_match = re.fullmatch(r"heading\s*([1-6])", style_val)
+        if heading_match:
+            return f"{'#' * int(heading_match.group(1))} {text}"
+        if style_val == "title":
+            return f"# {text}"
+        if p_pr.find(f"{_DOCX_MAIN_NS}numPr") is not None:
+            return f"- {text}"
+    return text
+
+
+def _format_docx_table(tbl_el: ET.Element) -> str:
+    """Render a Word `<w:tbl>` element as a GFM pipe-delimited table honoring `w:gridSpan` column widths."""
+    parsed_rows: List[List[str]] = []
+    max_cols = 0
+    for tr_el in tbl_el.findall(f"{_DOCX_MAIN_NS}tr"):
+        row_cells: List[str] = []
+        for tc_el in tr_el.findall(f"{_DOCX_MAIN_NS}tc"):
+            # Flatten nested paragraphs/tables inside a cell so pipe-delimited GFM rows never split mid-cell.
+            cell_parts: List[str] = []
+            for child in tc_el:
+                if child.tag == f"{_DOCX_MAIN_NS}p":
+                    pt = _extract_docx_inline_text(child).strip()
+                    if pt:
+                        cell_parts.append(pt)
+                elif child.tag == f"{_DOCX_MAIN_NS}tbl":
+                    nested = _format_docx_table(child)
+                    if nested:
+                        cell_parts.append(nested)
+            cell_text = re.sub(r"\s+", " ", " ".join(cell_parts)).strip().replace("|", "\\|")
+            row_cells.append(cell_text)
+
+            # Respect merged horizontal spans (`<w:gridSpan w:val="N"/>`) so subsequent cells stay aligned.
+            tc_pr = tc_el.find(f"{_DOCX_MAIN_NS}tcPr")
+            grid_span_el = tc_pr.find(f"{_DOCX_MAIN_NS}gridSpan") if tc_pr is not None else None
+            if grid_span_el is not None:
+                raw_span = grid_span_el.attrib.get(f"{_DOCX_MAIN_NS}val", "")
+                if raw_span.isdigit() and int(raw_span) > 1:
+                    row_cells.extend([""] * (int(raw_span) - 1))
+
+        if any(row_cells):
+            max_cols = max(max_cols, len(row_cells))
+            parsed_rows.append(row_cells)
+
+    if not parsed_rows or max_cols == 0:
+        return ""
+    md_lines: List[str] = []
+    for r_i, r_vals in enumerate(parsed_rows):
+        padded = r_vals + [""] * (max_cols - len(r_vals))
+        md_lines.append("| " + " | ".join(padded) + " |")
+        if r_i == 0:
+            md_lines.append("| " + " | ".join(["---"] * max_cols) + " |")
+    return "\n".join(md_lines)
+
+
+def _walk_docx_blocks(container: ET.Element, out_parts: List[str]) -> None:
+    """Walk Word `<w:body>` (and `<w:sdtContent>` wrappers) emitting paragraphs and tables in reading order."""
+    for child in container:
+        if child.tag == f"{_DOCX_MAIN_NS}p":
+            para = _format_docx_paragraph(child)
+            if para:
+                out_parts.append(para)
+        elif child.tag == f"{_DOCX_MAIN_NS}tbl":
+            table_md = _format_docx_table(child)
+            if table_md:
+                out_parts.append(table_md)
+        elif child.tag == f"{_DOCX_MAIN_NS}sdt":
+            sdt_content = child.find(f"{_DOCX_MAIN_NS}sdtContent")
+            if sdt_content is not None:
+                _walk_docx_blocks(sdt_content, out_parts)
+
+
+# `data: bytes` is raw `.docx` ZIP/XML payload; `filename: str` labels empty-document diagnostics.
+# -> str returns Markdown paragraphs and `w:tbl` tables in exact reading order using stdlib ZIP + safe XML parsing.
+def extract_docx_bytes_to_markdown(data: bytes, filename: str) -> str:
+    """Extract paragraphs and GFM tables in reading order from `.docx` bytes with zip-bomb and XXE guards."""
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        members = _validate_office_zip_archive(zf)
+        if "word/document.xml" not in members:
+            raise ValueError(f"DOCX archive '{filename}' is missing 'word/document.xml'.")
+        budget: Dict[str, int] = {"total_read": 0}
+        doc_root = _parse_xml_safe(_read_zip_member_safe(zf, members["word/document.xml"], budget))
+
+    body = doc_root.find(f"{_DOCX_MAIN_NS}body")
+    if body is None:
+        return f"[Empty DOCX attachment: {filename}]"
+
+    parts: List[str] = []
+    _walk_docx_blocks(body, parts)
+    return "\n\n".join(parts) if parts else f"[Empty DOCX attachment: {filename}]"
+
+
+# Format extracted binary-document Markdown (`.xlsx`/`.docx`) with `start_line`/`end_line` slicing and default caps.
+def _format_extracted_document_output(
+    rel_path: Path,
+    extracted_text: str,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+    apply_default_cap: bool = True,
+    header_prefix: str = "File",
+) -> str:
+    """Apply line slicing and `EngineSettings` unbounded truncation banners to extracted Office Markdown."""
+    all_lines = extracted_text.splitlines()
+    total_lines = len(all_lines)
+    s_idx = max(0, (start_line - 1) if start_line and start_line > 0 else 0)
+    was_truncated = False
+
+    if end_line is not None:
+        e_idx = min(total_lines, end_line)
+    elif apply_default_cap and total_lines > 0:
+        from nexus.core.config import EngineSettings
+
+        cfg = EngineSettings()
+        e_idx, was_truncated = compute_unbounded_read_end_idx(
+            all_lines,
+            s_idx,
+            max_lines=max(1, int(cfg.nexus_read_file_default_max_lines or 250)),
+            max_chars=max(500, int(cfg.nexus_read_file_default_max_chars or 14_000)),
+        )
+    else:
+        e_idx = total_lines
+
+    rel_norm = str(rel_path).replace("\\", "/")
+    if start_line is not None or end_line is not None or was_truncated:
+        selected = "\n".join(all_lines[s_idx:e_idx])
+        header = f"--- {header_prefix}: {rel_path} (lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
+        if was_truncated:
+            outline = format_heading_outline(extracted_text)
+            outline_block = f"\n{outline}" if outline else ""
+            footer = (
+                f"\n\n[Truncated: showing lines {s_idx + 1}–{e_idx} of {total_lines} "
+                f"({len(selected):,} of {len(extracted_text):,} chars). "
+                f"Use `read_file(\"{rel_norm}\", start_line={e_idx + 1}, end_line=...)` to inspect remaining sections.]"
+                f"{outline_block}"
+            )
+            return f"{header}\n\n{selected}{footer}"
+        return f"{header}\n\n{selected}"
+
+    return f"--- {header_prefix}: {rel_path} ---\n\n{extracted_text}"
+
+
+def _read_office_content(
+    office_path: Path,
+    rel_path: Path,
+    kind: str,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+    apply_default_cap: bool = True,
+    header_prefix: str = "File",
+) -> str:
+    """Safely read an `.xlsx` or `.docx` file from disk and render it as line-sliceable Markdown."""
+    kind_upper = kind.upper()
+    try:
+        file_size = office_path.stat().st_size
+        if file_size > _MAX_OFFICE_FILE_BYTES:
+            return (
+                f"Error reading {kind_upper} file {rel_path}: "
+                f"file size ({file_size:,} bytes) exceeds {_MAX_OFFICE_FILE_BYTES:,}-byte cap."
+            )
+        raw_bytes = office_path.read_bytes()
+        if kind == "xlsx":
+            extracted = extract_xlsx_bytes_to_markdown(raw_bytes, office_path.name)
+        elif kind == "docx":
+            extracted = extract_docx_bytes_to_markdown(raw_bytes, office_path.name)
+        else:
+            return f"Error reading {kind_upper} file {rel_path}: unsupported Office format '{kind}'."
+        return _format_extracted_document_output(
+            rel_path=rel_path,
+            extracted_text=extracted,
+            start_line=start_line,
+            end_line=end_line,
+            apply_default_cap=apply_default_cap,
+            header_prefix=header_prefix,
+        )
+    except Exception as exc:
+        return f"Error reading {kind_upper} file {rel_path}: {str(exc)}"
+
+
 def read_note_content(
     note_path: str,
     domain_path: Optional[str] = None,
@@ -925,7 +1514,7 @@ def read_note_content(
     end_page: Optional[int] = None,
     apply_default_cap: bool = True,
 ) -> str:
-    """Reads the contents of a specific note or file in the Vault (supports Markdown, text, and PDF documents).
+    """Reads the contents of a specific note or file in the Vault (supports Markdown, text, PDF, XLSX, and DOCX documents).
 
     When `end_line` is omitted (an unbounded read) and `apply_default_cap=True`, enforces `EngineSettings`
     line/character ceilings (`nexus_read_file_default_max_lines`, `nexus_read_file_default_max_chars`),
@@ -951,8 +1540,9 @@ def read_note_content(
         except ValueError:
             rel_path = resolved_path
 
-        # Check if target is a binary PDF document
-        if resolved_path.suffix.lower() == ".pdf":
+        # Dispatch binary document formats to safe specialized extractors before UTF-8 `.read_text()`.
+        suffix_low = resolved_path.suffix.lower()
+        if suffix_low == ".pdf":
             return _read_pdf_content(
                 resolved_path,
                 rel_path=rel_path,
@@ -960,6 +1550,15 @@ def read_note_content(
                 end_page=end_page,
                 start_line=start_line,
                 end_line=end_line,
+            )
+        if suffix_low in (".xlsx", ".docx"):
+            return _read_office_content(
+                resolved_path,
+                rel_path=rel_path,
+                kind=suffix_low[1:],
+                start_line=start_line,
+                end_line=end_line,
+                apply_default_cap=apply_default_cap,
             )
 
         content = resolved_path.read_text(encoding="utf-8")
@@ -1571,7 +2170,7 @@ def search_within(
             return err
         if root_path:
             resolved_note, note_err = resolve_vault_note_path(root_path)
-            if resolved_note is not None and resolved_note.suffix.lower() != ".pdf":
+            if resolved_note is not None and resolved_note.suffix.lower() not in BINARY_DOCUMENT_EXTENSIONS:
                 single_file_target = resolved_note
                 err = None
             elif note_err and "Multiple files found" in note_err:
