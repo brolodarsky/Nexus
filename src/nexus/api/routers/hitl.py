@@ -18,6 +18,7 @@ from nexus.core.hitl_queue import (
     MergeConflictError,
 )
 from nexus.core.constants import PROJECT_ROOT
+from nexus.core.vault_sync import schedule_vault_sync
 
 router = APIRouter()
 
@@ -116,6 +117,8 @@ async def approve_tx(tx_id: int, force: bool = False):
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"Failed to write file: {str(e)}")
 
+    # Schedule a debounced private `Vault/.git` commit + push so approved edits back up automatically.
+    schedule_vault_sync(reason=f"hitl_approve:{tx_id}")
     return {"status": "success", "message": "Transaction approved and applied", **result}
 
 @router.post("/{tx_id}/rollback")
@@ -127,6 +130,8 @@ async def rollback_tx(tx_id: int, force: bool = False):
         _raise_http_for(err)
     except OSError as e:
         raise HTTPException(status_code=500, detail=f"Failed to restore file: {str(e)}")
+    # Keep the private `Vault/.git` history aligned when a previously approved revision is undone.
+    schedule_vault_sync(reason=f"hitl_rollback:{tx_id}")
     return {"status": "success", "message": "Transaction rolled back", **result}
 
 @router.post("/{tx_id}/rebase")

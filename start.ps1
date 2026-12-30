@@ -116,6 +116,10 @@ for ($i = 1; $i -le $maxRetries; $i++) {
                 Write-Host "  [i] Telegram Mobile Bridge: Standby (set TELEGRAM_BOT_TOKEN in .env to enable)" -ForegroundColor DarkGray
             }
         }
+        # Display private Vault auto-sync status returned by /api/health
+        if ($health.vault_sync -and $health.vault_sync.enabled) {
+            Write-Host "  [✓] Vault Auto-Sync: Active (debounced HITL + $($health.vault_sync.interval_minutes)m sweep)" -ForegroundColor Green
+        }
         $backendReady = $true
         break
     } catch {

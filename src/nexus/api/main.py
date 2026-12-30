@@ -17,6 +17,11 @@ from nexus.core.config import warn_if_langsmith_enabled
 from nexus.core.hitl_queue import prune_hitl_history
 from nexus.core.logger import logger
 from nexus.core.run_logger import reconcile_interrupted_runs
+from nexus.core.vault_sync import (
+    get_vault_sync_public_status,
+    start_vault_sync_worker,
+    stop_vault_sync_worker,
+)
 from nexus.shared_tools.telegram_bridge import (
     get_telegram_bridge_status,
     start_telegram_poller,
@@ -70,9 +75,11 @@ async def lifespan(app: FastAPI):
     except Exception as exc:
         logger.warning(f"Failed to prune ephemeral staging caches on startup: {exc}")
     await start_telegram_poller()
+    await start_vault_sync_worker()
     try:
         yield
     finally:
+        await stop_vault_sync_worker()
         await stop_telegram_poller()
 
 
@@ -137,6 +144,8 @@ async def health_check():
         "version": "2.0.0",
         "auth_enabled": True,
         "telegram": get_telegram_bridge_status(),
+        # Privacy-redacted status only (`S6`): omits note filenames, commit messages, stderr, and disk paths.
+        "vault_sync": get_vault_sync_public_status(),
     }
 
 

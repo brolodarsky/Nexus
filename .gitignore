@@ -34,11 +34,13 @@ Vault/*/*/*/*/*
 # Un-ignore directories so Git can traverse them for .gitkeep files
 !Vault/**/
 
+# Re-ignore Vault internal/staging directories so nested .gitignore rules never leak into root Git
+Vault/.obsidian/
+Vault/.trash/
+Vault/**/Staging_Exports/
+
 # Keep the folder skeleton tracked (empty-folder markers)
 !Vault/**/.gitkeep
-
-# Keep the Table of Contents — the public cognitive map
-!Vault/Table of Contents.md
 
 # ─────────────────────────────────────────────────
 # Secrets and Credentials

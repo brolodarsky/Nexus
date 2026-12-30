@@ -101,6 +101,13 @@ class EngineSettings(BaseSettings):
     # (`email_attachments`, `browser_media`, `pdf_work`, `pdf_outputs`, `media_audio`, `tts_audio`). Never touches `logs/uploads/` or DBs.
     # Overridden in `.env` via `NEXUS_EPHEMERAL_CACHE_RETENTION_DAYS`; setting `<= 0` disables automatic pruning.
     nexus_ephemeral_cache_retention_days: int = 14
+    # Two-layer private `Vault/.git` auto-sync (`src/nexus/core/vault_sync.py`):
+    # - nexus_vault_autosync_enabled: Master switch for FastAPI's debounced HITL + periodic background sync worker.
+    # - nexus_vault_autosync_debounce_seconds: Quiet-period delay batching rapid HITL approvals/rollbacks into one commit.
+    # - nexus_vault_autosync_interval_minutes: Periodic sweep cadence catching direct Obsidian edits (<= 0 disables sweep).
+    nexus_vault_autosync_enabled: bool = True
+    nexus_vault_autosync_debounce_seconds: int = 60
+    nexus_vault_autosync_interval_minutes: int = 30
     # GUI Cloud Text-to-Speech (OpenAI Audio Speech API — `src/nexus/core/tts.py`, `/api/tts/*`):
     # - nexus_tts_model: Default synthesis model (`NEXUS_TTS_MODEL` in `.env`; supports `gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`).
     # - nexus_tts_voice: Default voice preset (`NEXUS_TTS_VOICE` in `.env`; e.g. `coral`, `sage`, `alloy`).

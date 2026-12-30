@@ -2,12 +2,14 @@
 vault.py — Vault exploration routes.
 Exposes the Vault's structure and note contents over HTTP for the Control Panel.
 """
+import asyncio
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 import os
 import re
 from pathlib import Path
 from nexus.core.constants import VAULT_PATH, IGNORE_DIRS
+from nexus.core.vault_sync import get_vault_sync_status, sync_vault_repo
 
 router = APIRouter()
 
@@ -28,6 +30,31 @@ class SearchResult(BaseModel):
     results: str
     keyword: str
     path: str | None
+
+
+class VaultSyncRequest(BaseModel):
+    push: bool = True
+    dry_run: bool = False
+
+
+# ── Private Vault Git Sync Routes (Authenticated) ────────────
+
+@router.get("/sync/status")
+async def vault_sync_status():
+    """Return full diagnostic status for the automated private `Vault/.git` sync engine."""
+    return await asyncio.to_thread(get_vault_sync_status, include_scheduled_task=True)
+
+
+@router.post("/sync")
+async def trigger_vault_sync(body: VaultSyncRequest | None = None):
+    """Run an immediate private `Vault/.git` sync (commit/push or dry-run preview)."""
+    eff_body = body or VaultSyncRequest()
+    return await asyncio.to_thread(
+        sync_vault_repo,
+        trigger="api",
+        push=eff_body.push,
+        dry_run=eff_body.dry_run,
+    )
 
 
 # ── Routes ────────────────────────────────────────────────────

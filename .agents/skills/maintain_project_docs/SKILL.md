@@ -11,7 +11,6 @@ description: Keep README.md, AGENTS.md, and CHANGELOG.md in sync whenever the pr
 - A `.py` script is added, removed, or significantly changed.
 - An agentic skill or workflow is added, removed, or significantly changed.
 - `/Vault` folder structure is changed.
-- 'Table of Contents.md' high-level structure (H1/H2) is significantly changed. (Routine note links do NOT count).
 
 **CRITICAL RULES FOR DOCUMENTATION INTEGRITY:**
 1. **AGENTS.md Maintenance:** `AGENTS.md` serves as your developer agent constitution. Do NOT compile skills, workflows, or tools into it. Keep it strictly focused on the core developer guidelines, rules, and core engine architectural principles.
