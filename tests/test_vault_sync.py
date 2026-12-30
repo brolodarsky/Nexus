@@ -309,3 +309,136 @@ def test_health_redaction_vs_authenticated_vault_sync_status(tmp_path: Path, mon
     body = auth_res.json()
     assert body["last_commit_message"].endswith("[2026-12-30 16:40]")
     assert body["scheduled_task"]["task_name"] == "Nexus-VaultAutoSync"
+
+
+def _init_mock_hitl_db(db_path: Path) -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE transactions (
+            id INTEGER PRIMARY KEY,
+            reasoning TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE revisions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tx_id INTEGER NOT NULL,
+            applied_content TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE hitl_outcomes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            tx_id INTEGER NOT NULL,
+            outcome TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            target_file TEXT NOT NULL,
+            destination_file TEXT,
+            conversation_id TEXT,
+            forced INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_hitl_reasoning_piped_into_git_commit_body_with_manual_and_drift_tags(tmp_path: Path):
+    import sqlite3
+
+    work, remote = _init_repo_with_bare_remote(tmp_path)
+    state_file = tmp_path / "state.json"
+    lock_file = tmp_path / "sync.lock"
+    hitl_db = tmp_path / "hitl.db"
+    _init_mock_hitl_db(hitl_db)
+
+    notes_dir = work / "Notes"
+    notes_dir.mkdir()
+    (notes_dir / "Alpha.md").write_text("alpha clean\n", encoding="utf-8")
+    (notes_dir / "Drifted.md").write_text("applied text\nhuman tweak\n", encoding="utf-8")
+    (notes_dir / "Manual.md").write_text("direct obsidian note\n", encoding="utf-8")
+
+    conn = sqlite3.connect(str(hitl_db))
+    conn.execute("INSERT INTO transactions (id, reasoning) VALUES (?, ?)", (101, "Updated Alpha summary from meeting notes."))
+    conn.execute("INSERT INTO transactions (id, reasoning) VALUES (?, ?)", (102, "Added checklist item to Drifted."))
+    conn.execute("INSERT INTO revisions (tx_id, applied_content) VALUES (?, ?)", (101, "alpha clean\n"))
+    conn.execute("INSERT INTO revisions (tx_id, applied_content) VALUES (?, ?)", (102, "applied text\n"))
+    # Multi-contributor fan-out rows for tx 101 must collapse into one bullet listing both short conv IDs
+    conn.execute(
+        "INSERT INTO hitl_outcomes (tx_id, outcome, action_type, target_file, conversation_id) VALUES (?, ?, ?, ?, ?)",
+        (101, "approved", "modify", "Vault/Notes/Alpha.md", "conv1111-aaaa"),
+    )
+    conn.execute(
+        "INSERT INTO hitl_outcomes (tx_id, outcome, action_type, target_file, conversation_id) VALUES (?, ?, ?, ?, ?)",
+        (101, "approved", "modify", "Vault/Notes/Alpha.md", "conv2222-bbbb"),
+    )
+    conn.execute(
+        "INSERT INTO hitl_outcomes (tx_id, outcome, action_type, target_file, conversation_id) VALUES (?, ?, ?, ?, ?)",
+        (102, "approved", "modify", "Vault/Notes/Drifted.md", "conv3333-cccc"),
+    )
+    conn.commit()
+    conn.close()
+
+    # Dry-run previews commit_body without writing state cursor
+    dry = vault_sync.sync_vault_repo(
+        work,
+        trigger="manual",
+        dry_run=True,
+        state_path=state_file,
+        lock_path=lock_file,
+        hitl_db_path=hitl_db,
+    )
+    assert dry["ok"] is True
+    assert "[HITL #101 | modify] Notes/Alpha.md" in (dry["commit_body"] or "")
+    assert "(convs: conv1111, conv2222)" in (dry["commit_body"] or "")
+    assert "[HITL #102 + manual | modify] Notes/Drifted.md" in (dry["commit_body"] or "")
+    assert "[manual] Notes/Manual.md" in (dry["commit_body"] or "")
+    assert not state_file.exists()
+
+    # Real sync embeds full multi-line body in remote commit and stores last_synced_outcome_id=3
+    res = vault_sync.sync_vault_repo(
+        work,
+        trigger="hitl_approve:102",
+        state_path=state_file,
+        lock_path=lock_file,
+        hitl_db_path=hitl_db,
+    )
+    assert res["ok"] is True
+    assert res["status"] == "synced"
+    full_msg = _git(remote, "log", "-n", "1", "--format=%B").stdout
+    assert "[HITL #101 | modify] Notes/Alpha.md — Updated Alpha summary from meeting notes. (convs: conv1111, conv2222)" in full_msg
+    assert "[HITL #102 + manual | modify] Notes/Drifted.md — Added checklist item to Drifted. (conv: conv3333)" in full_msg
+    assert "[manual] Notes/Manual.md" in full_msg
+    assert vault_sync._load_state(state_file)["last_synced_outcome_id"] == 3
+
+    # Subsequent rollback on tx 101 must only emit the new outcome (> 3), never re-emitting #101/#102 approved rows
+    (notes_dir / "Alpha.md").write_text("alpha rolled back\n", encoding="utf-8")
+    conn = sqlite3.connect(str(hitl_db))
+    conn.execute(
+        "INSERT INTO hitl_outcomes (tx_id, outcome, action_type, target_file, conversation_id) VALUES (?, ?, ?, ?, ?)",
+        (101, "rolled_back", "modify", "Vault/Notes/Alpha.md", "conv1111-aaaa"),
+    )
+    conn.commit()
+    conn.close()
+
+    res2 = vault_sync.sync_vault_repo(
+        work,
+        trigger="hitl_rollback:101",
+        state_path=state_file,
+        lock_path=lock_file,
+        hitl_db_path=hitl_db,
+    )
+    assert res2["ok"] is True
+    full_msg2 = _git(remote, "log", "-n", "1", "--format=%B").stdout
+    assert "[HITL #101 | rolled_back] Notes/Alpha.md — Rolled back: Updated Alpha summary from meeting notes. (conv: conv1111)" in full_msg2
+    assert "[HITL #101 | modify]" not in full_msg2
+    assert "[HITL #102" not in full_msg2
+    assert vault_sync._load_state(state_file)["last_synced_outcome_id"] == 4

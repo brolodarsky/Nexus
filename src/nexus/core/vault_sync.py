@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -34,7 +35,11 @@ from nexus.core.logger import logger
 VAULT_SYNC_LOCK_PATH: Path = PROJECT_ROOT / "logs" / "vault_sync.lock"
 VAULT_SYNC_STATE_PATH: Path = PROJECT_ROOT / "logs" / "vault_sync_state.json"
 VAULT_SYNC_LOG_PATH: Path = PROJECT_ROOT / "logs" / "vault_sync.log"
+HITL_DB_PATH: Path = PROJECT_ROOT / "src" / "nexus" / "hitl.db"
 SCHEDULED_TASK_NAME: str = "Nexus-VaultAutoSync"
+
+# Maximum `[manual]` file lines appended to a `Vault/.git` commit body so bulk imports stay compact.
+_MAX_MANUAL_BODY_LINES: int = 20
 
 # `CREATE_NO_WINDOW` prevents flashing black cmd/git/powershell windows when invoked from `pythonw.exe` or FastAPI.
 _SUBPROCESS_FLAGS: int = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
@@ -226,10 +231,16 @@ def _merge_and_save_state(
     result: Dict[str, Any],
     trigger: str,
     mark_synced: bool,
+    last_synced_outcome_id: Optional[int] = None,
 ) -> None:
-    """Update the persisted sync ledger while keeping the last successful `last_sync_at` intact on failures."""
+    """Update the persisted sync ledger while keeping the last successful `last_sync_at` and cursor intact on failures."""
     prev = _load_state(state_path)
     now_iso = _utc_now_iso()
+    eff_outcome_id = (
+        last_synced_outcome_id
+        if (mark_synced and last_synced_outcome_id is not None)
+        else prev.get("last_synced_outcome_id")
+    )
     updated = {
         **prev,
         "last_attempt_at": now_iso,
@@ -242,8 +253,218 @@ def _merge_and_save_state(
         "last_trigger": trigger,
         "ahead_count": int(result.get("ahead_count", 0)),
         "last_error": result.get("error"),
+        "last_synced_outcome_id": eff_outcome_id,
     }
     _write_state_atomic(updated, state_path)
+
+
+# ── HITL Commit-Body Provenance Helpers ───────────────────────────────────────
+def _normalize_vault_rel(raw_path: Optional[str]) -> str:
+    """Normalize a `hitl.db` Vault path (`Vault/6. Engineering/Log.md` or `6. Engineering/Log.md`) to repo-relative POSIX."""
+    clean = (raw_path or "").strip().replace("\\", "/").lstrip("/")
+    if clean.startswith("Vault/"):
+        clean = clean[len("Vault/") :]
+    return clean
+
+
+def _iso_to_sqlite_utc(iso_str: Optional[str]) -> Optional[str]:
+    """Convert ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) to SQLite `CURRENT_TIMESTAMP` format (`YYYY-MM-DD HH:MM:SS`)."""
+    if not iso_str or not isinstance(iso_str, str):
+        return None
+    cleaned = iso_str.strip()
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00")).astimezone(timezone.utc)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _collect_hitl_commit_provenance(
+    vault_dir: Path,
+    changed_paths: Sequence[str],
+    ignored_tracked_paths: Sequence[str],
+    *,
+    hitl_db_path: Path,
+    since_outcome_id: Optional[int],
+    since_iso_utc: Optional[str],
+) -> Tuple[Optional[str], Optional[int]]:
+    """Build structured `Vault/.git` commit-body trailers from `hitl.db` (zero LLM tokens).
+
+    Pairs approved/rolled-back `hitl_outcomes` rows (since the last committed cursor) with the
+    current changed paths, flagging post-approval manual edits (`+ manual`), pure `[manual]`
+    edits, and `[untracked-ignored]` removals. Returns `(commit_body_or_none, max_outcome_id)`.
+    """
+    ignored_set = set(ignored_tracked_paths)
+    active_paths = set(changed_paths) | ignored_set
+    max_outcome_id: Optional[int] = since_outcome_id
+    grouped_events: List[Dict[str, Any]] = []
+
+    if hitl_db_path.is_file():
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(str(hitl_db_path), timeout=5.0)
+            conn.row_factory = sqlite3.Row
+            max_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM hitl_outcomes").fetchone()
+            if max_row is not None:
+                max_outcome_id = int(max_row["max_id"])
+
+            if active_paths:
+                if since_outcome_id is not None:
+                    cursor_sql = "o.id > ?"
+                    params: Tuple[Any, ...] = (int(since_outcome_id),)
+                else:
+                    sqlite_since = _iso_to_sqlite_utc(since_iso_utc)
+                    if sqlite_since:
+                        cursor_sql = "o.created_at >= ?"
+                        params = (sqlite_since,)
+                    else:
+                        cursor_sql = "o.created_at >= datetime('now', '-1 day')"
+                        params = ()
+
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        o.id AS outcome_id,
+                        o.tx_id,
+                        o.outcome,
+                        o.action_type,
+                        o.target_file,
+                        o.destination_file,
+                        o.conversation_id,
+                        o.forced,
+                        t.reasoning,
+                        r.applied_content
+                    FROM hitl_outcomes o
+                    LEFT JOIN transactions t ON t.id = o.tx_id
+                    LEFT JOIN (
+                        SELECT tx_id, applied_content
+                        FROM revisions
+                        WHERE id IN (SELECT MAX(id) FROM revisions GROUP BY tx_id)
+                    ) r ON r.tx_id = o.tx_id
+                    WHERE o.outcome IN ('approved', 'rolled_back')
+                      AND {cursor_sql}
+                    ORDER BY o.id ASC
+                    """,
+                    params,
+                ).fetchall()
+
+                # Collapse multi-contributor fan-out rows for the same `(tx_id, outcome)` into one bullet.
+                event_index: Dict[Tuple[int, str], Dict[str, Any]] = {}
+                for row in rows:
+                    tx_id = int(row["tx_id"])
+                    outcome = str(row["outcome"])
+                    key = (tx_id, outcome)
+                    entry = event_index.get(key)
+                    if entry is None:
+                        entry = {
+                            "tx_id": tx_id,
+                            "outcome": outcome,
+                            "action_type": str(row["action_type"] or "modify"),
+                            "target_file": _normalize_vault_rel(row["target_file"]),
+                            "destination_file": _normalize_vault_rel(row["destination_file"]),
+                            "reasoning": row["reasoning"],
+                            "applied_content": row["applied_content"],
+                            "convs": [],
+                        }
+                        event_index[key] = entry
+                        grouped_events.append(entry)
+                    conv = str(row["conversation_id"] or "").strip()
+                    if conv:
+                        short_conv = conv[:8]
+                        if short_conv not in entry["convs"]:
+                            entry["convs"].append(short_conv)
+        except sqlite3.OperationalError:
+            # Fresh/minimal DBs without HITL tables gracefully fall back to `[manual]` lines.
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    if not active_paths:
+        return None, max_outcome_id
+
+    body_lines: List[str] = []
+    attributed_paths: set[str] = set()
+
+    for ev in grouped_events:
+        norm_target = ev["target_file"]
+        norm_dest = ev["destination_file"]
+        matched = False
+        if norm_target and norm_target in active_paths:
+            attributed_paths.add(norm_target)
+            matched = True
+        if norm_dest and norm_dest in active_paths:
+            attributed_paths.add(norm_dest)
+            matched = True
+        if not matched:
+            continue
+
+        tx_id = ev["tx_id"]
+        outcome = ev["outcome"]
+        action_type = ev["action_type"]
+        applied_content = ev["applied_content"]
+        convs = ev["convs"]
+
+        clean_reasoning = " ".join(str(ev["reasoning"] or "").split())
+        if not clean_reasoning:
+            clean_reasoning = "No reasoning recorded"
+        if len(clean_reasoning) > 240:
+            clean_reasoning = clean_reasoning[:237].rstrip() + "..."
+
+        if len(convs) == 1:
+            conv_suffix = f" (conv: {convs[0]})"
+        elif len(convs) > 1:
+            conv_suffix = f" (convs: {', '.join(convs[:4])})"
+        else:
+            conv_suffix = ""
+
+        # Detect manual edits made on disk after HITL approval by comparing CRLF-normalized text.
+        drift_tag = ""
+        if (
+            outcome == "approved"
+            and applied_content is not None
+            and action_type not in ("delete", "delete_file", "archive_asset")
+        ):
+            live_rel = norm_dest or norm_target
+            if live_rel:
+                live_file = vault_dir / live_rel
+                if live_file.is_file():
+                    try:
+                        disk_text = live_file.read_text(encoding="utf-8")
+                        if disk_text.replace("\r\n", "\n") != str(applied_content).replace("\r\n", "\n"):
+                            drift_tag = " + manual"
+                    except (UnicodeDecodeError, OSError):
+                        pass
+
+        if outcome == "rolled_back":
+            path_display = f"{norm_target} -> {norm_dest}" if (action_type in ("move", "move_file") and norm_dest) else norm_target
+            body_lines.append(
+                f"- [HITL #{tx_id} | rolled_back] {path_display} — Rolled back: {clean_reasoning}{conv_suffix}"
+            )
+        elif action_type in ("move", "move_file") and norm_dest:
+            body_lines.append(
+                f"- [HITL #{tx_id}{drift_tag} | move] {norm_target} -> {norm_dest} — {clean_reasoning}{conv_suffix}"
+            )
+        else:
+            body_lines.append(
+                f"- [HITL #{tx_id}{drift_tag} | {action_type}] {norm_target} — {clean_reasoning}{conv_suffix}"
+            )
+
+    for p in ignored_tracked_paths:
+        if p not in attributed_paths:
+            body_lines.append(f"- [untracked-ignored] {p}")
+
+    manual_paths = [p for p in changed_paths if p not in attributed_paths and p not in ignored_set]
+    for p in manual_paths[:_MAX_MANUAL_BODY_LINES]:
+        body_lines.append(f"- [manual] {p}")
+    if len(manual_paths) > _MAX_MANUAL_BODY_LINES:
+        rem = len(manual_paths) - _MAX_MANUAL_BODY_LINES
+        body_lines.append(f"- ... (+{rem} more manual file(s))")
+
+    return ("\n".join(body_lines) if body_lines else None), max_outcome_id
 
 
 # ── Core Synchronous Repo Sync ────────────────────────────────────────────────
@@ -256,6 +477,7 @@ def sync_vault_repo(
     lock_timeout: float = 10.0,
     state_path: Optional[Path] = None,
     lock_path: Optional[Path] = None,
+    hitl_db_path: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Commit and push private `Vault/.git` changes safely across threads and OS processes.
 
@@ -263,14 +485,16 @@ def sync_vault_repo(
         vault_dir: Path to the nested Vault repository root (`Vault/`).
         trigger: Short caller label saved in state telemetry (e.g. `hitl_approve:3600`, `scheduled_task`, `manual`).
         push: Whether to run `git push` when upstream exists and commits are ahead.
-        dry_run: Preview pending changes, commit message, and ahead count without mutating Git or state JSON.
+        dry_run: Preview pending changes, commit message/body, and ahead count without mutating Git or state JSON.
         lock_timeout: Seconds to wait for the cross-process `FileLock` before returning `busy_skipped`.
         state_path: Optional override for `logs/vault_sync_state.json` (used by unit tests).
         lock_path: Optional override for `logs/vault_sync.lock` (used by unit tests).
+        hitl_db_path: Optional override for `src/nexus/hitl.db` (used by unit tests for commit-body provenance).
     """
     eff_vault = Path(vault_dir).resolve()
     eff_state = Path(state_path) if state_path is not None else VAULT_SYNC_STATE_PATH
     eff_lock = Path(lock_path) if lock_path is not None else VAULT_SYNC_LOCK_PATH
+    eff_hitl_db = Path(hitl_db_path) if hitl_db_path is not None else HITL_DB_PATH
     git_dir = eff_vault / ".git"
 
     if not git_dir.exists():
@@ -363,7 +587,7 @@ def sync_vault_repo(
         if ignored_tracked and not dry_run:
             untracked_ignored_count = _untrack_ignored_files(eff_vault, ignored_tracked)
 
-        # Step 2: Inspect dirty paths & upstream ahead count before staging.
+        # Step 2: Inspect dirty paths, upstream ahead count, and HITL provenance cursor before staging.
         status_proc = _run_git(eff_vault, ["status", "--porcelain", "-z", "-uall"], timeout=20.0)
         if status_proc.returncode != 0:
             raise RuntimeError(f"git status failed: {_trim_error(status_proc.stderr or status_proc.stdout)}")
@@ -373,6 +597,18 @@ def sync_vault_repo(
         changed_count = len(preview_paths)
         has_upstream, ahead_count = _query_ahead_count(eff_vault)
         commit_message = _build_vault_commit_message(preview_paths) if changed_count > 0 else None
+
+        prev_state = _load_state(eff_state)
+        raw_prev_cursor = prev_state.get("last_synced_outcome_id")
+        since_outcome_id: Optional[int] = int(raw_prev_cursor) if raw_prev_cursor is not None else None
+        commit_body, next_outcome_id = _collect_hitl_commit_provenance(
+            eff_vault,
+            changed_files,
+            ignored_tracked,
+            hitl_db_path=eff_hitl_db,
+            since_outcome_id=since_outcome_id,
+            since_iso_utc=prev_state.get("last_sync_at"),
+        )
 
         if dry_run:
             return {
@@ -386,6 +622,7 @@ def sync_vault_repo(
                 "pushed": False,
                 "commit_sha": None,
                 "commit_message": commit_message,
+                "commit_body": commit_body,
                 "has_upstream": has_upstream,
                 "ahead_count": ahead_count,
                 "error": None,
@@ -402,7 +639,10 @@ def sync_vault_repo(
             diff_proc = _run_git(eff_vault, ["diff", "--cached", "--quiet"], timeout=20.0)
             if diff_proc.returncode == 1:
                 eff_msg = commit_message or _build_vault_commit_message(changed_files)
-                commit_proc = _run_git(eff_vault, ["commit", "-m", eff_msg], timeout=60.0)
+                commit_args = ["commit", "-m", eff_msg]
+                if commit_body:
+                    commit_args.extend(["-m", commit_body])
+                commit_proc = _run_git(eff_vault, commit_args, timeout=60.0)
                 if commit_proc.returncode != 0:
                     raise RuntimeError(f"git commit failed: {_trim_error(commit_proc.stderr or commit_proc.stdout)}")
                 committed = True
@@ -457,6 +697,7 @@ def sync_vault_repo(
                 "pushed": False,
                 "commit_sha": commit_sha,
                 "commit_message": commit_message,
+                "commit_body": commit_body,
                 "has_upstream": has_upstream,
                 "ahead_count": ahead_count,
                 "error": push_error,
@@ -485,11 +726,18 @@ def sync_vault_repo(
             "pushed": pushed,
             "commit_sha": commit_sha,
             "commit_message": commit_message,
+            "commit_body": commit_body,
             "has_upstream": has_upstream,
             "ahead_count": ahead_count,
             "error": None,
         }
-        _merge_and_save_state(eff_state, result=result, trigger=trigger, mark_synced=True)
+        _merge_and_save_state(
+            eff_state,
+            result=result,
+            trigger=trigger,
+            mark_synced=True,
+            last_synced_outcome_id=next_outcome_id,
+        )
         if committed or pushed:
             logger.info(
                 f"Vault sync {status_code} ({trigger}): sha={commit_sha or '-'}, "
