@@ -4,6 +4,13 @@ All notable changes to the `silislick/` inventory, marketplace API, and review-p
 
 ---
 
+## [0.5.1] - 2026-12-31
+### Added
+- `silislick/silislick_fba.py`: Added standardized large-print, 1-page US Letter **HTML Pick & Pack Sheet** generator (`render_fba_pick_sheet_html`, `generate_fba_pick_sheet`) and standalone read-only `pick-sheet` subcommand (`--receipt` offline or `--plan-id` live). Strictly enforces the 5-column layout (`Product Name` | `Qty Needed` | `SKU` | `Prep Rule` | `Total Inventory`) with inline pen checkboxes, B&W-safe warning borders for `STICKER REQUIRED` / `sealed polybag` prep rules, automatic open self-ship order holdback notes from `channel_orders`, a pen write-in box-measurement card, and zero PII. `create-plan` now auto-emits the HTML pick sheet into `silislick/reviews/` on both `--dry-run` and `--approve`.
+- `tests/test_silislick_fba.py`: Added `test_pick_sheet_renders_exact_five_columns_and_plain_prep_rules` and verified auto-emission + zero PII in `test_create_plan_dry_run_never_mutates_or_leaks_pii` (`28 passed`).
+
+---
+
 ## [0.5.0] - 2026-12-31
 ### Added
 - `silislick/clients/sp_api.py`: Expanded pure-LWA SP-API client to all 12 active Seller domains verified live (`HTTP 200`): Reports API `2021-06-30` (`list_reports`, `create_report`, `get_report`, `download_report_document` without leaking LWA headers to S3, `fetch_report_rows` with GZIP/TSV/CSV parsing & fresh-report reuse), Catalog Items `2022-04-01`, Product Pricing v0, Product Fees v0, Finances v0 & `2024-06-19`, Sales v1, and Fulfillment Inbound `v2024-03-20` (Send to Amazon: `list_prep_details`, `resolve_inbound_item_owners`, `discover_source_address`, plan/packing/placement/transportation lifecycle, async operation polling) + v0 shipment label download.

@@ -199,9 +199,10 @@ def test_create_plan_dry_run_never_mutates_or_leaks_pii(tmp_path: Path, monkeypa
 
     fake_client = _make_sp_client(handler)
     monkeypatch.setattr(fba, "PLANS_DIR", tmp_path / "plans")
+    monkeypatch.setattr(fba, "REVIEWS_DIR", tmp_path / "reviews")
     monkeypatch.setattr(fba.AmazonSPAPIClient, "from_env", classmethod(lambda cls, env_path=None: fake_client))
 
-    rc = fba.main(["create-plan", "--manifest", str(manifest)])
+    rc = fba.main(["create-plan", "--manifest", str(manifest), "--db", str(tmp_path / "missing.db")])
     assert rc == 0
     assert ("POST", "/inbound/fba/2024-03-20/inboundPlans") not in calls
     written = list((tmp_path / "plans").glob("*_fba_plan_dry_run_*.json"))
@@ -210,6 +211,11 @@ def test_create_plan_dry_run_never_mutates_or_leaks_pii(tmp_path: Path, monkeypa
     assert "123 Private St" not in body
     assert "555-0100" not in body
     assert "Fort Lee, NJ 07024" in body
+    sheets = list((tmp_path / "reviews").glob("FBA_Pick_Sheet_*.html"))
+    assert len(sheets) == 1
+    sheet_html = sheets[0].read_text(encoding="utf-8")
+    assert "123 Private St" not in sheet_html
+    assert "555-0100" not in sheet_html
 
 
 def test_confirm_and_buy_enforces_max_cost_ceiling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -230,3 +236,76 @@ def test_confirm_and_buy_enforces_max_cost_ceiling(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(fba.AmazonSPAPIClient, "from_env", classmethod(lambda cls, env_path=None: fake_client))
     with pytest.raises(ValueError, match="exceeds --max-cost"):
         fba.main(["confirm-and-buy", "--plan-id", "wf-1", "--placement-option-id", "po-1", "--max-cost", "20.0", "--approve"])
+
+
+def test_pick_sheet_renders_exact_five_columns_and_plain_prep_rules(tmp_path: Path) -> None:
+    import re
+
+    db_path = tmp_path / "test.db"
+    with ledger.connect_db(db_path) as conn:
+        ops_db.ensure_ops_schema(conn)
+        ledger.seed_products_and_physical_pools(conn, reset_stock=True)
+        conn.execute(
+            """
+            INSERT INTO channel_orders (
+                platform, order_id, order_date, ship_by_date, fulfillment_mode, status,
+                line_count, total_units, subtotal_usd, shipping_usd, refunded_usd, total_usd,
+                items_json, snapshot_date
+            )
+            VALUES ('walmart', 'WM-OPEN-1', '2026-12-30T10:00:00Z', '2027-01-04T17:00:00Z',
+                    'SellerFulfilled', 'Acknowledged', 1, 1, 24.0, 0.0, 0.0, 24.0, ?, '2026-12-31')
+            """,
+            (json.dumps([{"line_id": "1", "sku": "STK-RED-6", "qty": 1, "status": "Acknowledged"}]),),
+        )
+
+    receipt = {
+        "inboundPlanId": "wf-test-123",
+        "name": "SILISLICK-TEST-10U",
+        "status": "ACTIVE",
+        "created_at": "2026-12-31T20:45:19+00:00",
+        "origin": "Fort Lee, NJ 07024",
+        "items": [
+            {
+                "msku": "B5-RBZY-1XTA",
+                "quantity": 3,
+                "fnsku": "X000P1KLS1",
+                "labelOwner": "SELLER",
+                "prepInstructions": [{"prepType": "ITEM_LABELING", "prepOwner": "SELLER"}],
+            },
+            {
+                "msku": "83-4VIC-67XM",
+                "quantity": 3,
+                "fnsku": "B00WYDAW54",
+                "labelOwner": "NONE",
+                "prepInstructions": [{"prepType": "ITEM_POLYBAGGING", "prepOwner": "SELLER"}],
+            },
+            {
+                "msku": "STK-RED-6",
+                "quantity": 4,
+                "fnsku": "B08YC357SK",
+                "labelOwner": "NONE",
+                "prepInstructions": [],
+            },
+        ],
+        "packingOptions": [
+            {
+                "packingOptionId": "po-1",
+                "packingGroups": [{"packingGroupId": "pg-1", "items": []}],
+            }
+        ],
+    }
+    rec_path = tmp_path / "receipt.json"
+    rec_path.write_text(json.dumps(receipt), encoding="utf-8")
+    out_html = tmp_path / "sheet.html"
+
+    rc = fba.main(["pick-sheet", "--receipt", str(rec_path), "--db", str(db_path), "--out", str(out_html)])
+    assert rc == 0
+    doc = out_html.read_text(encoding="utf-8")
+    headers = [re.sub(r"<[^>]+>", "", h).strip() for h in re.findall(r"<th[^>]*>(.*?)</th>", doc, flags=re.S)]
+    assert headers == ["Product Name", "Qty Needed", "SKU", "Prep Rule", "Total Inventory"]
+    assert "X000P1KLS1" in doc
+    assert "sealed polybag" in doc
+    assert "Leave 1 extra unit on shelf for open Walmart order" in doc
+    assert "1,687" in doc
+    assert "- SiliSlick Agent" in doc
+    assert "10 Units" in doc

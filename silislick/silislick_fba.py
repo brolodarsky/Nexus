@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import html
 import json
 import re
 import sys
@@ -32,9 +33,21 @@ if str(SILISLICK_DIR) not in sys.path:
 
 from clients.common import ChannelAPIError, DEFAULT_ENV_PATH, safe_float, safe_int  # noqa: E402
 from clients.sp_api import AmazonSPAPIClient  # noqa: E402
+from ops_db import (  # noqa: E402
+    DEFAULT_DB_PATH,
+    SELF_FULFILLED_MODES,
+    build_upc_lookup,
+    ensure_ops_schema,
+    resolve_canonical_sku,
+)
+import silislick_ledger as ledger  # noqa: E402
 
 PLANS_DIR = SILISLICK_DIR / "plans"
 LABELS_DIR = SILISLICK_DIR / "labels"
+REVIEWS_DIR = SILISLICK_DIR / "reviews"
+
+_OPEN_ORDER_STATUSES = ("created", "acknowledged", "unshipped", "partiallyshipped", "pending")
+_PREBOXED_STARTER_SET_MSKUS = frozenset({"RBMB_BND6", "RRMR_BND3"})
 
 
 def _utc_stamp() -> str:
@@ -50,6 +63,548 @@ def _write_json(path: Path, data: dict[str, Any]) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return path
+
+
+def _load_catalog_and_holdbacks(
+    db_path: Path,
+    mskus: list[str],
+) -> tuple[dict[str, dict[str, Any]], dict[str, int], dict[str, list[str]]]:
+    """Load plain product names, unified `owned_local` totals, and open self-ship holdbacks from `silislick.db`."""
+    if not db_path.exists():
+        return {}, {}, {}
+
+    catalog: dict[str, dict[str, Any]] = {}
+    holdbacks: dict[str, int] = {}
+    holdback_sources: dict[str, list[str]] = {}
+
+    with ledger.connect_db(db_path) as conn:
+        ensure_ops_schema(conn)
+        upc_lookup = build_upc_lookup(conn)
+        products = {
+            r["canonical_sku"]: r
+            for r in conn.execute("SELECT canonical_sku, product_name, asin FROM products").fetchall()
+        }
+        owned_map = {
+            r["canonical_sku"]: int(r["qty"] or 0)
+            for r in conn.execute(
+                """
+                SELECT canonical_sku, SUM(qty) AS qty
+                FROM stock_pools
+                WHERE pool_name = ? AND disposition = 'sellable_clean'
+                GROUP BY canonical_sku
+                """,
+                (ledger.POOL_OWNED_LOCAL,),
+            ).fetchall()
+        }
+        xwalk_map = {
+            r["platform_sku"]: r
+            for r in conn.execute(
+                "SELECT platform_sku, canonical_sku, asin, fnsku FROM sku_crosswalk WHERE platform = 'amazon_fba'"
+            ).fetchall()
+        }
+
+        for msku in mskus:
+            canon_sku, _ = resolve_canonical_sku(conn, platform_sku=msku, upc_lookup=upc_lookup)
+            xw = xwalk_map.get(msku)
+            if not canon_sku and xw:
+                canon_sku = xw["canonical_sku"]
+            prod = products.get(canon_sku) if canon_sku else None
+            catalog[msku] = {
+                "canonical_sku": canon_sku or "",
+                "product_name": prod["product_name"] if prod else msku,
+                "owned_local_qty": owned_map.get(canon_sku, 0) if canon_sku else None,
+                "fnsku": (xw["fnsku"] if xw else "") or "",
+                "asin": (xw["asin"] if xw else (prod["asin"] if prod else "")) or "",
+            }
+
+        # Check open unshipped self-fulfilled orders so we warn Dad to leave those units on the shelf
+        mode_ph = ",".join("?" for _ in SELF_FULFILLED_MODES)
+        stat_ph = ",".join("?" for _ in _OPEN_ORDER_STATUSES)
+        open_rows = conn.execute(
+            f"""
+            SELECT platform, items_json
+            FROM channel_orders
+            WHERE fulfillment_mode IN ({mode_ph})
+              AND lower(status) IN ({stat_ph})
+            """,
+            (*sorted(SELF_FULFILLED_MODES), *_OPEN_ORDER_STATUSES),
+        ).fetchall()
+        for row in open_rows:
+            plat_label = str(row["platform"] or "").title()
+            try:
+                items = json.loads(row["items_json"] or "[]")
+            except json.JSONDecodeError:
+                continue
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                qty = safe_int(it.get("qty"))
+                if qty <= 0:
+                    continue
+                osku = str(it.get("sku") or "").strip()
+                csku, mult = resolve_canonical_sku(conn, platform_sku=osku, upc_lookup=upc_lookup)
+                if not csku:
+                    continue
+                holdbacks[csku] = holdbacks.get(csku, 0) + qty * max(1, mult)
+                srcs = holdback_sources.setdefault(csku, [])
+                if plat_label and plat_label not in srcs:
+                    srcs.append(plat_label)
+
+    return catalog, holdbacks, holdback_sources
+
+
+def _extract_prep_types(item: dict[str, Any], prep_details_map: dict[str, Any]) -> list[str]:
+    types: list[str] = []
+    for inst in item.get("prepInstructions") or []:
+        if isinstance(inst, dict) and inst.get("prepType"):
+            types.append(str(inst["prepType"]).strip().upper())
+    detail = prep_details_map.get(str(item.get("msku") or "")) or {}
+    for pt in detail.get("prepTypes") or []:
+        pt_u = str(pt).strip().upper()
+        if pt_u and pt_u not in types:
+            types.append(pt_u)
+    return types
+
+
+def _plain_prep_rule(
+    item: dict[str, Any],
+    *,
+    fnsku: str = "",
+    prep_types: list[str] | None = None,
+    holdback_qty: int = 0,
+    holdback_sources: list[str] | None = None,
+) -> tuple[str, str]:
+    """Translate SP-API label/prep metadata into plain-English instructions and badge class."""
+    msku = str(item.get("msku") or "")
+    label_owner = str(item.get("labelOwner") or "").upper()
+    fn = (fnsku or str(item.get("fnsku") or "")).strip()
+    ptypes = [p.upper() for p in (prep_types or [])]
+
+    if label_owner == "SELLER" or fn.startswith("X00") or "ITEM_LABELING" in ptypes:
+        sticker_code = fn if fn else "FNSKU"
+        text = f"STICKER REQUIRED: Cover box barcode with {sticker_code}"
+        badge = "sticker"
+    elif "ITEM_POLYBAGGING" in ptypes:
+        text = "No sticker — must be in sealed polybag"
+        badge = "polybag"
+    elif "ITEM_BUBBLEWRAP" in ptypes:
+        text = "No sticker — bubble-wrap required"
+        badge = "polybag"
+    elif msku in _PREBOXED_STARTER_SET_MSKUS:
+        text = "No sticker needed (use pre-boxed Starter Set)"
+        badge = "normal"
+    else:
+        text = "No sticker needed"
+        badge = "normal"
+
+    if holdback_qty > 0:
+        src = "/".join(holdback_sources or ["customer"])
+        unit_word = "unit" if holdback_qty == 1 else "units"
+        text += f" — Leave {holdback_qty} extra {unit_word} on shelf for open {src} order"
+    return text, badge
+
+
+def render_fba_pick_sheet_html(
+    receipt: dict[str, Any],
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+) -> str:
+    """Render a large-print, 1-page US Letter HTML Pick & Pack Sheet with strictly 5 columns.
+
+    Exact columns: `Product Name` | `Qty Needed` | `SKU` | `Prep Rule` | `Total Inventory`.
+    Never includes street address, phone, email, or credentials.
+    """
+    items = list(receipt.get("items") or [])
+    prep_details_map = receipt.get("prep_details") or {}
+    mskus = [str(it.get("msku") or "").strip() for it in items if it.get("msku")]
+    catalog, holdbacks, holdback_sources = _load_catalog_and_holdbacks(db_path, mskus)
+
+    rows_data: list[dict[str, Any]] = []
+    for it in items:
+        msku = str(it.get("msku") or "").strip()
+        qty = safe_int(it.get("quantity"))
+        cat = catalog.get(msku) or {}
+        csku = cat.get("canonical_sku") or ""
+        prod_name = cat.get("product_name") or msku
+        fnsku = str(it.get("fnsku") or cat.get("fnsku") or "").strip()
+        ptypes = _extract_prep_types(it, prep_details_map)
+        hb_qty = holdbacks.get(csku, 0) if csku else 0
+        hb_src = holdback_sources.get(csku, []) if csku else []
+        prep_text, badge_cls = _plain_prep_rule(
+            it,
+            fnsku=fnsku,
+            prep_types=ptypes,
+            holdback_qty=hb_qty,
+            holdback_sources=hb_src,
+        )
+        owned_val = cat.get("owned_local_qty")
+        total_inv_str = f"{owned_val:,}" if isinstance(owned_val, int) else "—"
+        rows_data.append(
+            {
+                "product_name": prod_name,
+                "qty": qty,
+                "sku": msku,
+                "prep_text": prep_text,
+                "badge": badge_cls,
+                "total_inv": total_inv_str,
+            }
+        )
+
+    rows_data.sort(key=lambda r: (-r["qty"], r["product_name"].lower()))
+    total_units = sum(r["qty"] for r in rows_data)
+    sku_count = len(rows_data)
+    ship_name = str(receipt.get("name") or receipt.get("inboundPlanId") or "FBA Shipment")
+    plan_id = str(receipt.get("inboundPlanId") or "DRY-RUN PREVIEW")
+    created_raw = str(receipt.get("created_at") or "")
+    date_label = created_raw[:10] if len(created_raw) >= 10 else dt.date.today().isoformat()
+
+    # Build plain-English packing group banner
+    packing_opts = receipt.get("packingOptions") or []
+    groups = (packing_opts[0].get("packingGroups") or []) if packing_opts else []
+    if len(groups) > 1:
+        parts = []
+        for idx, g in enumerate(groups, 1):
+            g_skus = ", ".join(str(x.get("msku") or "") for x in g.get("items") or [])
+            parts.append(f"Group {idx}: {g_skus}")
+        packing_rule = "PACKING RULE: Amazon requires separate boxes by group — " + " | ".join(parts)
+    else:
+        packing_rule = "PACKING RULE: All items below share 1 group — mix freely into 2 boxes. Keep every box UNDER 50 LBS."
+
+    row_html_parts: list[str] = []
+    for r in rows_data:
+        badge_cls = html.escape(r["badge"])
+        prep_inner = (
+            f'<span class="prep-badge prep-{badge_cls}">{html.escape(r["prep_text"])}</span>'
+            if r["badge"] != "normal" or "Leave " in r["prep_text"]
+            else html.escape(r["prep_text"])
+        )
+        row_html_parts.append(
+            "<tr>"
+            f'<td class="col-name"><span class="chk">&#9744;</span> {html.escape(r["product_name"])}</td>'
+            f'<td class="col-qty">{r["qty"]}</td>'
+            f'<td class="col-sku">{html.escape(r["sku"])}</td>'
+            f'<td class="col-prep">{prep_inner}</td>'
+            f'<td class="col-inv">{html.escape(r["total_inv"])}</td>'
+            "</tr>"
+        )
+
+    rows_joined = "\n".join(row_html_parts)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SiliSlick FBA Pick Sheet — {html.escape(ship_name)}</title>
+  <style>
+    @page {{
+      size: letter portrait;
+      margin: 0.35in 0.4in;
+    }}
+    * {{
+      box-sizing: border-box;
+    }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      color: #111;
+      background: #f3f4f6;
+      margin: 0;
+      padding: 16px;
+      line-height: 1.25;
+    }}
+    .toolbar {{
+      max-width: 8.5in;
+      margin: 0 auto 12px auto;
+      background: #111827;
+      color: #fff;
+      padding: 12px 16px;
+      border-radius: 6px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }}
+    .toolbar button {{
+      background: #2563eb;
+      color: #fff;
+      border: none;
+      padding: 10px 18px;
+      border-radius: 6px;
+      font-size: 12pt;
+      font-weight: 700;
+      cursor: pointer;
+    }}
+    .sheet {{
+      max-width: 8.5in;
+      margin: 0 auto;
+      background: #fff;
+      padding: 0.28in 0.32in;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+    }}
+    .header {{
+      border-bottom: 3px solid #111;
+      padding-bottom: 8px;
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 12px;
+    }}
+    .header h1 {{
+      font-size: 20pt;
+      margin: 0 0 3px 0;
+      letter-spacing: -0.2px;
+    }}
+    .header .sub {{
+      font-size: 11.5pt;
+      color: #222;
+      margin: 0;
+    }}
+    .summary-pill {{
+      border: 2.5px solid #111;
+      padding: 6px 12px;
+      text-align: right;
+      font-size: 12pt;
+      font-weight: 700;
+      white-space: nowrap;
+      background: #f9fafb;
+    }}
+    .summary-pill .big {{
+      font-size: 18pt;
+      display: block;
+      line-height: 1.1;
+    }}
+    .packing-rule {{
+      border: 2.5px solid #111;
+      background: #f3f4f6;
+      padding: 8px 12px;
+      font-size: 12pt;
+      font-weight: 700;
+      margin-bottom: 10px;
+    }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+      margin-bottom: 12px;
+    }}
+    thead th {{
+      background: #111827;
+      color: #fff;
+      font-size: 11.5pt;
+      font-weight: 700;
+      text-align: left;
+      padding: 8px 8px;
+      border: 1.5px solid #111;
+    }}
+    th.col-qty, th.col-inv {{
+      text-align: center;
+    }}
+    tbody tr {{
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    tbody tr:nth-child(even) {{
+      background: #f9fafb;
+    }}
+    td {{
+      border: 1.5px solid #222;
+      padding: 9px 8px;
+      vertical-align: middle;
+    }}
+    td.col-name {{
+      width: 38%;
+      font-size: 13pt;
+      font-weight: 700;
+    }}
+    .chk {{
+      font-size: 16pt;
+      vertical-align: -1px;
+      margin-right: 4px;
+    }}
+    td.col-qty {{
+      width: 11%;
+      text-align: center;
+      font-size: 20pt;
+      font-weight: 800;
+    }}
+    td.col-sku {{
+      width: 15%;
+      font-family: Consolas, "Courier New", monospace;
+      font-size: 11pt;
+      font-weight: 700;
+      word-break: break-word;
+    }}
+    td.col-prep {{
+      width: 24%;
+      font-size: 11.5pt;
+      line-height: 1.25;
+    }}
+    td.col-inv {{
+      width: 12%;
+      text-align: center;
+      font-size: 12.5pt;
+      font-weight: 700;
+    }}
+    .prep-badge {{
+      display: inline-block;
+      padding: 3px 6px;
+      font-weight: 700;
+      border-radius: 4px;
+    }}
+    .prep-sticker {{
+      border: 2.5px solid #111;
+      background: #fef3c7;
+    }}
+    .prep-polybag {{
+      border: 2px dashed #111;
+      background: #e0f2fe;
+    }}
+    .prep-normal {{
+      border: 1.5px solid #444;
+      background: #f3f4f6;
+    }}
+    tfoot td {{
+      background: #e5e7eb;
+      border: 2px solid #111;
+      font-size: 13pt;
+      font-weight: 800;
+      padding: 8px;
+    }}
+    tfoot td.col-qty {{
+      font-size: 18pt;
+      text-align: center;
+    }}
+    .boxes-card {{
+      border: 2px solid #111;
+      padding: 9px 12px;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }}
+    .boxes-card h2 {{
+      font-size: 12.5pt;
+      margin: 0 0 8px 0;
+      text-transform: uppercase;
+      letter-spacing: 0.3px;
+    }}
+    .box-line {{
+      font-size: 11.5pt;
+      margin: 10px 0;
+      font-weight: 600;
+    }}
+    .write-line {{
+      display: inline-block;
+      border-bottom: 1.5px solid #111;
+      height: 16px;
+      vertical-align: bottom;
+    }}
+    .footer {{
+      margin-top: 10px;
+      font-size: 10pt;
+      color: #333;
+      display: flex;
+      justify-content: space-between;
+    }}
+    @media print {{
+      body {{
+        background: #fff;
+        padding: 0;
+      }}
+      .no-print {{
+        display: none !important;
+      }}
+      .sheet {{
+        box-shadow: none;
+        padding: 0;
+        max-width: none;
+      }}
+    }}
+  </style>
+</head>
+<body>
+  <div class="toolbar no-print">
+    <div><strong>{html.escape(ship_name)}</strong> — Large-Print Pick &amp; Pack Sheet ({total_units} units)</div>
+    <button onclick="window.print()">Print Pick Sheet</button>
+  </div>
+
+  <div class="sheet">
+    <div class="header">
+      <div>
+        <h1>SiliSlick Amazon FBA Pick &amp; Pack Sheet</h1>
+        <p class="sub"><strong>Shipment:</strong> {html.escape(ship_name)} &nbsp;|&nbsp; <strong>Date:</strong> {html.escape(date_label)} &nbsp;|&nbsp; <strong>Plan ID:</strong> {html.escape(plan_id)}</p>
+      </div>
+      <div class="summary-pill">
+        <span class="big">{total_units} Units</span>
+        {sku_count} Items
+      </div>
+    </div>
+
+    <div class="packing-rule">{html.escape(packing_rule)}</div>
+
+    <table>
+      <thead>
+        <tr>
+          <th class="col-name">Product Name</th>
+          <th class="col-qty">Qty Needed</th>
+          <th class="col-sku">SKU</th>
+          <th class="col-prep">Prep Rule</th>
+          <th class="col-inv">Total Inventory</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows_joined}
+      </tbody>
+      <tfoot>
+        <tr>
+          <td>TOTAL</td>
+          <td class="col-qty">{total_units}</td>
+          <td colspan="3">Check off every item with a pen as it goes into the box.</td>
+        </tr>
+      </tfoot>
+    </table>
+
+    <div class="boxes-card">
+      <h2>Packed Box Measurements (Fill In By Pen After Packing)</h2>
+      <div class="box-line">
+        <strong>Box 1:</strong> &nbsp;Size (L&times;W&times;H in): <span class="write-line" style="width:140px"></span>
+        &nbsp; Weight (lbs, max 50): <span class="write-line" style="width:80px"></span>
+        &nbsp; Items inside: <span class="write-line" style="width:200px"></span>
+      </div>
+      <div class="box-line">
+        <strong>Box 2:</strong> &nbsp;Size (L&times;W&times;H in): <span class="write-line" style="width:140px"></span>
+        &nbsp; Weight (lbs, max 50): <span class="write-line" style="width:80px"></span>
+        &nbsp; Items inside: <span class="write-line" style="width:200px"></span>
+      </div>
+      <div class="box-line">
+        <strong>Box 3 (if used):</strong> &nbsp;Size: <span class="write-line" style="width:120px"></span>
+        &nbsp; Weight: <span class="write-line" style="width:70px"></span>
+        &nbsp; Items inside: <span class="write-line" style="width:180px"></span>
+      </div>
+    </div>
+
+    <div class="footer">
+      <span>Total Inventory shows combined owned stock (Home + Hackensack).</span>
+      <span>- SiliSlick Agent</span>
+    </div>
+  </div>
+</body>
+</html>
+"""
+
+
+def generate_fba_pick_sheet(
+    receipt: dict[str, Any],
+    *,
+    db_path: Path = DEFAULT_DB_PATH,
+    out_path: Path | None = None,
+) -> Path:
+    """Write the standardized large-print 5-column HTML Pick & Pack Sheet to `silislick/reviews/`."""
+    created_raw = str(receipt.get("created_at") or "")
+    date_str = created_raw[:10] if len(created_raw) >= 10 else dt.date.today().isoformat()
+    slug = _safe_slug(str(receipt.get("name") or receipt.get("inboundPlanId") or "shipment"))
+    target = out_path or (REVIEWS_DIR / f"FBA_Pick_Sheet_{date_str}_{slug}.html")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_fba_pick_sheet_html(receipt, db_path=db_path), encoding="utf-8")
+    return target
 
 
 def _redact_address(addr: dict[str, Any] | None) -> str:
@@ -305,8 +860,10 @@ def cmd_create_plan(args: argparse.Namespace) -> int:
                 "prep_details": owners_map,
             }
             out_path = _write_json(PLANS_DIR / f"{_utc_stamp()}_fba_plan_dry_run_{_safe_slug(name)}.json", preview)
+            sheet_path = generate_fba_pick_sheet(preview, db_path=args.db)
             print(f"[DRY-RUN] Staged FBA plan preview (no Amazon write): {out_path}")
             print(f"  Name: {name} | Origin: {origin_preview} | {len(items)} SKUs / {total_units} units")
+            print(f"  Pick Sheet: {sheet_path}")
             for it in items:
                 pt = (owners_map.get(it["msku"]) or {}).get("prepTypes") or []
                 print(f"    - {it['msku']:15} qty={it['quantity']:2d} | label={it['labelOwner']:6} | prep={it['prepOwner']:6} | {pt}")
@@ -340,9 +897,11 @@ def cmd_create_plan(args: argparse.Namespace) -> int:
             "packingOptions": packing_opts,
         }
         out_path = _write_json(PLANS_DIR / f"fba_active_{_safe_slug(plan_id)}.json", receipt)
+        sheet_path = generate_fba_pick_sheet(receipt, db_path=args.db)
         print(f"CREATED FBA Inbound Plan: {plan_id} ({name})")
-        print(f"  Origin : {receipt['origin']} | {receipt['total_skus']} SKUs / {receipt['total_units']} units")
-        print(f"  Receipt: {out_path}")
+        print(f"  Origin    : {receipt['origin']} | {receipt['total_skus']} SKUs / {receipt['total_units']} units")
+        print(f"  Receipt   : {out_path}")
+        print(f"  Pick Sheet: {sheet_path}")
         print(f"  Packing Options ({len(packing_opts)}):")
         for opt in packing_opts:
             print(f"    - {opt['packingOptionId']} ({opt['status']}) -> {len(opt['packingGroups'])} packing group(s)")
@@ -619,6 +1178,31 @@ def cmd_confirm_and_buy(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_pick_sheet(args: argparse.Namespace) -> int:
+    if args.receipt:
+        receipt = json.loads(args.receipt.read_text(encoding="utf-8"))
+    elif args.plan_id:
+        with AmazonSPAPIClient.from_env(args.env) as ac:
+            plan = ac.get_inbound_plan(args.plan_id)
+            items = ac.list_inbound_plan_items(args.plan_id)
+            packing_opts = _collect_packing_groups_detail(ac, args.plan_id) if plan.get("packingOptions") else []
+        receipt = {
+            "inboundPlanId": plan.get("inboundPlanId") or args.plan_id,
+            "name": plan.get("name") or args.plan_id,
+            "status": plan.get("status") or "ACTIVE",
+            "created_at": plan.get("createdAt") or dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat(),
+            "origin": _redact_address(plan.get("sourceAddress")),
+            "items": items,
+            "packingOptions": packing_opts,
+        }
+    else:
+        raise ValueError("Pass either --receipt <json> or --plan-id <ID>")
+
+    sheet_path = generate_fba_pick_sheet(receipt, db_path=args.db, out_path=args.out)
+    print(f"Generated FBA Pick Sheet: {sheet_path}")
+    return 0
+
+
 def cmd_cancel_plan(args: argparse.Namespace) -> int:
     if not args.approve:
         print(f"[DRY-RUN] Would cancel FBA Inbound Plan {args.plan_id}. Re-run with --approve to execute.")
@@ -646,9 +1230,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--manifest", type=Path, default=None)
     p_pr.add_argument("--mskus", default="")
 
-    p_cr = sub.add_parser("create-plan", help="Create Inbound Plan + generate packing groups (HITL --approve)")
+    p_cr = sub.add_parser("create-plan", help="Create Inbound Plan + generate packing groups & HTML pick sheet (HITL --approve)")
     p_cr.add_argument("--manifest", type=Path, required=True)
+    p_cr.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to silislick.db")
     p_cr.add_argument("--approve", action="store_true")
+
+    p_ps = sub.add_parser("pick-sheet", help="Render standardized large-print 5-column HTML Pick & Pack Sheet")
+    p_ps.add_argument("--plan-id", default="", help="Live inboundPlanId to fetch")
+    p_ps.add_argument("--receipt", type=Path, default=None, help="Offline saved fba_active_*.json receipt")
+    p_ps.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to silislick.db")
+    p_ps.add_argument("--out", type=Path, default=None, help="Optional output HTML path")
 
     p_pk = sub.add_parser("pack-boxes", help="Submit exact box dimensions/weights/contents (HITL --approve)")
     p_pk.add_argument("--plan-id", required=True)
@@ -681,6 +1272,7 @@ def main(argv: list[str] | None = None) -> int:
         "status": cmd_status,
         "prep-check": cmd_prep_check,
         "create-plan": cmd_create_plan,
+        "pick-sheet": cmd_pick_sheet,
         "pack-boxes": cmd_pack_boxes,
         "quote-carrier": cmd_quote_carrier,
         "confirm-and-buy": cmd_confirm_and_buy,
