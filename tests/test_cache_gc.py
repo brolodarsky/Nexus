@@ -69,8 +69,9 @@ def _create_chats_db(
 
 
 def test_prune_ephemeral_caches_respects_allowlist_and_ttl(tmp_path: Path) -> None:
-    """Aged files in allowlisted dirs (incl. gdrive_staging) are deleted; unmanaged dirs, manifests, DBs, and logs survive."""
+    """Aged files in allowlisted dirs (incl. gdrive_staging & email_quarantine) are deleted; unmanaged dirs, state, DBs, and logs survive."""
     assert "gdrive_staging" in MANAGED_CACHE_SUBDIRS
+    assert "email_quarantine" in MANAGED_CACHE_SUBDIRS
 
     now = 1_800_000_000.0
     old_ts = now - (20 * 86_400)
@@ -87,9 +88,7 @@ def test_prune_ephemeral_caches_respects_allowlist_and_ttl(tmp_path: Path) -> No
     protected_hitl = _touch_with_mtime(tmp_path / "hitl.db", b"H" * 300, old_ts)
     protected_log = _touch_with_mtime(tmp_path / "engine.log", b"L" * 150, old_ts)
     protected_custom = _touch_with_mtime(tmp_path / "custom_keep" / "doc.pdf", b"C" * 150, old_ts)
-    protected_manifest = _touch_with_mtime(
-        tmp_path / "mem10065_quarantine_manifest_2026-12-27.json", b"{}", old_ts
-    )
+    protected_state = _touch_with_mtime(tmp_path / "vault_sync_state.json", b"{}", old_ts)
 
     # Dry-run predicts exact removals without modifying disk.
     dry_stats = prune_ephemeral_caches(retention_days=14, dry_run=True, logs_dir=tmp_path, now=now)
@@ -119,9 +118,27 @@ def test_prune_ephemeral_caches_respects_allowlist_and_ttl(tmp_path: Path) -> No
         protected_hitl,
         protected_log,
         protected_custom,
-        protected_manifest,
+        protected_state,
     ):
         assert protected.exists()
+
+
+def test_prune_ephemeral_caches_uses_30d_default_for_email_quarantine(tmp_path: Path) -> None:
+    """Default retention uses 14d for scratch caches and 30d for `email_quarantine` (matching Gmail Trash)."""
+    now = 1_800_000_000.0
+    gdrive_20d = _touch_with_mtime(tmp_path / "gdrive_staging" / "old_drive.pdf", b"G" * 50, now - 20 * 86_400)
+    quarantine_20d = _touch_with_mtime(
+        tmp_path / "email_quarantine" / "mem10065_quarantine_manifest_recent.json", b"{}", now - 20 * 86_400
+    )
+    quarantine_35d = _touch_with_mtime(
+        tmp_path / "email_quarantine" / "mem10065_quarantine_manifest_old.json", b"{}", now - 35 * 86_400
+    )
+
+    stats = prune_ephemeral_caches(retention_days=None, dry_run=False, logs_dir=tmp_path, now=now)
+    assert stats["per_cache"]["email_quarantine"]["retention_days"] == 30
+    assert not gdrive_20d.exists()
+    assert quarantine_20d.exists()
+    assert not quarantine_35d.exists()
 
 
 def test_prune_ephemeral_caches_disabled_when_non_positive(tmp_path: Path) -> None:

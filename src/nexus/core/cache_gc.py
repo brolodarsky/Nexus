@@ -9,6 +9,7 @@ cache_gc.py — Garbage collector for ephemeral local staging caches and orphane
    - `logs/media_audio/`        (extracted `<20 MB` audio files & 1-FPS visual proxies)
    - `logs/tts_audio/`          (cached OpenAI TTS MP3 chunks & chunk manifests)
    - `logs/gdrive_staging/`     (staged Google Drive downloads & rendered page previews)
+   - `logs/email_quarantine/`   (reversible Gmail triage manifests; 30d default TTL matching Gmail Trash)
 
 2. Read-only reference-counted sweep (`prune_orphaned_uploads`) over `logs/uploads/`:
    - Opens `logs/chats.db` strictly in SQLite read-only URI mode (`mode=ro`) — never modifies or vacuums `chats.db`.
@@ -56,7 +57,14 @@ MANAGED_CACHE_SUBDIRS: tuple[str, ...] = (
     "media_audio",
     "tts_audio",
     "gdrive_staging",
+    "email_quarantine",
 )
+
+# Per-subdirectory default retention overrides (days) used when `retention_days=None`.
+# `email_quarantine` matches Gmail's 30-day Trash recovery window rather than the 14-day scratch cache default.
+SUBDIR_DEFAULT_RETENTION_DAYS: dict[str, int] = {
+    "email_quarantine": 30,
+}
 
 # Matches rendered PDF page thumbnails saved alongside `<hex>.pdf` by `api/routers/agents.py`.
 _PDF_PAGE_RE = re.compile(r"^([0-9a-f]+)_p\d+\.png$", re.IGNORECASE)
@@ -207,8 +215,12 @@ def prune_ephemeral_caches(
 
     for subdir in MANAGED_CACHE_SUBDIRS:
         root = base_logs / subdir
+        # Apply per-subdirectory default TTL (e.g., 30d for `email_quarantine`) unless caller passed an explicit `--days` override.
+        subdir_days = SUBDIR_DEFAULT_RETENTION_DAYS.get(subdir, effective_days) if retention_days is None else effective_days
+        subdir_cutoff_ts = current_ts - (subdir_days * 86_400)
         bucket = {
             "exists": root.is_dir(),
+            "retention_days": subdir_days,
             "deleted_files": 0,
             "deleted_dirs": 0,
             "freed_bytes": 0,
@@ -242,7 +254,7 @@ def prune_ephemeral_caches(
                     except OSError:
                         is_pinned = True
 
-                if st.st_mtime < cutoff_ts and not is_pinned:
+                if st.st_mtime < subdir_cutoff_ts and not is_pinned:
                     bucket["deleted_files"] += 1
                     bucket["freed_bytes"] += st.st_size
                     removed_paths.add(fpath)
@@ -258,7 +270,7 @@ def prune_ephemeral_caches(
                     bucket["retained_files"] += 1
                     bucket["retained_bytes"] += st.st_size
 
-            # Keep the 7 top-level staging directories intact; only prune empty nested child directories.
+            # Keep the 8 top-level staging directories intact; only prune empty nested child directories.
             if current_dir != root:
                 if dry_run:
                     try:
@@ -563,9 +575,14 @@ def _format_ephemeral_section(stats: dict[str, Any]) -> str:
         if not bucket.get("exists"):
             lines.append(f"  - logs/{name}/: (missing)")
             continue
+        ttl_note = (
+            f" [ttl={bucket['retention_days']}d]"
+            if bucket.get("retention_days") is not None and bucket.get("retention_days") != stats.get("retention_days")
+            else ""
+        )
         lines.append(
             f"  - logs/{name}/: del={bucket['deleted_files']} files ({bucket['freed_human']}), "
-            f"del_dirs={bucket['deleted_dirs']}, keep={bucket['retained_files']} files ({bucket['retained_human']})"
+            f"del_dirs={bucket['deleted_dirs']}, keep={bucket['retained_files']} files ({bucket['retained_human']}){ttl_note}"
         )
     return "\n".join(lines)
 

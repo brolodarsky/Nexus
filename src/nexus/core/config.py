@@ -102,7 +102,8 @@ class EngineSettings(BaseSettings):
     # Pending transactions are never pruned; setting `<= 0` disables automatic retention pruning.
     nexus_hitl_retention_days: int = 90
     # Retention window (days) for pruning ephemeral local staging caches under `logs/`
-    # (`email_attachments`, `browser_media`, `pdf_work`, `pdf_outputs`, `media_audio`, `tts_audio`, `gdrive_staging`).
+    # (`email_attachments`, `browser_media`, `pdf_work`, `pdf_outputs`, `media_audio`, `tts_audio`, `gdrive_staging`;
+    # `email_quarantine` defaults to 30d to match Gmail's Trash recovery window when using the default setting).
     # `logs/uploads/` is swept separately by read-only reference count against `chats.db` (leaving `chats.db` untouched).
     # Overridden in `.env` via `NEXUS_EPHEMERAL_CACHE_RETENTION_DAYS`; setting `<= 0` disables automatic pruning.
     nexus_ephemeral_cache_retention_days: int = 14
