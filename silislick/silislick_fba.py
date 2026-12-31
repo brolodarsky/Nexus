@@ -18,12 +18,17 @@ Workflow:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
 import html
 import json
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from collections import Counter
+from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +36,7 @@ SILISLICK_DIR = Path(__file__).resolve().parent
 if str(SILISLICK_DIR) not in sys.path:
     sys.path.insert(0, str(SILISLICK_DIR))
 
-from clients.common import ChannelAPIError, DEFAULT_ENV_PATH, safe_float, safe_int  # noqa: E402
+from clients.common import ChannelAPIError, DEFAULT_ENV_PATH, load_silislick_env, safe_float, safe_int  # noqa: E402
 from clients.sp_api import AmazonSPAPIClient  # noqa: E402
 from ops_db import (  # noqa: E402
     DEFAULT_DB_PATH,
@@ -44,7 +49,16 @@ import silislick_ledger as ledger  # noqa: E402
 
 PLANS_DIR = SILISLICK_DIR / "plans"
 LABELS_DIR = SILISLICK_DIR / "labels"
-REVIEWS_DIR = SILISLICK_DIR / "reviews"
+PICK_SHEETS_DIR = SILISLICK_DIR / "pick_sheets"
+
+DEFAULT_PICK_SHEET_EMAIL = "silislickny@gmail.com"
+ALLOWED_PICK_SHEET_RECIPIENTS: frozenset[str] = frozenset(
+    {
+        "silislickny@gmail.com",
+        "info@silislick.com",
+        "williamvolodarsky@gmail.com",
+    }
+)
 
 _OPEN_ORDER_STATUSES = ("created", "acknowledged", "unshipped", "partiallyshipped", "pending")
 _PREBOXED_STARTER_SET_MSKUS = frozenset({"RBMB_BND6", "RRMR_BND3"})
@@ -204,6 +218,19 @@ def _plain_prep_rule(
     return text, badge
 
 
+def _describe_packing_rule(receipt: dict[str, Any]) -> str:
+    """Return the plain-English packing-group rule shown on both the pick sheet and email."""
+    packing_opts = receipt.get("packingOptions") or []
+    groups = (packing_opts[0].get("packingGroups") or []) if packing_opts else []
+    if len(groups) > 1:
+        parts = []
+        for idx, g in enumerate(groups, 1):
+            g_skus = ", ".join(str(x.get("msku") or "") for x in g.get("items") or [])
+            parts.append(f"Group {idx}: {g_skus}")
+        return "PACKING RULE: Amazon requires separate boxes by group — " + " | ".join(parts)
+    return "PACKING RULE: All items below share 1 group — mix freely into 2 boxes. Keep every box UNDER 50 LBS."
+
+
 def render_fba_pick_sheet_html(
     receipt: dict[str, Any],
     *,
@@ -259,16 +286,7 @@ def render_fba_pick_sheet_html(
     date_label = created_raw[:10] if len(created_raw) >= 10 else dt.date.today().isoformat()
 
     # Build plain-English packing group banner
-    packing_opts = receipt.get("packingOptions") or []
-    groups = (packing_opts[0].get("packingGroups") or []) if packing_opts else []
-    if len(groups) > 1:
-        parts = []
-        for idx, g in enumerate(groups, 1):
-            g_skus = ", ".join(str(x.get("msku") or "") for x in g.get("items") or [])
-            parts.append(f"Group {idx}: {g_skus}")
-        packing_rule = "PACKING RULE: Amazon requires separate boxes by group — " + " | ".join(parts)
-    else:
-        packing_rule = "PACKING RULE: All items below share 1 group — mix freely into 2 boxes. Keep every box UNDER 50 LBS."
+    packing_rule = _describe_packing_rule(receipt)
 
     row_html_parts: list[str] = []
     for r in rows_data:
@@ -298,7 +316,7 @@ def render_fba_pick_sheet_html(
   <style>
     @page {{
       size: letter portrait;
-      margin: 0.35in 0.4in;
+      margin: 0.2in 0.28in;
     }}
     * {{
       box-sizing: border-box;
@@ -309,7 +327,9 @@ def render_fba_pick_sheet_html(
       background: #f3f4f6;
       margin: 0;
       padding: 16px;
-      line-height: 1.25;
+      line-height: 1.2;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
     }}
     .toolbar {{
       max-width: 8.5in;
@@ -337,63 +357,63 @@ def render_fba_pick_sheet_html(
       max-width: 8.5in;
       margin: 0 auto;
       background: #fff;
-      padding: 0.28in 0.32in;
+      padding: 0.22in 0.28in;
       box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
     }}
     .header {{
       border-bottom: 3px solid #111;
-      padding-bottom: 8px;
-      margin-bottom: 10px;
+      padding-bottom: 5px;
+      margin-bottom: 6px;
       display: flex;
       justify-content: space-between;
       align-items: flex-end;
       gap: 12px;
     }}
     .header h1 {{
-      font-size: 20pt;
-      margin: 0 0 3px 0;
+      font-size: 17.5pt;
+      margin: 0 0 2px 0;
       letter-spacing: -0.2px;
     }}
     .header .sub {{
-      font-size: 11.5pt;
+      font-size: 10.5pt;
       color: #222;
       margin: 0;
     }}
     .summary-pill {{
       border: 2.5px solid #111;
-      padding: 6px 12px;
+      padding: 4px 10px;
       text-align: right;
-      font-size: 12pt;
+      font-size: 11pt;
       font-weight: 700;
       white-space: nowrap;
       background: #f9fafb;
     }}
     .summary-pill .big {{
-      font-size: 18pt;
+      font-size: 16pt;
       display: block;
       line-height: 1.1;
     }}
     .packing-rule {{
       border: 2.5px solid #111;
       background: #f3f4f6;
-      padding: 8px 12px;
-      font-size: 12pt;
+      padding: 5px 10px;
+      font-size: 11pt;
       font-weight: 700;
-      margin-bottom: 10px;
+      margin-bottom: 7px;
     }}
     table {{
       width: 100%;
       border-collapse: collapse;
       table-layout: fixed;
-      margin-bottom: 12px;
+      margin-bottom: 8px;
     }}
     thead th {{
       background: #111827;
       color: #fff;
-      font-size: 11.5pt;
+      font-size: 11pt;
       font-weight: 700;
       text-align: left;
-      padding: 8px 8px;
+      padding: 5px 7px;
       border: 1.5px solid #111;
     }}
     th.col-qty, th.col-inv {{
@@ -408,46 +428,47 @@ def render_fba_pick_sheet_html(
     }}
     td {{
       border: 1.5px solid #222;
-      padding: 9px 8px;
+      padding: 4px 6px;
       vertical-align: middle;
     }}
     td.col-name {{
-      width: 38%;
-      font-size: 13pt;
+      width: 39%;
+      font-size: 11.5pt;
       font-weight: 700;
+      line-height: 1.15;
     }}
     .chk {{
-      font-size: 16pt;
+      font-size: 14pt;
       vertical-align: -1px;
       margin-right: 4px;
     }}
     td.col-qty {{
-      width: 11%;
+      width: 10%;
       text-align: center;
-      font-size: 20pt;
+      font-size: 16.5pt;
       font-weight: 800;
     }}
     td.col-sku {{
-      width: 15%;
+      width: 14%;
       font-family: Consolas, "Courier New", monospace;
-      font-size: 11pt;
+      font-size: 9.8pt;
       font-weight: 700;
       word-break: break-word;
     }}
     td.col-prep {{
-      width: 24%;
-      font-size: 11.5pt;
-      line-height: 1.25;
+      width: 26%;
+      font-size: 9.8pt;
+      line-height: 1.14;
     }}
     td.col-inv {{
-      width: 12%;
+      width: 11%;
       text-align: center;
-      font-size: 12.5pt;
+      font-size: 11.5pt;
       font-weight: 700;
     }}
     .prep-badge {{
       display: inline-block;
-      padding: 3px 6px;
+      padding: 2px 5px;
       font-weight: 700;
       border-radius: 4px;
     }}
@@ -466,40 +487,48 @@ def render_fba_pick_sheet_html(
     tfoot td {{
       background: #e5e7eb;
       border: 2px solid #111;
-      font-size: 13pt;
+      font-size: 12pt;
       font-weight: 800;
-      padding: 8px;
+      padding: 5px 7px;
     }}
     tfoot td.col-qty {{
-      font-size: 18pt;
+      font-size: 16.5pt;
       text-align: center;
     }}
     .boxes-card {{
       border: 2px solid #111;
-      padding: 9px 12px;
+      padding: 6px 10px;
       break-inside: avoid;
       page-break-inside: avoid;
     }}
     .boxes-card h2 {{
-      font-size: 12.5pt;
-      margin: 0 0 8px 0;
+      font-size: 11pt;
+      margin: 0 0 5px 0;
       text-transform: uppercase;
       letter-spacing: 0.3px;
     }}
     .box-line {{
-      font-size: 11.5pt;
-      margin: 10px 0;
+      display: flex;
+      align-items: baseline;
+      gap: 8px;
+      font-size: 10pt;
+      margin: 7px 0;
       font-weight: 600;
+      white-space: nowrap;
     }}
     .write-line {{
       display: inline-block;
       border-bottom: 1.5px solid #111;
-      height: 16px;
+      height: 13px;
       vertical-align: bottom;
     }}
+    .write-grow {{
+      flex: 1;
+      min-width: 120px;
+    }}
     .footer {{
-      margin-top: 10px;
-      font-size: 10pt;
+      margin-top: 5px;
+      font-size: 9pt;
       color: #333;
       display: flex;
       justify-content: space-between;
@@ -565,19 +594,22 @@ def render_fba_pick_sheet_html(
     <div class="boxes-card">
       <h2>Packed Box Measurements (Fill In By Pen After Packing)</h2>
       <div class="box-line">
-        <strong>Box 1:</strong> &nbsp;Size (L&times;W&times;H in): <span class="write-line" style="width:140px"></span>
-        &nbsp; Weight (lbs, max 50): <span class="write-line" style="width:80px"></span>
-        &nbsp; Items inside: <span class="write-line" style="width:200px"></span>
+        <strong>Box 1:</strong>
+        <span>Size (L&times;W&times;H in):</span><span class="write-line" style="width:110px"></span>
+        <span>Weight (lbs, max 50):</span><span class="write-line" style="width:65px"></span>
+        <span>Items:</span><span class="write-line write-grow"></span>
       </div>
       <div class="box-line">
-        <strong>Box 2:</strong> &nbsp;Size (L&times;W&times;H in): <span class="write-line" style="width:140px"></span>
-        &nbsp; Weight (lbs, max 50): <span class="write-line" style="width:80px"></span>
-        &nbsp; Items inside: <span class="write-line" style="width:200px"></span>
+        <strong>Box 2:</strong>
+        <span>Size (L&times;W&times;H in):</span><span class="write-line" style="width:110px"></span>
+        <span>Weight (lbs, max 50):</span><span class="write-line" style="width:65px"></span>
+        <span>Items:</span><span class="write-line write-grow"></span>
       </div>
       <div class="box-line">
-        <strong>Box 3 (if used):</strong> &nbsp;Size: <span class="write-line" style="width:120px"></span>
-        &nbsp; Weight: <span class="write-line" style="width:70px"></span>
-        &nbsp; Items inside: <span class="write-line" style="width:180px"></span>
+        <strong>Box 3 (if used):</strong>
+        <span>Size:</span><span class="write-line" style="width:95px"></span>
+        <span>Weight:</span><span class="write-line" style="width:60px"></span>
+        <span>Items:</span><span class="write-line write-grow"></span>
       </div>
     </div>
 
@@ -597,14 +629,170 @@ def generate_fba_pick_sheet(
     db_path: Path = DEFAULT_DB_PATH,
     out_path: Path | None = None,
 ) -> Path:
-    """Write the standardized large-print 5-column HTML Pick & Pack Sheet to `silislick/reviews/`."""
+    """Write the standardized large-print 5-column HTML Pick & Pack Sheet to `silislick/pick_sheets/`."""
     created_raw = str(receipt.get("created_at") or "")
     date_str = created_raw[:10] if len(created_raw) >= 10 else dt.date.today().isoformat()
     slug = _safe_slug(str(receipt.get("name") or receipt.get("inboundPlanId") or "shipment"))
-    target = out_path or (REVIEWS_DIR / f"FBA_Pick_Sheet_{date_str}_{slug}.html")
+    target = out_path or (PICK_SHEETS_DIR / f"FBA_Pick_Sheet_{date_str}_{slug}.html")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(render_fba_pick_sheet_html(receipt, db_path=db_path), encoding="utf-8")
     return target
+
+
+def _resolve_chromium_binary(env_path: Path = DEFAULT_ENV_PATH) -> Path:
+    """Locate a local Chrome or Edge executable for headless HTML-to-PDF rendering."""
+    env_map = load_silislick_env(env_path) if env_path.exists() else {}
+    override = env_map.get("SILISLICK_BROWSER_BIN", "").strip()
+    candidates: list[str | Path] = []
+    if override:
+        candidates.append(override)
+    candidates.extend(
+        [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ]
+    )
+    for cand in candidates:
+        p = Path(cand)
+        if p.is_file():
+            return p
+    for cmd_name in ("chrome", "google-chrome", "chromium", "msedge"):
+        found = shutil.which(cmd_name)
+        if found:
+            return Path(found)
+    raise RuntimeError("No local Chrome/Edge binary found for PDF rendering (set SILISLICK_BROWSER_BIN or pass --no-pdf).")
+
+
+def render_pick_sheet_pdf(
+    html_path: Path,
+    pdf_path: Path | None = None,
+    *,
+    env_path: Path = DEFAULT_ENV_PATH,
+) -> Path:
+    """Render an HTML Pick & Pack Sheet to a US Letter PDF using headless Chrome/Edge."""
+    browser = _resolve_chromium_binary(env_path)
+    target = pdf_path or html_path.with_suffix(".pdf")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    # Use an isolated temporary profile so headless rendering never collides with open browser sessions.
+    with tempfile.TemporaryDirectory() as tmp_profile:
+        cmd = [
+            str(browser),
+            "--headless=new",
+            "--disable-gpu",
+            "--no-first-run",
+            "--no-default-browser-check",
+            f"--user-data-dir={tmp_profile}",
+            "--no-pdf-header-footer",
+            f"--print-to-pdf={target.resolve()}",
+            html_path.resolve().as_uri(),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+
+    if not target.exists() or target.stat().st_size == 0 or not target.read_bytes()[:5].startswith(b"%PDF-"):
+        detail = (res.stderr or res.stdout or "").strip()[:300]
+        raise RuntimeError(f"Headless PDF render failed (exit {res.returncode}): {detail}")
+    return target
+
+
+def _resolve_pick_sheet_recipient(recipient: str = "", env_path: Path = DEFAULT_ENV_PATH) -> str:
+    """Resolve and strictly allowlist the recipient mailbox for FBA pick sheet PDFs."""
+    env_map = load_silislick_env(env_path) if env_path.exists() else {}
+    target = (recipient or env_map.get("SILISLICK_PICK_SHEET_EMAIL") or DEFAULT_PICK_SHEET_EMAIL).strip().lower()
+    if target not in ALLOWED_PICK_SHEET_RECIPIENTS:
+        allowed = ", ".join(sorted(ALLOWED_PICK_SHEET_RECIPIENTS))
+        raise ValueError(f"Disallowed pick sheet recipient {target!r}; allowed mailboxes: {allowed}")
+    return target
+
+
+def _build_pick_sheet_email_message(
+    receipt: dict[str, Any],
+    pdf_path: Path,
+    *,
+    recipient: str,
+    sender: str = "",
+) -> EmailMessage:
+    """Compose a plain-English `SiliSlick Agent` email with the PDF pick sheet attached (zero PII/jargon)."""
+    items = list(receipt.get("items") or [])
+    total_units = sum(safe_int(it.get("quantity")) for it in items)
+    sku_count = len(items)
+    ship_name = str(receipt.get("name") or receipt.get("inboundPlanId") or "FBA Shipment")
+    created_raw = str(receipt.get("created_at") or "")
+    date_label = created_raw[:10] if len(created_raw) >= 10 else dt.date.today().isoformat()
+    packing_rule = _describe_packing_rule(receipt)
+
+    subject = f"SiliSlick FBA Pick & Pack Sheet — {ship_name} ({total_units} Units, {sku_count} Items)"
+    body = (
+        "Hi Leonard & Bill — this is SiliSlick Agent.\n\n"
+        "Attached is the printable 1-page PDF Pick & Pack Sheet for the Amazon FBA shipment.\n\n"
+        f"- Shipment: {ship_name}\n"
+        f"- Date: {date_label}\n"
+        f"- Total: {total_units} units across {sku_count} items\n"
+        f"- {packing_rule}\n\n"
+        "Please print the attached PDF, check off each item as it goes into a box, and follow any sticker, "
+        "polybag, or shelf-holdback note shown in the Prep Rule column.\n\n"
+        "When packed, write each box's size (L x W x H in inches), weight (lbs, max 50 lbs), and items inside "
+        "at the bottom of the page, then share those details with Bill so we can finalize the shipping labels.\n\n"
+        "- SiliSlick Agent\n"
+    )
+
+    mime = EmailMessage()
+    if sender:
+        mime["From"] = sender
+    mime["To"] = recipient
+    mime["Subject"] = subject
+    mime.set_content(body)
+    mime.add_attachment(
+        pdf_path.read_bytes(),
+        maintype="application",
+        subtype="pdf",
+        filename=pdf_path.name,
+    )
+    return mime
+
+
+def _send_gmail_raw_message(raw_bytes: bytes) -> tuple[str, dict[str, Any]]:
+    """Send an RFC 822 message through Nexus's authenticated default Gmail OAuth token."""
+    src_dir = str(SILISLICK_DIR.parent / "src")
+    if src_dir not in sys.path:
+        sys.path.insert(0, src_dir)
+    from nexus.shared_tools import gmail_engine  # noqa: E402
+
+    service = gmail_engine.get_gmail_service(account="default")
+    sender = gmail_engine.resolve_account_display_name("default", gmail_engine.get_token_filename("default"))
+    if "@" not in sender:
+        profile = service.users().getProfile(userId="me").execute()
+        sender = str(profile.get("emailAddress") or "").strip()
+    sent = service.users().messages().send(
+        userId="me",
+        body={"raw": base64.urlsafe_b64encode(raw_bytes).decode()},
+    ).execute()
+    return sender, sent
+
+
+def email_fba_pick_sheet_pdf(
+    receipt: dict[str, Any],
+    pdf_path: Path,
+    *,
+    recipient: str = "",
+    env_path: Path = DEFAULT_ENV_PATH,
+) -> dict[str, Any]:
+    """Email the rendered FBA Pick & Pack Sheet PDF to an allowlisted SiliSlick/operator mailbox."""
+    if not pdf_path.is_file():
+        raise FileNotFoundError(f"Pick sheet PDF not found: {pdf_path}")
+    target = _resolve_pick_sheet_recipient(recipient, env_path=env_path)
+    mime = _build_pick_sheet_email_message(receipt, pdf_path, recipient=target)
+    sender, sent = _send_gmail_raw_message(mime.as_bytes())
+    return {
+        "from": sender,
+        "to": target,
+        "subject": str(mime["Subject"]),
+        "message_id": sent.get("id"),
+        "thread_id": sent.get("threadId"),
+        "pdf_path": str(pdf_path),
+    }
 
 
 def _redact_address(addr: dict[str, Any] | None) -> str:
@@ -861,9 +1049,12 @@ def cmd_create_plan(args: argparse.Namespace) -> int:
             }
             out_path = _write_json(PLANS_DIR / f"{_utc_stamp()}_fba_plan_dry_run_{_safe_slug(name)}.json", preview)
             sheet_path = generate_fba_pick_sheet(preview, db_path=args.db)
-            print(f"[DRY-RUN] Staged FBA plan preview (no Amazon write): {out_path}")
+            pdf_path = None if args.no_pdf else render_pick_sheet_pdf(sheet_path, env_path=args.env)
+            print(f"[DRY-RUN] Staged FBA plan preview (no Amazon write, no email sent): {out_path}")
             print(f"  Name: {name} | Origin: {origin_preview} | {len(items)} SKUs / {total_units} units")
-            print(f"  Pick Sheet: {sheet_path}")
+            print(f"  Pick Sheet HTML: {sheet_path}")
+            if pdf_path:
+                print(f"  Pick Sheet PDF : {pdf_path}")
             for it in items:
                 pt = (owners_map.get(it["msku"]) or {}).get("prepTypes") or []
                 print(f"    - {it['msku']:15} qty={it['quantity']:2d} | label={it['labelOwner']:6} | prep={it['prepOwner']:6} | {pt}")
@@ -898,10 +1089,16 @@ def cmd_create_plan(args: argparse.Namespace) -> int:
         }
         out_path = _write_json(PLANS_DIR / f"fba_active_{_safe_slug(plan_id)}.json", receipt)
         sheet_path = generate_fba_pick_sheet(receipt, db_path=args.db)
+        pdf_path = None if args.no_pdf else render_pick_sheet_pdf(sheet_path, env_path=args.env)
         print(f"CREATED FBA Inbound Plan: {plan_id} ({name})")
-        print(f"  Origin    : {receipt['origin']} | {receipt['total_skus']} SKUs / {receipt['total_units']} units")
-        print(f"  Receipt   : {out_path}")
-        print(f"  Pick Sheet: {sheet_path}")
+        print(f"  Origin         : {receipt['origin']} | {receipt['total_skus']} SKUs / {receipt['total_units']} units")
+        print(f"  Receipt        : {out_path}")
+        print(f"  Pick Sheet HTML: {sheet_path}")
+        if pdf_path:
+            print(f"  Pick Sheet PDF : {pdf_path}")
+            if not args.no_email:
+                mail_res = email_fba_pick_sheet_pdf(receipt, pdf_path, recipient=args.email_to, env_path=args.env)
+                print(f"  Email Sent     : to={mail_res['to']} | message_id={mail_res['message_id']}")
         print(f"  Packing Options ({len(packing_opts)}):")
         for opt in packing_opts:
             print(f"    - {opt['packingOptionId']} ({opt['status']}) -> {len(opt['packingGroups'])} packing group(s)")
@@ -1199,7 +1396,15 @@ def cmd_pick_sheet(args: argparse.Namespace) -> int:
         raise ValueError("Pass either --receipt <json> or --plan-id <ID>")
 
     sheet_path = generate_fba_pick_sheet(receipt, db_path=args.db, out_path=args.out)
-    print(f"Generated FBA Pick Sheet: {sheet_path}")
+    print(f"Generated FBA Pick Sheet HTML: {sheet_path}")
+    if not args.no_pdf:
+        pdf_path = render_pick_sheet_pdf(sheet_path, env_path=args.env)
+        print(f"Generated FBA Pick Sheet PDF : {pdf_path}")
+        if args.email:
+            mail_res = email_fba_pick_sheet_pdf(receipt, pdf_path, recipient=args.email_to, env_path=args.env)
+            print(f"Emailed Pick Sheet PDF       : to={mail_res['to']} | message_id={mail_res['message_id']}")
+    elif args.email:
+        raise ValueError("Cannot pass --email with --no-pdf (PDF attachment is required).")
     return 0
 
 
@@ -1230,16 +1435,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--manifest", type=Path, default=None)
     p_pr.add_argument("--mskus", default="")
 
-    p_cr = sub.add_parser("create-plan", help="Create Inbound Plan + generate packing groups & HTML pick sheet (HITL --approve)")
+    p_cr = sub.add_parser("create-plan", help="Create Inbound Plan + generate pick sheet PDF & email (HITL --approve)")
     p_cr.add_argument("--manifest", type=Path, required=True)
     p_cr.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to silislick.db")
+    p_cr.add_argument("--no-pdf", action="store_true", help="Skip headless Chrome PDF rendering")
+    p_cr.add_argument("--no-email", action="store_true", help="Skip automatic PDF email delivery on --approve")
+    p_cr.add_argument("--email-to", default="", help=f"Allowlisted recipient override (default: {DEFAULT_PICK_SHEET_EMAIL})")
     p_cr.add_argument("--approve", action="store_true")
 
-    p_ps = sub.add_parser("pick-sheet", help="Render standardized large-print 5-column HTML Pick & Pack Sheet")
+    p_ps = sub.add_parser("pick-sheet", help="Render standardized large-print 5-column HTML/PDF Pick & Pack Sheet")
     p_ps.add_argument("--plan-id", default="", help="Live inboundPlanId to fetch")
     p_ps.add_argument("--receipt", type=Path, default=None, help="Offline saved fba_active_*.json receipt")
     p_ps.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to silislick.db")
     p_ps.add_argument("--out", type=Path, default=None, help="Optional output HTML path")
+    p_ps.add_argument("--no-pdf", action="store_true", help="Skip headless Chrome PDF rendering")
+    p_ps.add_argument("--email", action="store_true", help=f"Email rendered PDF to {DEFAULT_PICK_SHEET_EMAIL}")
+    p_ps.add_argument("--email-to", default="", help=f"Allowlisted recipient override (default: {DEFAULT_PICK_SHEET_EMAIL})")
 
     p_pk = sub.add_parser("pack-boxes", help="Submit exact box dimensions/weights/contents (HITL --approve)")
     p_pk.add_argument("--plan-id", required=True)

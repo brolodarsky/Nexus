@@ -4,6 +4,17 @@ All notable changes to the `silislick/` inventory, marketplace API, and review-p
 
 ---
 
+## [0.5.2] - 2026-12-31
+### Added
+- `silislick/silislick_fba.py`: Added dedicated gitignored `silislick/pick_sheets/` output directory (`PICK_SHEETS_DIR`, replacing misplaced reuse of `reviews/`), headless Chrome/Edge 1-page US Letter PDF rendering (`render_pick_sheet_pdf`), and allowlisted Gmail PDF delivery (`email_fba_pick_sheet_pdf`, defaulting to `silislickny@gmail.com`). `create-plan --approve` now auto-renders the 1-page `.pdf` and emails it to `silislickny@gmail.com` (`--no-pdf`, `--no-email`, `--email-to`), while `pick-sheet` supports `--email` / `--no-pdf` / `--email-to`.
+- `.gitignore` & `silislick/.env.example`: Gitignored `silislick/pick_sheets/` and added optional `SILISLICK_PICK_SHEET_EMAIL=silislickny@gmail.com`.
+- `tests/test_silislick_fba.py`: Added allowlist/MIME attachment and `create-plan --approve` auto-PDF/auto-email tests (`30 passed` across `test_silislick_{ops,wfs,fba}.py`).
+
+### Changed
+- `silislick/silislick_fba.py`: Tightened US Letter print CSS (single-line flex `Box 1/2/3` write-in rows and compact cell padding) so the live 9-SKU / 44-unit sheet prints cleanly onto 1 single page (verified visually via `read_file`).
+
+---
+
 ## [0.5.1] - 2026-12-31
 ### Added
 - `silislick/silislick_fba.py`: Added standardized large-print, 1-page US Letter **HTML Pick & Pack Sheet** generator (`render_fba_pick_sheet_html`, `generate_fba_pick_sheet`) and standalone read-only `pick-sheet` subcommand (`--receipt` offline or `--plan-id` live). Strictly enforces the 5-column layout (`Product Name` | `Qty Needed` | `SKU` | `Prep Rule` | `Total Inventory`) with inline pen checkboxes, B&W-safe warning borders for `STICKER REQUIRED` / `sealed polybag` prep rules, automatic open self-ship order holdback notes from `channel_orders`, a pen write-in box-measurement card, and zero PII. `create-plan` now auto-emits the HTML pick sheet into `silislick/reviews/` on both `--dry-run` and `--approve`.

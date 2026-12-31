@@ -197,13 +197,22 @@ def test_create_plan_dry_run_never_mutates_or_leaks_pii(tmp_path: Path, monkeypa
             return httpx.Response(200, json={"sourceAddress": {"name": "Secret", "addressLine1": "123 Private St", "city": "Fort Lee", "stateOrProvinceCode": "NJ", "postalCode": "07024", "countryCode": "US", "phoneNumber": "555-0100", "email": "x@example.com"}})
         raise AssertionError(f"Unexpected call: {req.method} {req.url.path}")
 
-    fake_client = _make_sp_client(handler)
     monkeypatch.setattr(fba, "PLANS_DIR", tmp_path / "plans")
-    monkeypatch.setattr(fba, "REVIEWS_DIR", tmp_path / "reviews")
-    monkeypatch.setattr(fba.AmazonSPAPIClient, "from_env", classmethod(lambda cls, env_path=None: fake_client))
+    monkeypatch.setattr(fba, "PICK_SHEETS_DIR", tmp_path / "pick_sheets")
+    monkeypatch.setattr(fba.AmazonSPAPIClient, "from_env", classmethod(lambda cls, env_path=None: _make_sp_client(handler)))
 
-    rc = fba.main(["create-plan", "--manifest", str(manifest), "--db", str(tmp_path / "missing.db")])
+    email_called = False
+
+    def _fail_if_emailed(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        nonlocal email_called
+        email_called = True
+        raise AssertionError("Dry-run must never send email")
+
+    monkeypatch.setattr(fba, "email_fba_pick_sheet_pdf", _fail_if_emailed)
+
+    rc = fba.main(["create-plan", "--manifest", str(manifest), "--db", str(tmp_path / "missing.db"), "--no-pdf"])
     assert rc == 0
+    assert not email_called
     assert ("POST", "/inbound/fba/2024-03-20/inboundPlans") not in calls
     written = list((tmp_path / "plans").glob("*_fba_plan_dry_run_*.json"))
     assert len(written) == 1
@@ -211,7 +220,7 @@ def test_create_plan_dry_run_never_mutates_or_leaks_pii(tmp_path: Path, monkeypa
     assert "123 Private St" not in body
     assert "555-0100" not in body
     assert "Fort Lee, NJ 07024" in body
-    sheets = list((tmp_path / "reviews").glob("FBA_Pick_Sheet_*.html"))
+    sheets = list((tmp_path / "pick_sheets").glob("FBA_Pick_Sheet_*.html"))
     assert len(sheets) == 1
     sheet_html = sheets[0].read_text(encoding="utf-8")
     assert "123 Private St" not in sheet_html
@@ -298,7 +307,7 @@ def test_pick_sheet_renders_exact_five_columns_and_plain_prep_rules(tmp_path: Pa
     rec_path.write_text(json.dumps(receipt), encoding="utf-8")
     out_html = tmp_path / "sheet.html"
 
-    rc = fba.main(["pick-sheet", "--receipt", str(rec_path), "--db", str(db_path), "--out", str(out_html)])
+    rc = fba.main(["pick-sheet", "--receipt", str(rec_path), "--db", str(db_path), "--out", str(out_html), "--no-pdf"])
     assert rc == 0
     doc = out_html.read_text(encoding="utf-8")
     headers = [re.sub(r"<[^>]+>", "", h).strip() for h in re.findall(r"<th[^>]*>(.*?)</th>", doc, flags=re.S)]
@@ -309,3 +318,109 @@ def test_pick_sheet_renders_exact_five_columns_and_plain_prep_rules(tmp_path: Pa
     assert "1,687" in doc
     assert "- SiliSlick Agent" in doc
     assert "10 Units" in doc
+
+
+def test_email_fba_pick_sheet_pdf_attaches_pdf_and_enforces_recipient_allowlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import email as email_mod
+
+    pdf_file = tmp_path / "FBA_Pick_Sheet_2026-12-31_TEST.pdf"
+    pdf_file.write_bytes(b"%PDF-1.4 fake pdf bytes")
+    receipt = {
+        "inboundPlanId": "wf-test-9",
+        "name": "SILISLICK-TEST-9U",
+        "created_at": "2026-12-31T20:00:00+00:00",
+        "items": [{"msku": "RBMB_BND6", "quantity": 9}],
+        "packingOptions": [{"packingGroups": [{"packingGroupId": "pg-1", "items": []}]}],
+    }
+    captured_raw: list[bytes] = []
+
+    def _fake_send(raw_bytes: bytes) -> tuple[str, dict[str, Any]]:
+        captured_raw.append(raw_bytes)
+        return "williamvolodarsky@gmail.com", {"id": "msg-123", "threadId": "thr-123"}
+
+    monkeypatch.setattr(fba, "_send_gmail_raw_message", _fake_send)
+    env_file = tmp_path / ".env"
+    env_file.write_text("", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Disallowed pick sheet recipient"):
+        fba.email_fba_pick_sheet_pdf(receipt, pdf_file, recipient="stranger@example.com", env_path=env_file)
+    assert captured_raw == []
+
+    res = fba.email_fba_pick_sheet_pdf(receipt, pdf_file, env_path=env_file)
+    assert res["to"] == "silislickny@gmail.com"
+    assert res["message_id"] == "msg-123"
+    assert len(captured_raw) == 1
+
+    parsed = email_mod.message_from_bytes(captured_raw[0])
+    assert parsed["To"] == "silislickny@gmail.com"
+    assert "SILISLICK-TEST-9U" in parsed["Subject"]
+    plain_part = next(p for p in parsed.walk() if p.get_content_type() == "text/plain")
+    body = plain_part.get_payload(decode=True).decode("utf-8")
+    assert "this is SiliSlick Agent" in body
+    assert "- SiliSlick Agent" in body
+    pdf_part = next(p for p in parsed.walk() if p.get_content_type() == "application/pdf")
+    assert pdf_part.get_filename() == pdf_file.name
+    assert pdf_part.get_payload(decode=True) == b"%PDF-1.4 fake pdf bytes"
+
+
+def test_create_plan_approve_auto_renders_pdf_and_emails_silislickny(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"name": "LIVE-TEST", "items": [{"msku": "RBMB_BND6", "quantity": 2}]}), encoding="utf-8")
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/inbound/fba/2024-03-20/items/prepDetails":
+            return httpx.Response(200, json={"mskuPrepDetails": [{"msku": "RBMB_BND6", "labelOwnerConstraint": "NONE_ONLY", "prepOwnerConstraint": "NONE_ONLY", "prepCategory": "NONE", "prepTypes": []}]})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans" and req.method == "GET":
+            return httpx.Response(200, json={"inboundPlans": [{"inboundPlanId": "wf-old"}]})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-old":
+            return httpx.Response(200, json={"sourceAddress": {"name": "S", "addressLine1": "1 Private", "city": "Fort Lee", "stateOrProvinceCode": "NJ", "postalCode": "07024", "countryCode": "US", "phoneNumber": "555-0100", "email": "x@example.com"}})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans" and req.method == "POST":
+            return httpx.Response(200, json={"inboundPlanId": "wf-new", "operationId": "op-1"})
+        if req.url.path == "/inbound/fba/2024-03-20/operations/op-1":
+            return httpx.Response(200, json={"operationStatus": "SUCCESS"})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-new/packingOptions" and req.method == "POST":
+            return httpx.Response(200, json={"operationId": "op-1"})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-new/packingOptions" and req.method == "GET":
+            return httpx.Response(200, json={"packingOptions": [{"packingOptionId": "po-1", "status": "OFFERED", "packingGroups": ["pg-1"]}]})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-new/packingGroups/pg-1/items":
+            return httpx.Response(200, json={"items": [{"msku": "RBMB_BND6", "quantity": 2, "labelOwner": "NONE", "prepOwner": "NONE"}]})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-new/items":
+            return httpx.Response(200, json={"items": [{"msku": "RBMB_BND6", "quantity": 2, "labelOwner": "NONE", "prepOwner": "NONE"}]})
+        raise AssertionError(f"Unexpected call: {req.method} {req.url.path}")
+
+    monkeypatch.setattr(fba, "PLANS_DIR", tmp_path / "plans")
+    monkeypatch.setattr(fba, "PICK_SHEETS_DIR", tmp_path / "pick_sheets")
+    monkeypatch.setattr(fba.AmazonSPAPIClient, "from_env", classmethod(lambda cls, env_path=None: _make_sp_client(handler)))
+
+    rendered_pdfs: list[Path] = []
+    emailed: list[tuple[Path, str]] = []
+
+    def _fake_pdf(html_path: Path, pdf_path: Path | None = None, *, env_path: Path = fba.DEFAULT_ENV_PATH) -> Path:
+        target = pdf_path or html_path.with_suffix(".pdf")
+        target.write_bytes(b"%PDF-1.4 mock")
+        rendered_pdfs.append(target)
+        return target
+
+    def _fake_email(receipt: dict[str, Any], pdf_path: Path, *, recipient: str = "", env_path: Path = fba.DEFAULT_ENV_PATH) -> dict[str, Any]:
+        emailed.append((pdf_path, recipient or "silislickny@gmail.com"))
+        return {"to": recipient or "silislickny@gmail.com", "message_id": "m-1"}
+
+    monkeypatch.setattr(fba, "render_pick_sheet_pdf", _fake_pdf)
+    monkeypatch.setattr(fba, "email_fba_pick_sheet_pdf", _fake_email)
+
+    rc = fba.main(["create-plan", "--manifest", str(manifest), "--db", str(tmp_path / "missing.db"), "--approve"])
+    assert rc == 0
+    assert len(rendered_pdfs) == 1
+    assert rendered_pdfs[0].parent == tmp_path / "pick_sheets"
+    assert emailed == [(rendered_pdfs[0], "silislickny@gmail.com")]
+
+    emailed.clear()
+    rc2 = fba.main(["create-plan", "--manifest", str(manifest), "--db", str(tmp_path / "missing.db"), "--approve", "--no-email"])
+    assert rc2 == 0
+    assert emailed == []

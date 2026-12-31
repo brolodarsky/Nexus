@@ -35,10 +35,10 @@ Automated, human-approved inventory, pricing, order-polling, and storefront heal
 | `silislick_xray.py` | Strictly read-only multi-channel live audit (including live SP-API Restock Recommendations report enrichment) updating `silislick.db` and `silislick/logs/latest_xray.json`. |
 | `silislick_ops.py` | Headless read-only order poller, automatic daily X-Ray & Monday weekly backup runner, idempotent `owned_local` deduction trigger, Telegram alert router, and Windows Task Scheduler manager (`SiliSlick-OpsPoller`). |
 | `silislick_sync.py` | HITL `--dry-run` $\rightarrow$ `--apply --approve` $\rightarrow$ `--rollback` mutation engine (enforcing `BOM_ONLY_COMPONENT_SKUS = {"MR-BLK-1"}` so standalone black MagRacks stay capped at `0`). |
-| `silislick_fba.py` | End-to-end Amazon FBA Inbound `v2024-03-20` (Send to Amazon) CLI (`status`, `prep-check`, `create-plan`, `pick-sheet`, `pack-boxes`, `quote-carrier`, `confirm-and-buy`, `cancel-plan`) with `--approve` & `--max-cost` gates. Auto-emits standardized large-print 5-column HTML Pick & Pack Sheets in `silislick/reviews/`. |
+| `silislick_fba.py` | End-to-end Amazon FBA Inbound `v2024-03-20` (Send to Amazon) CLI (`status`, `prep-check`, `create-plan`, `pick-sheet`, `pack-boxes`, `quote-carrier`, `confirm-and-buy`, `cancel-plan`) with `--approve` & `--max-cost` gates. Auto-emits standardized 1-page large-print 5-column HTML/PDF Pick & Pack Sheets into `silislick/pick_sheets/` and auto-emails the PDF to `silislickny@gmail.com` on `--approve` (`--email` on `pick-sheet`). |
 | `silislick_wfs.py` | End-to-end Walmart WFS inbound CLI (`status`, `preview`, `create-shipment`, `box-label`, `quote`, `buy-label`). |
 | `silislick_review.py` | Generates Print-to-PDF HTML+CSS and Markdown review packets in `silislick/reviews/` from live X-Ray + staged plans. |
-| `plans/`, `backups/`, `reviews/`, `labels/`, `logs/` | Runtime artifacts and downloaded PDF labels (all gitignored). |
+| `plans/`, `backups/`, `reviews/`, `pick_sheets/`, `labels/`, `logs/` | Runtime artifacts, review packets, HTML/PDF pick sheets, and downloaded PDF labels (all gitignored). |
 
 ---
 
@@ -91,12 +91,12 @@ Uses SP-API Fulfillment Inbound `v2024-03-20` (Send to Amazon) and v0 label down
 # 2. Check live Amazon labelOwner/prepOwner rules before packing (read-only)
 .venv\Scripts\python.exe silislick\silislick_fba.py prep-check --manifest silislick\plans\fba_manifest.json
 
-# 3. Create inbound plan + generate packing groups & standardized large-print 5-column HTML Pick Sheet
+# 3. Create inbound plan + generate packing groups, 1-page HTML/PDF Pick Sheet in `silislick/pick_sheets/`, and email PDF to `silislickny@gmail.com` on `--approve`
 .venv\Scripts\python.exe silislick\silislick_fba.py create-plan --manifest silislick\plans\fba_manifest.json
 .venv\Scripts\python.exe silislick\silislick_fba.py create-plan --manifest silislick\plans\fba_manifest.json --approve
 
-# 3b. Re-render a large-print 5-column HTML Pick Sheet from a saved receipt or live plan ID (read-only)
-.venv\Scripts\python.exe silislick\silislick_fba.py pick-sheet --receipt silislick\plans\fba_active_<PLAN_ID>.json
+# 3b. Re-render a 1-page HTML/PDF Pick Sheet from a saved receipt or live plan ID (add `--email` to send PDF)
+.venv\Scripts\python.exe silislick\silislick_fba.py pick-sheet --receipt silislick\plans\fba_active_<PLAN_ID>.json --email
 
 # 4. Submit exact packed box dimensions/weights/contents & generate FC placement options
 .venv\Scripts\python.exe silislick\silislick_fba.py pack-boxes --plan-id <PLAN_ID> --boxes-file silislick\plans\boxes.json --approve
