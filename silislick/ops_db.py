@@ -33,6 +33,11 @@ SHIPPED_ORDER_STATUSES: frozenset[str] = frozenset(
     {"shipped", "delivered", "fulfilled", "receipted", "completed", "in_transit", "partiallyshipped"}
 )
 
+# Re-export canonical BOM-only policy from `silislick_ledger` (single source of truth).
+# `MR-BLK-1` stays available inside `owned_clean` for Starter Set `buildable_owned` math,
+# while `standalone_sellable_avail` is forced to 0 so agents never expose standalone black MagRacks.
+BOM_ONLY_COMPONENT_SKUS: frozenset[str] = ledger.BOM_ONLY_COMPONENT_SKUS
+
 # Multi-pack UPC/EAN -> (canonical_sku, units_per_offer) verified from Inventory+Report + Shopify/Walmart catalogs.
 # Note: 6-pack Magnetic Bar titles on Shopify swapped Black/Red vs UPC series; UPC series matches Amazon catalog packs.
 MULTIPACK_UPC_MAP: dict[str, tuple[str, int]] = {
@@ -395,6 +400,8 @@ def compute_allocation_snapshot(conn: sqlite3.Connection) -> dict[str, dict[str,
             "prebuilt_owned": owned_clean,
             "buildable_owned": 0,
             "effective_owned_avail": owned_clean,
+            "bom_only_component": sku in BOM_ONLY_COMPONENT_SKUS,
+            "standalone_sellable_avail": 0 if sku in BOM_ONLY_COMPONENT_SKUS else owned_clean,
             "bom_components": [],
         }
 
@@ -405,6 +412,9 @@ def compute_allocation_snapshot(conn: sqlite3.Connection) -> dict[str, dict[str,
         buildable_owned = min(snap[c]["owned_clean"] // max(1, q) for c, q in comps)
         snap[parent_sku]["buildable_owned"] = buildable_owned
         snap[parent_sku]["effective_owned_avail"] = snap[parent_sku]["owned_clean"] + buildable_owned
+        snap[parent_sku]["standalone_sellable_avail"] = (
+            0 if parent_sku in BOM_ONLY_COMPONENT_SKUS else snap[parent_sku]["effective_owned_avail"]
+        )
         snap[parent_sku]["bom_components"] = [
             {
                 "component_sku": c,

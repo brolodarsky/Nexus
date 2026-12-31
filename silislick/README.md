@@ -28,13 +28,14 @@ Automated, human-approved inventory, pricing, order-polling, and storefront heal
 | `clients/common.py` | Secret-safe `.env` loader (`dotenv_values`), `429`/`5xx` `Retry-After` jittered backoff, and `401`/`403` single-refresh circuit breaker. |
 | `clients/walmart.py` | Official Walmart Marketplace API v3 OAuth client (`15m` in-memory token). |
 | `clients/shopify.py` | Official Shopify Admin GraphQL `2026-10` Dev Dashboard client (`24h` in-memory token). |
-| `clients/sp_api.py` | Official Amazon SP-API pure-LWA client (zero AWS SigV4; FBA inventory summaries + non-PII orders & MFN items). |
+| `clients/sp_api.py` | Official Amazon SP-API pure-LWA client (zero AWS SigV4) across all 12 active domains: Sellers v1, FBA Inventory v1, Orders v0 (non-PII), Reports `2021-06-30`, Catalog Items `2022-04-01`, Product Pricing v0, Product Fees v0, Finances v0 & `2024-06-19`, Sales v1, and Fulfillment Inbound `v2024-03-20` / v0 labels. |
 | `clients/shippo.py` | Official GoShippo REST client (`2018-02-08`) returning non-PII shipping label/tracking summaries. |
 | `clients/temu.py` | Ready-to-plug Temu Partner Platform Open API client (US router, uppercase MD5 signing, `bg.order.list.v2.get`). |
 | `clients/tiktok.py` | Ready-to-plug TikTok Shop US Open API (`202309`) client (HMAC-SHA256 signing, `orders/search`). |
-| `silislick_xray.py` | Strictly read-only multi-channel live audit updating `silislick.db` and `silislick/logs/latest_xray.json`. |
+| `silislick_xray.py` | Strictly read-only multi-channel live audit (including live SP-API Restock Recommendations report enrichment) updating `silislick.db` and `silislick/logs/latest_xray.json`. |
 | `silislick_ops.py` | Headless read-only order poller, automatic daily X-Ray & Monday weekly backup runner, idempotent `owned_local` deduction trigger, Telegram alert router, and Windows Task Scheduler manager (`SiliSlick-OpsPoller`). |
-| `silislick_sync.py` | HITL `--dry-run` $\rightarrow$ `--apply --approve` $\rightarrow$ `--rollback` mutation engine. |
+| `silislick_sync.py` | HITL `--dry-run` $\rightarrow$ `--apply --approve` $\rightarrow$ `--rollback` mutation engine (enforcing `BOM_ONLY_COMPONENT_SKUS = {"MR-BLK-1"}` so standalone black MagRacks stay capped at `0`). |
+| `silislick_fba.py` | End-to-end Amazon FBA Inbound `v2024-03-20` (Send to Amazon) CLI (`status`, `prep-check`, `create-plan`, `pack-boxes`, `quote-carrier`, `confirm-and-buy`, `cancel-plan`) with `--approve` & `--max-cost` gates. |
 | `silislick_wfs.py` | End-to-end Walmart WFS inbound CLI (`status`, `preview`, `create-shipment`, `box-label`, `quote`, `buy-label`). |
 | `silislick_review.py` | Generates Print-to-PDF HTML+CSS and Markdown review packets in `silislick/reviews/` from live X-Ray + staged plans. |
 | `plans/`, `backups/`, `reviews/`, `labels/`, `logs/` | Runtime artifacts and downloaded PDF labels (all gitignored). |
@@ -73,7 +74,35 @@ Automated, human-approved inventory, pricing, order-polling, and storefront heal
 .venv\Scripts\python.exe silislick\silislick_sync.py --rollback silislick\backups\<pre_write_file>.json --approve
 
 # 7. Run unit & guardrail tests (100% mocked HTTP, zero live calls)
-.venv\Scripts\pytest.exe tests\test_silislick_ops.py tests\test_silislick_wfs.py -v
+.venv\Scripts\pytest.exe tests\test_silislick_ops.py tests\test_silislick_wfs.py tests\test_silislick_fba.py -v
+```
+
+---
+
+## Amazon FBA Inbound Workflow (`silislick_fba.py`)
+
+Uses SP-API Fulfillment Inbound `v2024-03-20` (Send to Amazon) and v0 label download. Ship-from address resolves from optional `FBA_SHIP_FROM_*` keys in `silislick/.env`, or reuses the latest existing inbound plan strictly in memory (never written to logs or plan JSONs).
+
+```powershell
+# 1. List plans or inspect an active plan, packing groups, and placement options (read-only)
+.venv\Scripts\python.exe silislick\silislick_fba.py status
+.venv\Scripts\python.exe silislick\silislick_fba.py status --plan-id <PLAN_ID>
+
+# 2. Check live Amazon labelOwner/prepOwner rules before packing (read-only)
+.venv\Scripts\python.exe silislick\silislick_fba.py prep-check --manifest silislick\plans\fba_manifest.json
+
+# 3. Create inbound plan + generate packing groups (dry-run without --approve)
+.venv\Scripts\python.exe silislick\silislick_fba.py create-plan --manifest silislick\plans\fba_manifest.json
+.venv\Scripts\python.exe silislick\silislick_fba.py create-plan --manifest silislick\plans\fba_manifest.json --approve
+
+# 4. Submit exact packed box dimensions/weights/contents & generate FC placement options
+.venv\Scripts\python.exe silislick\silislick_fba.py pack-boxes --plan-id <PLAN_ID> --boxes-file silislick\plans\boxes.json --approve
+
+# 5. Quote Amazon Partnered Carrier shipping for a placement option
+.venv\Scripts\python.exe silislick\silislick_fba.py quote-carrier --plan-id <PLAN_ID> --placement-option-id <PO_ID> --ready-to-ship 2027-01-02
+
+# 6. Confirm placement & carrier (hard --max-cost cap) and download box labels PDF
+.venv\Scripts\python.exe silislick\silislick_fba.py confirm-and-buy --plan-id <PLAN_ID> --placement-option-id <PO_ID> --max-cost 35.00 --approve
 ```
 
 ---

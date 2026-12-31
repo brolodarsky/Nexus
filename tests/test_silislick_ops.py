@@ -563,6 +563,9 @@ class _FakeAmazonClient:
     def list_fba_inventory_summaries(self):
         return [{"sellerSku": "RBMB_BND6", "asin": "B07YNYF3NR", "fnSku": "B07YNYF3NR", "productName": "SS Black+Black", "inventoryDetails": {"fulfillableQuantity": 0}}]
 
+    def fetch_report_rows(self, report_type: str, **kwargs):
+        return [{"Merchant SKU": "RBMB_BND6", "ASIN": "B07YNYF3NR", "FNSKU": "B07YNYF3NR", "Price": "18.00", "Units Sold Last 30 Days": "1", "Recommended replenishment qty": "11", "Available": "0"}]
+
     def list_orders(self, *args, **kwargs):
         return [
             {

@@ -4,6 +4,18 @@ All notable changes to the `silislick/` inventory, marketplace API, and review-p
 
 ---
 
+## [0.5.0] - 2026-12-31
+### Added
+- `silislick/clients/sp_api.py`: Expanded pure-LWA SP-API client to all 12 active Seller domains verified live (`HTTP 200`): Reports API `2021-06-30` (`list_reports`, `create_report`, `get_report`, `download_report_document` without leaking LWA headers to S3, `fetch_report_rows` with GZIP/TSV/CSV parsing & fresh-report reuse), Catalog Items `2022-04-01`, Product Pricing v0, Product Fees v0, Finances v0 & `2024-06-19`, Sales v1, and Fulfillment Inbound `v2024-03-20` (Send to Amazon: `list_prep_details`, `resolve_inbound_item_owners`, `discover_source_address`, plan/packing/placement/transportation lifecycle, async operation polling) + v0 shipment label download.
+- `silislick/silislick_fba.py`: Added end-to-end HITL-gated Amazon FBA Inbound `v2024-03-20` CLI (`status`, `prep-check`, `create-plan`, `pack-boxes`, `quote-carrier`, `confirm-and-buy`, `cancel-plan`) enforcing fail-closed `--approve`, exact box-item sum validation, `--max-cost` carrier cap, and redacted `City, ST ZIP` origin output.
+- `silislick/.env.example`: Added commented optional `FBA_SHIP_FROM_*` override keys.
+- `tests/test_silislick_fba.py`: Added `6` offline mocked tests covering SP-API GZIP/TSV report reuse, Amazon prep-constraint mapping, `MR-BLK-1` BOM-only standalone cap vs. Starter Set preservation, box-item validation, dry-run PII redaction, and `--max-cost` gating (`27 passed` across `test_silislick_{ops,wfs,fba}.py`).
+
+### Changed
+- `silislick/silislick_ledger.py`, `silislick/ops_db.py`, `silislick/silislick_xray.py`, `silislick/silislick_sync.py`: Codified `BOM_ONLY_COMPONENT_SKUS = frozenset({"MR-BLK-1"})` (single source of truth in `silislick_ledger.py`, re-exported by `ops_db.py`) so standalone Black 12" Magnetic Knife Bar offers stay capped at `0` and excluded from standalone restock add-ons while preserving all `230` `owned_local` units for Starter Set BOM assembly. Wired `GET_RESTOCK_INVENTORY_RECOMMENDATIONS_REPORT` into `pull_amazon_xray(...)` and preserved `recommended_restock_qty`/`sales_30d`/`asin`/`fnsku`/`requires_x00_sticker` across X-Ray refreshes. Updated `tests/test_silislick_ops.py` `_FakeAmazonClient` with `fetch_report_rows`.
+
+---
+
 ## [0.4.0] - 2026-12-21
 ### Added
 - `silislick/clients/sp_api.py`, `silislick/clients/shippo.py`, `silislick/clients/temu.py`, `silislick/clients/tiktok.py`: Added official pure-LWA Amazon SP-API client (zero AWS SigV4; FBA inventory summaries + non-PII orders & MFN items), GoShippo REST client (`2018-02-08`), Temu Partner Platform Open API client (US router, uppercase MD5 signing, `bg.order.list.v2.get`), and TikTok Shop US Open API (`202309`) client (HMAC-SHA256 signing, `orders/search`).

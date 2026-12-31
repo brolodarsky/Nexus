@@ -31,6 +31,11 @@ DEFAULT_DB_PATH = SCRIPT_DIR / "silislick.db"
 # Canonical Layer A physical pool identifiers (unified possession-boundary model — Stage 2.5)
 POOL_OWNED_LOCAL = "owned_local"
 POOL_RETURNS_QUARANTINE = "returns_quarantine"
+
+# Standalone-discontinued components reserved strictly for Starter Set BOM assembly (`product_bom`).
+# `MR-BLK-1` (Black 12" Magnetic Knife Bar) remains fully available inside `owned_local` for Starter Set
+# kitting, while standalone single/multi-pack listings and restock add-ons are blocked.
+BOM_ONLY_COMPONENT_SKUS: frozenset[str] = frozenset({"MR-BLK-1"})
 EXPORTS_DIR = (
     PROJECT_ROOT
     / "Vault"
@@ -1058,7 +1063,11 @@ def cmd_restock_plan(db_path: Path) -> None:
             )
 
     print("\n--- High-ROI 0-FBA Owned Add-Ons (12\" Magnetic Knife Bars) ---")
+    if "MR-BLK-1" in BOM_ONLY_COMPONENT_SKUS:
+        print("NOTE: MR-BLK-1 (Black 12\" Magnetic Bar) is excluded — reserved strictly for Starter Set BOM assembly.")
     for r in zero_fba_bars:
+        if r["canonical_sku"] in BOM_ONLY_COMPONENT_SKUS:
+            continue
         label = f"X00 STICKER ({r['fnsku']})" if r["requires_x00_sticker"] else "NO STICKER (B0 UPC)"
         print(
             f"{r['fba_msku']:14} | {r['asin']} | FBA:0 | Owned:{r['owned_qty']:4d} | {label:24} | {r['product_name']}"

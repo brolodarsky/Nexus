@@ -112,7 +112,7 @@ def _refresh_credentials_meta(
     rows = [
         ("walmart", wm_status, "client_credentials_15m", "v3", "items,inventory,price,wfs,orders,returns", "", "", now if walmart_ok else "", "Walmart Marketplace API v3"),
         ("shopify", sp_status, "dev_dashboard_client_credentials_24h", SHOPIFY_API_VERSION, ",".join(shopify_scopes or []), "", "", now if shopify_scopes is not None else "", env.get("SHOPIFY_STORE_DOMAIN", "")),
-        ("amazon_sp_api", amz_status, "lwa_oauth_refresh_1h", "SP-API", "7 non-PII Seller roles (SiliSlick Ops)", "2026-12-16", amz_rotation_due, now if amazon_ok else "", f"{amz_keys}/3 LWA keys set ({env.get('SP_API_MARKETPLACE_ID', 'ATVPDKIKX0DER')})"),
+        ("amazon_sp_api", amz_status, "lwa_oauth_refresh_1h", "SP-API", "inventory,orders,reports,inbound_v2024,catalog,pricing,fees,finances,sales", "2026-12-16", amz_rotation_due, now if amazon_ok else "", f"{amz_keys}/3 LWA keys set ({env.get('SP_API_MARKETPLACE_ID', 'ATVPDKIKX0DER')})"),
         ("shippo", sh_status, "static_live_token", "2018-02-08", "transactions", "", "", now if shippo_ok else "", "GoShippo label & tracking audit"),
         ("temu", tm_status, "md5_signed_post_router", "v2", "bg.order.list.v2.get", "", "", now if temu_ok else "", "Temu Partner API (ready when keys added to .env)"),
         ("tiktok_shop", tt_status, "hmac_sha256_oauth_202309", "202309", "orders/search", "", "", now if tiktok_ok else "", "TikTok Shop US Open API (ready when keys added to .env)"),
@@ -162,9 +162,16 @@ def _upsert_live_listing(
     inventory_policy: str,
     snapshot_date: str,
     raw_meta: dict[str, Any],
+    asin: str = "",
+    fnsku: str = "",
+    requires_x00_sticker: int | None = None,
+    recommended_restock_qty: int | None = None,
+    sales_30d: int | None = None,
+    preserve_price_if_zero: bool = False,
 ) -> None:
     """Persist live channel state into Layer B (`sku_crosswalk`, if mapped) and Layer C (`channel_listings`)."""
     if canonical_sku:
+        req_sticker_val = 0 if requires_x00_sticker is None else int(requires_x00_sticker)
         conn.execute(
             """
             INSERT INTO sku_crosswalk (
@@ -172,15 +179,18 @@ def _upsert_live_listing(
                 asin, fnsku, requires_x00_sticker, fulfillment_mode, notes,
                 external_id, external_variant_id, inventory_item_id, upc_ean, title
             )
-            VALUES (?, ?, ?, ?, '', '', 0, ?, '', ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
             ON CONFLICT(platform, platform_sku) DO UPDATE SET
                 canonical_sku = excluded.canonical_sku,
                 units_per_offer = excluded.units_per_offer,
+                asin = CASE WHEN excluded.asin != '' THEN excluded.asin ELSE sku_crosswalk.asin END,
+                fnsku = CASE WHEN excluded.fnsku != '' THEN excluded.fnsku ELSE sku_crosswalk.fnsku END,
+                requires_x00_sticker = CASE WHEN ? IS NOT NULL THEN excluded.requires_x00_sticker ELSE sku_crosswalk.requires_x00_sticker END,
                 fulfillment_mode = excluded.fulfillment_mode,
                 external_id = excluded.external_id,
                 external_variant_id = excluded.external_variant_id,
                 inventory_item_id = excluded.inventory_item_id,
-                upc_ean = excluded.upc_ean,
+                upc_ean = CASE WHEN excluded.upc_ean != '' THEN excluded.upc_ean ELSE sku_crosswalk.upc_ean END,
                 title = excluded.title
             """,
             (
@@ -188,15 +198,21 @@ def _upsert_live_listing(
                 platform_sku,
                 canonical_sku,
                 units_per_offer,
+                asin,
+                fnsku,
+                req_sticker_val,
                 fulfillment_mode,
                 external_id,
                 external_variant_id,
                 inventory_item_id,
                 upc_ean,
                 title,
+                requires_x00_sticker,
             ),
         )
 
+    rec_val = 0 if recommended_restock_qty is None else int(recommended_restock_qty)
+    s30_val = 0 if sales_30d is None else int(sales_30d)
     conn.execute(
         """
         INSERT INTO channel_listings (
@@ -204,12 +220,14 @@ def _upsert_live_listing(
             recommended_restock_qty, sales_30d, ytd_units, ytd_refunds, ytd_sales_usd,
             status, published_status, inventory_policy, wfs_or_fba_qty, snapshot_date, notes, raw_meta_json
         )
-        VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0.0, ?, ?, ?, ?, ?, '', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0.0, ?, ?, ?, ?, ?, '', ?)
         ON CONFLICT(platform, platform_sku) DO UPDATE SET
             canonical_sku = COALESCE(excluded.canonical_sku, channel_listings.canonical_sku),
             listed_qty = excluded.listed_qty,
-            price_usd = excluded.price_usd,
+            price_usd = CASE WHEN ? AND excluded.price_usd <= 0 THEN channel_listings.price_usd ELSE excluded.price_usd END,
             compare_at_price_usd = excluded.compare_at_price_usd,
+            recommended_restock_qty = CASE WHEN ? IS NOT NULL THEN excluded.recommended_restock_qty ELSE channel_listings.recommended_restock_qty END,
+            sales_30d = CASE WHEN ? IS NOT NULL THEN excluded.sales_30d ELSE channel_listings.sales_30d END,
             status = excluded.status,
             published_status = excluded.published_status,
             inventory_policy = excluded.inventory_policy,
@@ -224,12 +242,17 @@ def _upsert_live_listing(
             listed_qty,
             price_usd,
             compare_at_price_usd,
+            rec_val,
+            s30_val,
             status,
             published_status,
             inventory_policy,
             wfs_or_fba_qty,
             snapshot_date,
             json.dumps(raw_meta),
+            1 if preserve_price_if_zero else 0,
+            recommended_restock_qty,
+            sales_30d,
         ),
     )
 
@@ -735,24 +758,96 @@ def pull_amazon_xray(
     orders_created_after: str = "2026-12-01T00:00:00Z",
     include_fba_summaries: bool = True,
 ) -> dict[str, Any]:
-    """Execute read-only Amazon SP-API pull (FBA inventory summaries + non-PII orders & MFN items)."""
+    """Execute read-only Amazon SP-API pull (FBA inventory summaries + restock report + non-PII orders)."""
     fba_count = 0
     fba_total_units = 0
+    restock_recommended_skus = 0
+    restock_recommended_units = 0
+    restock_report_note = ""
     open_mfn_orders: list[dict[str, Any]] = []
     item_calls = 0
 
     with AmazonSPAPIClient.from_env(env_path) as ac:
         ac.refresh_token()
         if include_fba_summaries:
+            restock_by_sku: dict[str, dict[str, str]] = {}
+            try:
+                rep_rows = ac.fetch_report_rows(
+                    "GET_RESTOCK_INVENTORY_RECOMMENDATIONS_REPORT",
+                    max_age_hours=12.0,
+                )
+                for row in rep_rows:
+                    rsku = (row.get("Merchant SKU") or "").strip()
+                    if not rsku or rsku.startswith("amzn.gr."):
+                        continue
+                    restock_by_sku[rsku] = row
+                    rec = safe_int(row.get("Recommended replenishment qty"))
+                    if rec > 0:
+                        restock_recommended_skus += 1
+                        restock_recommended_units += rec
+            except ChannelAPIError as exc:
+                # Keep inventory summaries & order polling healthy if Reports API throttles transiently
+                restock_report_note = str(exc)
+
+            seen_mskus: set[str] = set()
             summaries = ac.list_fba_inventory_summaries()
             for s in summaries:
                 msku = (s.get("sellerSku") or "").strip()
                 if not msku or msku.startswith("amzn.gr."):
                     continue
-                asin = (s.get("asin") or "").strip()
-                fnsku = (s.get("fnSku") or "").strip()
+                seen_mskus.add(msku)
+                rrow = restock_by_sku.get(msku) or {}
+                asin = (s.get("asin") or rrow.get("ASIN") or "").strip()
+                fnsku = (s.get("fnSku") or rrow.get("FNSKU") or "").strip()
                 details = s.get("inventoryDetails") or {}
                 fulfillable = safe_int(details.get("fulfillableQuantity"))
+                rec_qty = safe_int(rrow.get("Recommended replenishment qty")) if rrow else None
+                sales_30d = safe_int(rrow.get("Units Sold Last 30 Days")) if rrow else None
+                price_usd = safe_float(rrow.get("Price")) if rrow else 0.0
+                req_x00 = (1 if fnsku.startswith("X00") else 0) if fnsku else None
+                canon_sku, mult = resolve_canonical_sku(conn, platform_sku=msku, upc_lookup=upc_lookup)
+                raw_meta: dict[str, Any] = {"asin": asin, "fnsku": fnsku, "inventoryDetails": details}
+                if rrow:
+                    raw_meta["recommended_ship_date"] = rrow.get("Recommended ship date") or ""
+                    raw_meta["restock_alert"] = rrow.get("Alert") or ""
+                _upsert_live_listing(
+                    conn,
+                    platform="amazon_fba",
+                    platform_sku=msku,
+                    canonical_sku=canon_sku,
+                    units_per_offer=mult,
+                    upc_ean="",
+                    title=(s.get("productName") or rrow.get("Product Name") or "").strip(),
+                    external_id=asin,
+                    external_variant_id=fnsku,
+                    inventory_item_id=fnsku,
+                    fulfillment_mode="FBA",
+                    listed_qty=fulfillable,
+                    wfs_or_fba_qty=fulfillable,
+                    price_usd=price_usd,
+                    compare_at_price_usd=0.0,
+                    status="in_stock" if fulfillable > 0 else "out_of_stock",
+                    published_status="ACTIVE",
+                    inventory_policy="FBA",
+                    snapshot_date=snapshot_date,
+                    raw_meta=raw_meta,
+                    asin=asin,
+                    fnsku=fnsku,
+                    requires_x00_sticker=req_x00,
+                    recommended_restock_qty=rec_qty,
+                    sales_30d=sales_30d,
+                    preserve_price_if_zero=True,
+                )
+                fba_count += 1
+                fba_total_units += fulfillable
+
+            # Ensure any restock-report row absent from inventory summaries still refreshes recommendations
+            for msku, rrow in restock_by_sku.items():
+                if msku in seen_mskus:
+                    continue
+                asin = (rrow.get("ASIN") or "").strip()
+                fnsku = (rrow.get("FNSKU") or "").strip()
+                fulfillable = safe_int(rrow.get("Available"))
                 canon_sku, mult = resolve_canonical_sku(conn, platform_sku=msku, upc_lookup=upc_lookup)
                 _upsert_live_listing(
                     conn,
@@ -761,20 +856,26 @@ def pull_amazon_xray(
                     canonical_sku=canon_sku,
                     units_per_offer=mult,
                     upc_ean="",
-                    title=(s.get("productName") or "").strip(),
+                    title=(rrow.get("Product Name") or "").strip(),
                     external_id=asin,
                     external_variant_id=fnsku,
                     inventory_item_id=fnsku,
                     fulfillment_mode="FBA",
                     listed_qty=fulfillable,
                     wfs_or_fba_qty=fulfillable,
-                    price_usd=0.0,
+                    price_usd=safe_float(rrow.get("Price")),
                     compare_at_price_usd=0.0,
                     status="in_stock" if fulfillable > 0 else "out_of_stock",
                     published_status="ACTIVE",
                     inventory_policy="FBA",
                     snapshot_date=snapshot_date,
-                    raw_meta={"asin": asin, "fnsku": fnsku, "inventoryDetails": details},
+                    raw_meta={"asin": asin, "fnsku": fnsku, "restock_only": True, "recommended_ship_date": rrow.get("Recommended ship date") or ""},
+                    asin=asin,
+                    fnsku=fnsku,
+                    requires_x00_sticker=(1 if fnsku.startswith("X00") else 0) if fnsku else None,
+                    recommended_restock_qty=safe_int(rrow.get("Recommended replenishment qty")),
+                    sales_30d=safe_int(rrow.get("Units Sold Last 30 Days")),
+                    preserve_price_if_zero=True,
                 )
                 fba_count += 1
                 fba_total_units += fulfillable
@@ -843,6 +944,9 @@ def pull_amazon_xray(
     return {
         "fba_summaries_count": fba_count,
         "fba_total_fulfillable": fba_total_units,
+        "restock_recommended_skus": restock_recommended_skus,
+        "restock_recommended_units": restock_recommended_units,
+        "restock_report_note": restock_report_note,
         "orders_count": len(orders),
         "order_item_calls": item_calls,
         "open_mfn_orders": open_mfn_orders,
@@ -966,7 +1070,8 @@ def build_crosscheck_report(
             mult = rec["units_per_offer"]
             sf_qty = rec["sf_avail_qty"]
             wfs_qty = rec["wfs_avail_qty"]
-            eff_owned = info["effective_owned_avail"] if info else 0
+            # Use `standalone_sellable_avail` so BOM-only components (`MR-BLK-1`) cap standalone offers at 0
+            eff_owned = info["standalone_sellable_avail"] if info else 0
             is_active = rec["lifecycle"] == "ACTIVE"
             max_owned_offers = eff_owned // max(1, mult)
             safe_cap = 0 if (not info or not is_active or eff_owned <= 0) else (1 if eff_owned <= 3 else max_owned_offers)
@@ -1054,7 +1159,8 @@ def build_crosscheck_report(
             info = alloc.get(csku) if csku else None
             mult = rec["units_per_offer"]
             loc_qty = rec["primary_loc_qty"]
-            eff_owned = info["effective_owned_avail"] if info else 0
+            # Use `standalone_sellable_avail` so BOM-only components (`MR-BLK-1`) cap standalone offers at 0
+            eff_owned = info["standalone_sellable_avail"] if info else 0
             is_active = rec["status"] == "ACTIVE"
             max_owned_offers = eff_owned // max(1, mult)
             safe_cap = 0 if (not info or not is_active or eff_owned <= 0) else (1 if eff_owned <= 3 else max_owned_offers)

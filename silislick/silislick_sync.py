@@ -489,12 +489,16 @@ def _build_oversell_cap_plan(
             target = 0
             reason = "Zero SF qty on uncataloged legacy Walmart SKU"
         else:
-            eff_avail = info["effective_owned_avail"]
+            eff_avail = info["standalone_sellable_avail"]
             max_offers = eff_avail // max(1, mult)
             target = 0 if eff_avail <= 0 else (1 if eff_avail <= 3 else max_offers)
             reason = (
-                f"Cap Walmart SF to owned_local backing ({eff_avail} avail / {mult}-pk = {max_offers}; "
-                f"{'low-stock <=3 safety cap' if 0 < eff_avail <= 3 else 'BOM+owned_local cap'})"
+                "MR-BLK-1 reserved strictly for Starter Set BOMs; zero standalone offers"
+                if info.get("bom_only_component")
+                else (
+                    f"Cap Walmart SF to owned_local backing ({eff_avail} avail / {mult}-pk = {max_offers}; "
+                    f"{'low-stock <=3 safety cap' if 0 < eff_avail <= 3 else 'BOM+owned_local cap'})"
+                )
             )
         if sf_qty > target:
             ops.append(
@@ -538,10 +542,14 @@ def _build_oversell_cap_plan(
             target = 0
             reason = f"Zero loc 3314692 phantom qty on {row['status']} / uncataloged Shopify listing"
         else:
-            eff_avail = info["effective_owned_avail"]
+            eff_avail = info["standalone_sellable_avail"]
             max_offers = eff_avail // max(1, mult)
             target = 0 if eff_avail <= 0 else (1 if eff_avail <= 3 else max_offers)
-            reason = f"Cap Shopify loc 3314692 to owned_local backing ({eff_avail} avail / {mult}-pk)"
+            reason = (
+                "MR-BLK-1 reserved strictly for Starter Set BOMs; zero standalone offers"
+                if info.get("bom_only_component")
+                else f"Cap Shopify loc 3314692 to owned_local backing ({eff_avail} avail / {mult}-pk)"
+            )
         if loc_qty > target:
             ops.append(
                 {
