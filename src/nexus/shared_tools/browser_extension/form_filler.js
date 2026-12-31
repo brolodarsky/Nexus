@@ -486,10 +486,10 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
     }
   };
 
-  // Dispatches a bubbling, shadow-crossing `beforeinput` or `input` `InputEvent` for rich contenteditable fallback.
-  // Assigns `inputType`/`data` only via `InputEvent` init or `Object.assign` on `new Event` (never read-only getters).
+  // Dispatches a bubbling, shadow-crossing `beforeinput` or `input` `InputEvent` and returns
+  // whether a listener canceled it (indicating a controlled editor claimed ownership).
   const dispatchContentEditableInputEvent = (el, evtName, inputType, data) => {
-    if (!el || typeof el.dispatchEvent !== "function") return;
+    if (!el || typeof el.dispatchEvent !== "function") return { dispatched: false, canceled: false };
     const cancelable = evtName === "beforeinput";
     const init = { bubbles: true, cancelable, composed: true, inputType, data };
     try {
@@ -498,18 +498,30 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
           ? new InputEvent(evtName, init)
           : typeof Event === "function"
           ? Object.assign(new Event(evtName, { bubbles: true, cancelable, composed: true }), { inputType, data })
-          : { type: evtName, ...init };
-      el.dispatchEvent(evt);
-    } catch (_e) {}
+          : {
+              type: evtName,
+              ...init,
+              defaultPrevented: false,
+              preventDefault() {
+                this.defaultPrevented = true;
+              },
+            };
+      const dispatchRet = el.dispatchEvent(evt);
+      return { dispatched: true, canceled: dispatchRet === false || Boolean(evt && evt.defaultPrevented) };
+    } catch (_e) {
+      return { dispatched: false, canceled: false };
+    }
   };
 
-  // Normalizes CRLF/CR line endings and non-breaking spaces (`\u00a0`) produced by rich-text editors for comparison.
+  // Normalizes CRLF/CR line endings, NBSP (`\u00a0`), and zero-width caret anchors (`\u200b`)
+  // emitted by rich-text editors (Lexical/Slate/Draft.js) while keeping duplicates distinct.
   const normalizeEditableText = (val) =>
     String(val ?? "")
       .replace(/\r\n?/g, "\n")
-      .replace(/\u00a0/g, " ");
+      .replace(/\u00a0/g, " ")
+      .replace(/\u200b/g, "");
 
-  // Verifies whether a contenteditable element matches `expected` across Chrome's `<br>`/`<div>` line-break quirks.
+  // Verifies whether a contenteditable element matches `expected` across Chrome's `<br>`/`<div>`/`<p>` line-break quirks.
   const editableMatchesValue = (el, expected) => {
     const expNorm = normalizeEditableText(expected);
     const tcNorm = normalizeEditableText(el && el.textContent);
@@ -518,6 +530,213 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
     if (el && typeof el.innerText === "string" && normalizeEditableText(el.innerText) === expNorm) return true;
     if (expNorm.includes("\n") && tcNorm === expNorm.replace(/\n/g, "")) return true;
     return false;
+  };
+
+  // Resolves the focused element inside `el`'s own light/shadow root (`document.activeElement` retargets to the host).
+  const getActiveElementInRoot = (el) => {
+    try {
+      const root = el && typeof el.getRootNode === "function" ? el.getRootNode() : null;
+      if (root && root.activeElement !== undefined && root.activeElement !== null) return root.activeElement;
+    } catch (_e) {}
+    return typeof document !== "undefined" ? document.activeElement : null;
+  };
+
+  const RICH_EDITOR_TAGS = new Set(["SHREDDIT-COMPOSER", "REDDIT-RTE", "SHREDDIT-RTE"]);
+  const RICH_EDITOR_CLASSES = [
+    "ProseMirror",
+    "tiptap",
+    "public-DraftEditor-content",
+    "DraftEditor-root",
+    "ql-editor",
+    "ck-editor__editable",
+    "cm-content",
+  ];
+  const hasClassToken = (node, token) => {
+    if (!node) return false;
+    if (node.classList && typeof node.classList.contains === "function") {
+      return node.classList.contains(token);
+    }
+    const raw = typeof node.className === "string" ? node.className : "";
+    return raw ? raw.split(/\s+/).includes(token) : false;
+  };
+
+  // Detects controlled rich-text editors (Lexical, Slate, ProseMirror/Tiptap, Draft.js, Quill, CKEditor,
+  // CodeMirror 6, Reddit Shreddit) that intercept `paste` / `beforeinput` into internal state trees.
+  const isManagedRichEditor = (el) => {
+    let curr = el;
+    for (let depth = 0; curr && depth < 6; depth += 1) {
+      const cTag = (curr.tagName || "").toUpperCase();
+      if (cTag === "BODY" || cTag === "HTML") break;
+      if (RICH_EDITOR_TAGS.has(cTag)) return true;
+      if (typeof curr.getAttribute === "function") {
+        if (
+          curr.getAttribute("data-lexical-editor") === "true" ||
+          curr.getAttribute("data-slate-editor") === "true" ||
+          curr.getAttribute("data-slate-node") !== null ||
+          curr.getAttribute("data-contents") === "true"
+        ) {
+          return true;
+        }
+      }
+      for (const cls of RICH_EDITOR_CLASSES) {
+        if (hasClassToken(curr, cls)) return true;
+      }
+      // Cross shadow boundaries (e.g., Reddit `reddit-rte` nested inside `shreddit-composer`)
+      const nextParent =
+        curr.parentElement || (curr.parentNode && curr.parentNode.nodeType === 1 ? curr.parentNode : null);
+      curr = nextParent || getShadowHost(curr);
+    }
+    return false;
+  };
+
+  // Selects all existing content so fills replace rather than append. Calls `execCommand("selectAll")`
+  // only when `el` is actually focused inside its root (never on unfocused tabs, where it would select the page),
+  // then dispatches `selectionchange` synchronously so Lexical/ProseMirror/Slate sync selection before paste/delete.
+  const selectEditableContents = (el, useSelectAllCommand) => {
+    let selectedViaExec = false;
+    const isFocused = getActiveElementInRoot(el) === el;
+    const inShadow = Boolean(getShadowHost(el));
+    const hasWindowSel = typeof window !== "undefined" && typeof window.getSelection === "function";
+    const sel = hasWindowSel ? window.getSelection() : null;
+    if (
+      useSelectAllCommand &&
+      isFocused &&
+      typeof document !== "undefined" &&
+      typeof document.execCommand === "function"
+    ) {
+      try {
+        const ok = Boolean(document.execCommand("selectAll", false, null));
+        if (ok) {
+          const hasRange = !sel || sel.rangeCount === undefined || sel.rangeCount > 0;
+          const anchorOk =
+            inShadow ||
+            !sel ||
+            !sel.anchorNode ||
+            typeof el.contains !== "function" ||
+            sel.anchorNode === el ||
+            el.contains(sel.anchorNode);
+          selectedViaExec = hasRange && anchorOk;
+        }
+      } catch (_e) {
+        selectedViaExec = false;
+      }
+    }
+    if (
+      !selectedViaExec &&
+      typeof document !== "undefined" &&
+      typeof document.createRange === "function" &&
+      sel &&
+      typeof sel.removeAllRanges === "function" &&
+      typeof sel.addRange === "function"
+    ) {
+      try {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } catch (_e) {}
+    }
+    if (
+      useSelectAllCommand &&
+      typeof document !== "undefined" &&
+      typeof document.dispatchEvent === "function" &&
+      typeof Event === "function"
+    ) {
+      try {
+        document.dispatchEvent(new Event("selectionchange"));
+      } catch (_e) {}
+    }
+  };
+
+  // Dispatches a single atomic plain-text `ClipboardEvent("paste")` (`text/plain` only, never `text/html`).
+  // Controlled editors parse `\n`/`\n\n` into proper paragraphs/line breaks and call `preventDefault()`
+  // synchronously when they take ownership—even when DOM reconciliation runs on a later microtask.
+  const dispatchPlainTextPaste = (el, strVal) => {
+    if (
+      typeof DataTransfer !== "function" ||
+      typeof ClipboardEvent !== "function" ||
+      typeof el.dispatchEvent !== "function"
+    ) {
+      return { dispatched: false, consumed: false };
+    }
+    try {
+      const dt = new DataTransfer();
+      dt.setData("text/plain", strVal);
+      const pasteEvt = new ClipboardEvent("paste", {
+        clipboardData: dt,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      });
+      const dispatchRet = el.dispatchEvent(pasteEvt);
+      const canceled = dispatchRet === false || Boolean(pasteEvt.defaultPrevented);
+      return { dispatched: true, consumed: canceled || editableMatchesValue(el, strVal) };
+    } catch (_e) {
+      return { dispatched: false, consumed: false };
+    }
+  };
+
+  // Runs `document.execCommand` while recording `beforeinput` Event references and `input` delivery in capture phase.
+  // Checking `evt.defaultPrevented` AFTER `execCommand` returns catches editors that call `preventDefault()` +
+  // `stopPropagation()` and update the DOM asynchronously, preventing duplicate fallback insertions.
+  const execCommandWithSpies = (el, cmd, arg) => {
+    const canSpy = typeof el.addEventListener === "function" && typeof el.removeEventListener === "function";
+    const observedBeforeInputs = [];
+    let sawInput = false;
+    const beforeInputSpy = (evt) => {
+      if (evt) observedBeforeInputs.push(evt);
+    };
+    const inputSpy = () => {
+      sawInput = true;
+    };
+    if (canSpy) {
+      try {
+        el.addEventListener("beforeinput", beforeInputSpy, true);
+        el.addEventListener("input", inputSpy, true);
+      } catch (_e) {}
+    }
+    let execOk = false;
+    try {
+      execOk = Boolean(document.execCommand(cmd, false, arg));
+    } catch (_e) {
+      execOk = false;
+    } finally {
+      if (canSpy) {
+        try {
+          el.removeEventListener("beforeinput", beforeInputSpy, true);
+          el.removeEventListener("input", inputSpy, true);
+        } catch (_e) {}
+      }
+    }
+    const beforeInputPrevented = observedBeforeInputs.some((evt) => Boolean(evt && evt.defaultPrevented));
+    return { execOk, beforeInputPrevented, sawInput };
+  };
+
+  // Emits post-mutation notification events for plain/Angular contenteditable controls (never on controlled editors
+  // that already consumed `paste` or prevented `beforeinput`). Skips synthetic `input` when native `input` already fired.
+  const dispatchPostEditableEvents = (el, ceInputType, eventData, emitInput) => {
+    if (emitInput) {
+      dispatchContentEditableInputEvent(el, "input", ceInputType, eventData);
+    }
+    if (typeof el.dispatchEvent === "function") {
+      try {
+        const kuInit = { bubbles: true, composed: true, key: "Unidentified", code: "" };
+        const kuEvt =
+          typeof KeyboardEvent === "function"
+            ? new KeyboardEvent("keyup", kuInit)
+            : typeof Event === "function"
+            ? Object.assign(new Event("keyup", { bubbles: true, composed: true }), { key: "Unidentified", code: "" })
+            : { type: "keyup", ...kuInit };
+        el.dispatchEvent(kuEvt);
+      } catch (_e) {}
+      try {
+        const chEvt =
+          typeof Event === "function"
+            ? new Event("change", { bubbles: true, composed: true })
+            : { type: "change", bubbles: true, composed: true };
+        el.dispatchEvent(chEvt);
+      } catch (_e) {}
+    }
   };
 
   // Synchronizes reactive `.checked` / `checked` / `aria-checked` state on a single-control shadow host
@@ -1090,7 +1309,9 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
       continue;
     }
 
-    // Fill Path E: Rich contenteditable surface (native editing pipeline for Angular/ProseMirror/Lexical draft sync)
+    // Fill Path E: Rich contenteditable surface (single-ownership paste / spied execCommand pipeline).
+    // Prevents 2-3x duplication on Lexical (Instagram/Reddit), Slate, ProseMirror, and Draft.js by never cascading
+    // into synthetic `beforeinput` + `el.textContent =` + `input` once an editor consumes `paste` or prevents `beforeinput`.
     const ceAttr = el.getAttribute ? el.getAttribute("contenteditable") : null;
     if (ceAttr === "true" || ceAttr === "" || ceAttr === "plaintext-only") {
       const strVal = String(rawValue ?? "");
@@ -1103,7 +1324,7 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
           el.focus();
         } catch (_e) {}
       }
-      if ((typeof document === "undefined" || document.activeElement !== el) && typeof el.dispatchEvent === "function") {
+      if (getActiveElementInRoot(el) !== el && typeof el.dispatchEvent === "function") {
         try {
           const focusEvt =
             typeof FocusEvent === "function"
@@ -1114,64 +1335,98 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
           el.dispatchEvent(focusEvt);
         } catch (_e) {}
       }
-      // Phase 2: Attempt Chrome's native Range/Selection + `execCommand` pipeline (never sends Enter / auto-submits)
-      let usedNativeExec = false;
+
+      const isRich = isManagedRichEditor(el);
+      const hasNewlines = strVal.includes("\n") || strVal.includes("\r");
+      const preferPaste = strVal !== "" && (isRich || (hasNewlines && ceAttr !== "plaintext-only"));
+      const canPaste =
+        typeof DataTransfer === "function" &&
+        typeof ClipboardEvent === "function" &&
+        typeof el.dispatchEvent === "function";
       const canExec =
         typeof document !== "undefined" &&
         typeof document.execCommand === "function" &&
         typeof document.createRange === "function" &&
         typeof window !== "undefined" &&
         typeof window.getSelection === "function";
-      if (canExec) {
-        try {
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          const sel = window.getSelection();
-          if (sel && typeof sel.removeAllRanges === "function" && typeof sel.addRange === "function") {
-            sel.removeAllRanges();
-            sel.addRange(range);
-          }
-          if (strVal === "") {
-            // Only invoke delete if content isn't already empty, keeping clears idempotent
-            if (!editableMatchesValue(el, "")) {
-              document.execCommand("delete", false, null);
-            }
-            usedNativeExec = editableMatchesValue(el, "");
-          } else {
-            const ok = document.execCommand("insertText", false, strVal);
-            usedNativeExec = Boolean(ok) && editableMatchesValue(el, strVal);
-          }
-        } catch (_e) {
-          usedNativeExec = false;
+
+      let fillMethod = "";
+      let handled = false;
+      let triedPaste = false;
+
+      // Phase 2a: For known controlled rich editors or multiline rich surfaces, try atomic plain-text `paste` first
+      // so `\n`/`\n\n` become real paragraph/line-break nodes without touching `el.textContent` or firing `execCommand`.
+      if (preferPaste && canPaste) {
+        selectEditableContents(el, true);
+        triedPaste = true;
+        const pasteRes = dispatchPlainTextPaste(el, strVal);
+        if (pasteRes.consumed) {
+          fillMethod = "paste_event";
+          handled = true;
         }
       }
-      // Phase 3: Fallback to structured `beforeinput` -> mutate if `execCommand` failed/absent
-      if (!usedNativeExec) {
-        dispatchContentEditableInputEvent(el, "beforeinput", ceInputType, eventData);
-        el.textContent = strVal;
+
+      // Phase 2b: Native Range/Selection + `execCommand` pipeline with capture-phase `beforeinput`/`input` spies
+      // (never sends Enter / auto-submits). If a controlled editor calls `preventDefault()` on `beforeinput`
+      // or already emits `input`, stop immediately rather than cascading into duplicate fallback insertions.
+      if (!handled && canExec) {
+        selectEditableContents(el, isRich || triedPaste);
+        if (strVal === "") {
+          if (editableMatchesValue(el, "")) {
+            fillMethod = "execCommand";
+            handled = true;
+            dispatchPostEditableEvents(el, ceInputType, eventData, true);
+          } else {
+            const delRes = execCommandWithSpies(el, "delete", null);
+            if (delRes.beforeInputPrevented) {
+              fillMethod = "execCommand_intercepted";
+              handled = true;
+            } else if (editableMatchesValue(el, "")) {
+              fillMethod = "execCommand";
+              handled = true;
+              dispatchPostEditableEvents(el, ceInputType, eventData, !delRes.sawInput);
+            } else if (delRes.sawInput) {
+              fillMethod = "execCommand_intercepted";
+              handled = true;
+            }
+          }
+        } else {
+          const insRes = execCommandWithSpies(el, "insertText", strVal);
+          if (insRes.beforeInputPrevented) {
+            fillMethod = "execCommand_intercepted";
+            handled = true;
+          } else if (insRes.execOk && editableMatchesValue(el, strVal)) {
+            fillMethod = "execCommand";
+            handled = true;
+            dispatchPostEditableEvents(el, ceInputType, eventData, !insRes.sawInput);
+          } else if (insRes.sawInput) {
+            fillMethod = "execCommand_intercepted";
+            handled = true;
+          }
+        }
       }
-      // Phase 4: Always emit `InputEvent("input")`, benign non-Enter `keyup` (`key: "Unidentified"`), and composed `change`
-      // so frameworks like Angular (Google Messages) update internal draft models even when `execCommand` mutates the DOM.
-      dispatchContentEditableInputEvent(el, "input", ceInputType, eventData);
-      if (typeof el.dispatchEvent === "function") {
-        try {
-          const kuInit = { bubbles: true, composed: true, key: "Unidentified", code: "" };
-          const kuEvt =
-            typeof KeyboardEvent === "function"
-              ? new KeyboardEvent("keyup", kuInit)
-              : typeof Event === "function"
-              ? Object.assign(new Event("keyup", { bubbles: true, composed: true }), { key: "Unidentified", code: "" })
-              : { type: "keyup", ...kuInit };
-          el.dispatchEvent(kuEvt);
-        } catch (_e) {}
-        try {
-          const chEvt =
-            typeof Event === "function"
-              ? new Event("change", { bubbles: true, composed: true })
-              : { type: "change", bubbles: true, composed: true };
-          el.dispatchEvent(chEvt);
-        } catch (_e) {}
+
+      // Phase 2c: If `execCommand` was absent or failed silently without interception, try plain-text `paste` once.
+      if (!handled && strVal !== "" && !triedPaste && canPaste) {
+        selectEditableContents(el, isRich);
+        const pasteRes = dispatchPlainTextPaste(el, strVal);
+        if (pasteRes.consumed) {
+          fillMethod = "paste_event";
+          handled = true;
+        }
       }
+
+      // Phase 3: Last-resort fallback (only when neither `paste` nor `execCommand` claimed or handled the edit).
+      // Still honors `beforeinput.preventDefault()` so an intercepting editor never gets clobbered by `el.textContent`.
+      if (!handled) {
+        fillMethod = "input_event_fallback";
+        const biRes = dispatchContentEditableInputEvent(el, "beforeinput", ceInputType, eventData);
+        if (!biRes.canceled) {
+          el.textContent = strVal;
+          dispatchPostEditableEvents(el, ceInputType, eventData, true);
+        }
+      }
+
       highlightControlAndHost(el, shadowHosts);
       outcomes[refId] = {
         ref: refId,
@@ -1179,7 +1434,7 @@ function fillFormFieldsInFrame(fieldsMap, options = {}) {
         tag,
         label,
         new_value: strVal,
-        fill_method: usedNativeExec ? "execCommand" : "input_event_fallback",
+        fill_method: fillMethod,
       };
       continue;
     }

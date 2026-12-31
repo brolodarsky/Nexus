@@ -653,6 +653,24 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
   const isEmbeddedNodeHidden = (el) => {
     if (!el || el.nodeType !== Node.ELEMENT_NODE) return true;
     if (el.hasAttribute && (el.hasAttribute("hidden") || el.getAttribute("aria-hidden") === "true")) return true;
+    const elTag = (el.tagName || "").toUpperCase();
+    // Chromium's UA stylesheet applies `display: none !important` to `<audio>` without `controls`
+    // for custom JS audio players (e.g. Instagram voice notes). Check visible ancestors instead.
+    if (elTag === "AUDIO" && !(el.hasAttribute && el.hasAttribute("controls"))) {
+      let p = el.parentElement;
+      while (p && p !== document.body && p !== document.documentElement) {
+        if (p.hasAttribute && (p.hasAttribute("hidden") || p.getAttribute("aria-hidden") === "true")) return true;
+        try {
+          const pStyle = window.getComputedStyle(p);
+          if (pStyle && (pStyle.display === "none" || pStyle.visibility === "hidden")) return true;
+          if (pStyle && pStyle.opacity !== undefined && pStyle.opacity !== "" && parseFloat(pStyle.opacity) === 0) {
+            return true;
+          }
+        } catch (_e) {}
+        p = p.parentElement;
+      }
+      return false;
+    }
     try {
       const style = window.getComputedStyle(el);
       if (style && (style.display === "none" || style.visibility === "hidden")) return true;
@@ -768,6 +786,17 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
       }
     } else if (kind === "video" || kind === "audio") {
       if (isEmbeddedNodeHidden(el)) return null;
+      if (kind === "audio" && context !== "thread") {
+        const srcChild =
+          typeof el.querySelector === "function" ? el.querySelector("source[src]") : null;
+        const rawAudSrc =
+          el.currentSrc ||
+          el.src ||
+          (el.getAttribute && el.getAttribute("src")) ||
+          (srcChild && (srcChild.src || (srcChild.getAttribute && srcChild.getAttribute("src")))) ||
+          "";
+        if (!resolveSafeMediaOrDocUrl(rawAudSrc, { allowBlob: true })) return null;
+      }
     }
 
     seenMediaEls.add(el);
@@ -3156,9 +3185,9 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
         selectedContentRoots.length = 0;
         selectedContentRoots.push(document.body);
       }
-      // Preserve rendered Markdown whenever `[ref=...]` controls were stamped so compact <200-char
-      // forms, modals, or icon toolbars never lose their actionable ref handles to raw `innerText`.
-      if (bodyMarkdown.length < 200 && !(stampRefs && refCounter > 0) && document.body) {
+      // Preserve rendered Markdown whenever `[ref=...]` controls or media markers were stamped so compact
+      // <200-char forms, modals, icon toolbars, or media-only views never lose handles to raw `innerText`.
+      if (bodyMarkdown.length < 200 && !(stampRefs && refCounter > 0) && mediaCounter === 0 && document.body) {
         bodyMarkdown = (document.body.innerText || document.body.textContent || "").trim();
         if (selectedContentRoots.length === 0) {
           selectedContentRoots.push(document.body);

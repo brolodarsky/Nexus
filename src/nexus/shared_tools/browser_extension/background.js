@@ -14,7 +14,7 @@
  */
 
 // Extension protocol/extractor version verified by `browser_bridge.py` to flag stale loaded workers
-const BRIDGE_VERSION = "1.9.4";
+const BRIDGE_VERSION = "1.9.6";
 
 // Storage keys persisting stable per-profile identity in `chrome.storage.local`
 const STORAGE_PROFILE_ID_KEY = "nexus_profile_id";
@@ -803,194 +803,205 @@ async function handleReadTabs(params = {}) {
           initialSpaWaitResult = await waitForTabAndSpaReadyDetailed(currentTab.tab_id, SPA_INITIAL_WAIT_MS);
         }
 
-        // Optional Phase B1: Guarded hover action to reveal JS-driven flyout submenus or collapsed-rail tooltips
+        // Run hover/click/scroll phases inside `extractTabWithBriefFocus` when targeting an unfocused,
+        // unpinned tab so Chromium unthrottles layout, focus, and `requestAnimationFrame` during
+        // pointer clicks and async GraphQL settles (e.g. Instagram inline voice transcriptions), then
+        // unconditionally restore the window's prior active tab in `finally`.
         let hoverOutcome = null;
-        if (hoverRef) {
-          let hoverInjections = [];
-          try {
-            hoverInjections = await chrome.scripting.executeScript({
-              target: { tabId: currentTab.tab_id, allFrames: true },
-              func: hoverElementByRefInFrame,
-              args: [hoverRef],
-            });
-          } catch (_e) {
-            hoverInjections = await chrome.scripting.executeScript({
-              target: { tabId: currentTab.tab_id },
-              func: hoverElementByRefInFrame,
-              args: [hoverRef],
-            });
-          }
-          const matchedHover = Array.isArray(hoverInjections)
-            ? hoverInjections.map((r) => r && r.result).find((res) => res && res.found)
-            : null;
-          hoverOutcome = matchedHover || {
-            found: false,
-            ref: hoverRef,
-            status: "not_found",
-            reason: "Element ref not found in live DOM (re-run read_browser_tabs with include_refs=True).",
-          };
-          if (hoverOutcome.status === "hovered") {
-            // Give React/AntD/Vue flyout portals and tooltip overlays time to mount before click/extraction
-            await new Promise((resolve) => setTimeout(resolve, 450));
-          }
-        }
-
-        // Optional Phase B2: Guarded non-destructive click action on a transient ref stamped by `include_refs=True`
         let clickOutcome = null;
-        if (clickRef) {
-          let beforeTabIds = new Set();
-          if (chrome.tabs && typeof chrome.tabs.query === "function") {
+        let scrollOutcome = null;
+        const runInteractivePhasesAndExtract = async () => {
+          // Optional Phase B1: Guarded hover action to reveal JS-driven flyout submenus or collapsed-rail tooltips
+          if (hoverRef) {
+            let hoverInjections = [];
             try {
-              const allBefore = await chrome.tabs.query({});
-              if (Array.isArray(allBefore)) {
-                beforeTabIds = new Set(allBefore.map((t) => t && t.id).filter((id) => typeof id === "number"));
-              }
-            } catch (_btErr) {}
-          }
-
-          let popupTrackerInstalled = false;
-          if (typeof installClickPopupTrackerInMainWorld === "function") {
-            try {
-              await chrome.scripting.executeScript({
-                target: { tabId: currentTab.tab_id },
-                world: "MAIN",
-                func: installClickPopupTrackerInMainWorld,
-              });
-              popupTrackerInstalled = true;
-            } catch (_ptErr) {}
-          }
-
-          let capturedPopups = [];
-          const urlBeforeClick = currentTab.url || "";
-          try {
-            let clickInjections = [];
-            try {
-              clickInjections = await chrome.scripting.executeScript({
+              hoverInjections = await chrome.scripting.executeScript({
                 target: { tabId: currentTab.tab_id, allFrames: true },
-                func: clickElementByRefInFrame,
-                args: [clickRef, allowSave, allowRemoveItem],
+                func: hoverElementByRefInFrame,
+                args: [hoverRef],
               });
             } catch (_e) {
-              clickInjections = await chrome.scripting.executeScript({
+              hoverInjections = await chrome.scripting.executeScript({
                 target: { tabId: currentTab.tab_id },
-                func: clickElementByRefInFrame,
-                args: [clickRef, allowSave, allowRemoveItem],
+                func: hoverElementByRefInFrame,
+                args: [hoverRef],
               });
             }
-            const matchedClick = Array.isArray(clickInjections)
-              ? clickInjections.map((r) => r && r.result).find((res) => res && res.found)
+            const matchedHover = Array.isArray(hoverInjections)
+              ? hoverInjections.map((r) => r && r.result).find((res) => res && res.found)
               : null;
-            clickOutcome = matchedClick || {
+            hoverOutcome = matchedHover || {
               found: false,
-              ref: clickRef,
+              ref: hoverRef,
               status: "not_found",
               reason: "Element ref not found in live DOM (re-run read_browser_tabs with include_refs=True).",
             };
-            if (clickOutcome.status === "clicked") {
-              await new Promise((resolve) => setTimeout(resolve, 600));
-              await waitForTabAndSpaReady(currentTab.tab_id, 2500);
-              try {
-                const refreshed = await chrome.tabs.get(currentTab.tab_id);
-                if (refreshed) {
-                  currentTab = {
-                    ...currentTab,
-                    title: refreshed.title || currentTab.title,
-                    url: refreshed.url || currentTab.url,
-                  };
-                }
-              } catch (_e) {}
-            }
-          } finally {
-            // Unconditionally restore `window.open` in the tab's MAIN world even if click/settle threw
-            if (popupTrackerInstalled && typeof drainClickPopupTrackerInMainWorld === "function") {
-              try {
-                const drained = await chrome.scripting.executeScript({
-                  target: { tabId: currentTab.tab_id },
-                  world: "MAIN",
-                  func: drainClickPopupTrackerInMainWorld,
-                });
-                const drainRes = Array.isArray(drained) && drained[0] && drained[0].result ? drained[0].result : null;
-                if (drainRes && Array.isArray(drainRes.popups)) {
-                  capturedPopups = drainRes.popups;
-                }
-              } catch (_drErr) {}
+            if (hoverOutcome.status === "hovered") {
+              // Give React/AntD/Vue flyout portals and tooltip overlays time to mount before click/extraction
+              await new Promise((resolve) => setTimeout(resolve, 450));
             }
           }
 
-          if (clickOutcome && clickOutcome.status === "clicked") {
-            let openedTab = null;
+          // Optional Phase B2: Guarded non-destructive click action on a transient ref stamped by `include_refs=True`
+          if (clickRef) {
+            let beforeTabIds = new Set();
             if (chrome.tabs && typeof chrome.tabs.query === "function") {
               try {
-                const allAfter = await chrome.tabs.query({});
-                if (Array.isArray(allAfter)) {
-                  const newTabs = allAfter.filter((t) => t && typeof t.id === "number" && !beforeTabIds.has(t.id));
-                  openedTab = newTabs.find((t) => t.openerTabId === currentTab.tab_id) || null;
-                  if (!openedTab && targetTabs.length === 1) {
-                    openedTab =
-                      newTabs.find(
-                        (t) =>
-                          t.windowId === currentTab.window_id &&
-                          /^https?:\/\//i.test(String(t.pendingUrl || t.url || ""))
-                      ) || null;
-                  }
+                const allBefore = await chrome.tabs.query({});
+                if (Array.isArray(allBefore)) {
+                  beforeTabIds = new Set(allBefore.map((t) => t && t.id).filter((id) => typeof id === "number"));
                 }
-              } catch (_atErr) {}
+              } catch (_btErr) {}
             }
 
-            if (openedTab) {
-              clickOutcome.opened_tab_id = openedTab.id;
-              clickOutcome.opened_url = openedTab.pendingUrl || openedTab.url || "";
-            } else {
-              const firstPopupUrl = capturedPopups.find((p) => p && /^https?:\/\//i.test(String(p.url || "")));
-              const fallbackBlank =
-                clickOutcome.target_blank_href &&
-                /^https?:\/\//i.test(clickOutcome.target_blank_href) &&
-                clickOutcome.target_blank_href !== currentTab.url &&
-                currentTab.url === urlBeforeClick
-                  ? clickOutcome.target_blank_href
-                  : "";
-              const blockedUrl = (firstPopupUrl && firstPopupUrl.url) || fallbackBlank;
-              if (blockedUrl) {
-                clickOutcome.popup_blocked_url = blockedUrl;
+            let popupTrackerInstalled = false;
+            if (typeof installClickPopupTrackerInMainWorld === "function") {
+              try {
+                await chrome.scripting.executeScript({
+                  target: { tabId: currentTab.tab_id },
+                  world: "MAIN",
+                  func: installClickPopupTrackerInMainWorld,
+                });
+                popupTrackerInstalled = true;
+              } catch (_ptErr) {}
+            }
+
+            let capturedPopups = [];
+            const urlBeforeClick = currentTab.url || "";
+            try {
+              let clickInjections = [];
+              try {
+                clickInjections = await chrome.scripting.executeScript({
+                  target: { tabId: currentTab.tab_id, allFrames: true },
+                  func: clickElementByRefInFrame,
+                  args: [clickRef, allowSave, allowRemoveItem],
+                });
+              } catch (_e) {
+                clickInjections = await chrome.scripting.executeScript({
+                  target: { tabId: currentTab.tab_id },
+                  func: clickElementByRefInFrame,
+                  args: [clickRef, allowSave, allowRemoveItem],
+                });
+              }
+              const matchedClick = Array.isArray(clickInjections)
+                ? clickInjections.map((r) => r && r.result).find((res) => res && res.found)
+                : null;
+              clickOutcome = matchedClick || {
+                found: false,
+                ref: clickRef,
+                status: "not_found",
+                reason: "Element ref not found in live DOM (re-run read_browser_tabs with include_refs=True).",
+              };
+              if (clickOutcome.status === "clicked") {
+                const isAsyncInlineDisclosure = /\b(?:transcription|transcript|translate|translation)\b/i.test(
+                  String(clickOutcome.label || "")
+                );
+                await new Promise((resolve) => setTimeout(resolve, isAsyncInlineDisclosure ? 1100 : 600));
+                await waitForTabAndSpaReady(currentTab.tab_id, isAsyncInlineDisclosure ? 3500 : 2500);
+                try {
+                  const refreshed = await chrome.tabs.get(currentTab.tab_id);
+                  if (refreshed) {
+                    currentTab = {
+                      ...currentTab,
+                      title: refreshed.title || currentTab.title,
+                      url: refreshed.url || currentTab.url,
+                    };
+                  }
+                } catch (_e) {}
+              }
+            } finally {
+              // Unconditionally restore `window.open` in the tab's MAIN world even if click/settle threw
+              if (popupTrackerInstalled && typeof drainClickPopupTrackerInMainWorld === "function") {
+                try {
+                  const drained = await chrome.scripting.executeScript({
+                    target: { tabId: currentTab.tab_id },
+                    world: "MAIN",
+                    func: drainClickPopupTrackerInMainWorld,
+                  });
+                  const drainRes = Array.isArray(drained) && drained[0] && drained[0].result ? drained[0].result : null;
+                  if (drainRes && Array.isArray(drainRes.popups)) {
+                    capturedPopups = drainRes.popups;
+                  }
+                } catch (_drErr) {}
+              }
+            }
+
+            if (clickOutcome && clickOutcome.status === "clicked") {
+              let openedTab = null;
+              if (chrome.tabs && typeof chrome.tabs.query === "function") {
+                try {
+                  const allAfter = await chrome.tabs.query({});
+                  if (Array.isArray(allAfter)) {
+                    const newTabs = allAfter.filter((t) => t && typeof t.id === "number" && !beforeTabIds.has(t.id));
+                    openedTab = newTabs.find((t) => t.openerTabId === currentTab.tab_id) || null;
+                    if (!openedTab && targetTabs.length === 1) {
+                      openedTab =
+                        newTabs.find(
+                          (t) =>
+                            t.windowId === currentTab.window_id &&
+                            /^https?:\/\//i.test(String(t.pendingUrl || t.url || ""))
+                        ) || null;
+                    }
+                  }
+                } catch (_atErr) {}
+              }
+
+              if (openedTab) {
+                clickOutcome.opened_tab_id = openedTab.id;
+                clickOutcome.opened_url = openedTab.pendingUrl || openedTab.url || "";
+              } else {
+                const firstPopupUrl = capturedPopups.find((p) => p && /^https?:\/\//i.test(String(p.url || "")));
+                const fallbackBlank =
+                  clickOutcome.target_blank_href &&
+                  /^https?:\/\//i.test(clickOutcome.target_blank_href) &&
+                  clickOutcome.target_blank_href !== currentTab.url &&
+                  currentTab.url === urlBeforeClick
+                    ? clickOutcome.target_blank_href
+                    : "";
+                const blockedUrl = (firstPopupUrl && firstPopupUrl.url) || fallbackBlank;
+                if (blockedUrl) {
+                  clickOutcome.popup_blocked_url = blockedUrl;
+                }
               }
             }
           }
-        }
 
-        // Optional Phase C: Scroll active container (`up`, `down`, `top`, `bottom`) before DOM extraction
-        let scrollOutcome = null;
-        if (scrollDirection && effectiveScrollPasses > 0) {
-          try {
-            const scrollInjections = await chrome.scripting.executeScript({
-              target: { tabId: currentTab.tab_id },
-              func: scrollTabViewportInFrame,
-              args: [scrollDirection, effectiveScrollPasses],
-            });
-            if (Array.isArray(scrollInjections) && scrollInjections[0] && scrollInjections[0].result) {
-              scrollOutcome = scrollInjections[0].result;
-            }
-          } catch (_scrollErr) {}
-        }
+          // Optional Phase C: Scroll active container (`up`, `down`, `top`, `bottom`) before DOM extraction
+          if (scrollDirection && effectiveScrollPasses > 0) {
+            try {
+              const scrollInjections = await chrome.scripting.executeScript({
+                target: { tabId: currentTab.tab_id },
+                func: scrollTabViewportInFrame,
+                args: [scrollDirection, effectiveScrollPasses],
+              });
+              if (Array.isArray(scrollInjections) && scrollInjections[0] && scrollInjections[0].result) {
+                scrollOutcome = scrollInjections[0].result;
+              }
+            } catch (_scrollErr) {}
+          }
 
-        // When an unfocused unpinned tab was clicked, navigated with refs, or explicitly requested
-        // `focus_tab=true`, briefly activate it inside its window while running `extractTabFrames`
-        // so Chromium finishes CSS modal fade-in transitions (`opacity: 0 -> 1`), then restore prior focus.
+          return await extractTabFrames(currentTab.tab_id);
+        };
+
         let injectionResults;
-        if (
+        const needsBriefFocus =
           !currentTab.active &&
           !currentTab.pinned &&
-          (focusTab || (clickOutcome && clickOutcome.status === "clicked") || (navigateUrl && includeRefs))
-        ) {
+          (focusTab || Boolean(clickRef) || Boolean(hoverRef) || (navigateUrl && includeRefs));
+        if (needsBriefFocus) {
+          const effectiveDeadline =
+            clickRef || hoverRef ? Math.max(batchFocusDeadline, Date.now() + 6000) : batchFocusDeadline;
+          const preFocusSettleMs = clickRef || hoverRef ? 100 : 320;
           const focusExtract = await extractTabWithBriefFocus(
             currentTab.tab_id,
             currentTab.window_id,
-            batchFocusDeadline,
-            () => extractTabFrames(currentTab.tab_id),
-            320
+            effectiveDeadline,
+            runInteractivePhasesAndExtract,
+            preFocusSettleMs
           );
           injectionResults = focusExtract.injectionResults;
         } else {
-          injectionResults = await extractTabFrames(currentTab.tab_id);
+          injectionResults = await runInteractivePhasesAndExtract();
         }
         let { validFrames, primaryFrame, first } = pickPrimaryFrame(injectionResults);
         if (validFrames.length === 0) {

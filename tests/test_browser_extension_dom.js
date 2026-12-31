@@ -1229,7 +1229,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.9.4" || BRIDGE_VERSION !== "1.9.4" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.9.6" || BRIDGE_VERSION !== "1.9.6" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3841,9 +3841,9 @@ runCloseTabsTests()
 
     // ── Test 35: Browser Bridge v1.9.0 — Hidden file inputs, DataTransfer attachment, two-tier allowSave & LinkedIn SDUI ──
     {
-      // 35a. Extension version bumped to 1.9.4
-      if (BRIDGE_VERSION !== "1.9.4") {
-        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.4', got '${BRIDGE_VERSION}'`);
+      // 35a. Extension version bumped to 1.9.6
+      if (BRIDGE_VERSION !== "1.9.6") {
+        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.6', got '${BRIDGE_VERSION}'`);
       }
 
       // 35b. Hidden <input type="file"> inside visible wrapper is stamped; hidden wrapper stays excluded
@@ -4648,6 +4648,707 @@ runCloseTabsTests()
       if (origEpoch39 === undefined) delete global.window.__nexusRefEpoch;
       else global.window.__nexusRefEpoch = origEpoch39;
       global.document = origDoc39;
+    }
+
+    // ── Test 40: v1.9.5 Rich-editor (Lexical / Reddit Shreddit / Slate / ProseMirror / Draft.js) single-ownership fill ──
+    {
+      const origDoc40 = global.document;
+      const origGetSel40 = global.window.getSelection;
+      const origDT40 = global.DataTransfer;
+      const origClip40 = global.ClipboardEvent;
+
+      class MockDataTransfer40 {
+        constructor() {
+          this._data = new Map();
+        }
+        setData(type, val) {
+          this._data.set(String(type), String(val));
+        }
+        getData(type) {
+          return this._data.get(String(type)) || "";
+        }
+      }
+      class MockClipboardEvent40 {
+        constructor(type, init = {}) {
+          this.type = type;
+          this.bubbles = Boolean(init.bubbles);
+          this.cancelable = Boolean(init.cancelable);
+          this.composed = Boolean(init.composed);
+          this.clipboardData = init.clipboardData || null;
+          this.defaultPrevented = false;
+          this._stopped = false;
+        }
+        preventDefault() {
+          if (this.cancelable) this.defaultPrevented = true;
+        }
+        stopPropagation() {
+          this._stopped = true;
+        }
+      }
+
+      const attachEventBus40 = (node) => {
+        const cap = new Map();
+        const bub = new Map();
+        node.addEventListener = (type, fn, useCapture = false) => {
+          const store = useCapture ? cap : bub;
+          if (!store.has(type)) store.set(type, []);
+          store.get(type).push(fn);
+        };
+        node.removeEventListener = (type, fn, useCapture = false) => {
+          const store = useCapture ? cap : bub;
+          const list = store.get(type);
+          if (!list) return;
+          const idx = list.indexOf(fn);
+          if (idx >= 0) list.splice(idx, 1);
+        };
+        node.dispatchEvent = (evt) => {
+          if (!evt || !evt.type) return true;
+          if (typeof evt.preventDefault !== "function") {
+            evt.defaultPrevented = Boolean(evt.defaultPrevented);
+            evt.preventDefault = () => {
+              if (evt.cancelable !== false) evt.defaultPrevented = true;
+            };
+          }
+          if (typeof evt.stopPropagation !== "function") {
+            evt.stopPropagation = () => {
+              evt._stopped = true;
+            };
+          }
+          node._dispatchedEvents.push(evt.type);
+          for (const fn of [...(cap.get(evt.type) || [])]) fn(evt);
+          if (!evt._stopped) {
+            for (const fn of [...(bub.get(evt.type) || [])]) fn(evt);
+          }
+          return !evt.defaultPrevented;
+        };
+        return node;
+      };
+
+      try {
+        global.DataTransfer = MockDataTransfer40;
+        global.ClipboardEvent = MockClipboardEvent40;
+
+        const r40 = new MockNode("html");
+        const b40 = r40.appendChild(new MockNode("body"));
+        const doc40 = attachDocumentHelpers(r40, "Rich Editors", b40);
+        const docEvents40 = [];
+        doc40.dispatchEvent = (evt) => {
+          if (evt && evt.type) docEvents40.push(evt.type);
+          return true;
+        };
+        doc40.activeElement = null;
+        let execCalls40 = [];
+        let rangeCalls40 = [];
+        let selectionRangeCount40 = 1;
+        let selectionAnchor40 = null;
+        doc40.createRange = () => ({
+          selectNodeContents: (node) => {
+            rangeCalls40.push(node);
+            selectionAnchor40 = node;
+          },
+        });
+        global.window.getSelection = () => ({
+          rangeCount: selectionRangeCount40,
+          get anchorNode() {
+            return selectionAnchor40;
+          },
+          removeAllRanges: () => {},
+          addRange: () => {},
+        });
+        global.document = doc40;
+
+        // 40a. Instagram Lexical DM composer: paste consumed async (DOM stays stale synchronously!)
+        // Must execute ONLY 1 paste, zero execCommand insertText, zero beforeinput, zero input, zero textContent wipe.
+        const igBox = attachEventBus40(
+          b40.appendChild(
+            new MockNode(
+              "div",
+              {
+                role: "textbox",
+                contenteditable: "true",
+                "data-lexical-editor": "true",
+                "aria-label": "Message...",
+                "data-nexus-ref": "f0_ig",
+              },
+              "OLD BROKEN DRAFT"
+            )
+          )
+        );
+        igBox.focus = () => {
+          doc40.activeElement = igBox;
+          selectionAnchor40 = igBox;
+        };
+        igBox.contains = (n) => n === igBox;
+        const igDraft =
+          "Hey! All my friends ended up doing boring stuff for NYE last minute. Are you guys holding any GA door tickets?";
+        let igPastePayloads = [];
+        igBox.addEventListener("paste", (evt) => {
+          evt.preventDefault();
+          igPastePayloads.push(evt.clipboardData.getData("text/plain"));
+          // Simulate Lexical async microtask reconciliation (DOM is NOT updated synchronously here)
+        });
+        execCalls40 = [];
+        docEvents40.length = 0;
+        doc40.execCommand = (cmd, _ui, val) => {
+          execCalls40.push({ cmd, val });
+          if (cmd === "selectAll") {
+            selectionRangeCount40 = 1;
+            selectionAnchor40 = igBox;
+            return true;
+          }
+          return false;
+        };
+        const res40a = evalFillFunc({ f0_ig: igDraft });
+        if (
+          res40a.f0_ig.status !== "filled" ||
+          res40a.f0_ig.fill_method !== "paste_event" ||
+          igPastePayloads.length !== 1 ||
+          igPastePayloads[0] !== igDraft ||
+          igBox.textContent !== "OLD BROKEN DRAFT" || // proves zero synchronous textContent clobber
+          igBox._dispatchedEvents.includes("beforeinput") ||
+          igBox._dispatchedEvents.includes("input") ||
+          igBox._dispatchedEvents.includes("keyup") ||
+          !docEvents40.includes("selectionchange") ||
+          execCalls40.some((c) => c.cmd === "insertText" || c.cmd === "delete") ||
+          execCalls40.filter((c) => c.cmd === "selectAll").length !== 1
+        ) {
+          throw new Error(
+            `Test 40a Lexical paste single-ownership failed: ${JSON.stringify({
+              res: res40a.f0_ig,
+              igPastePayloads,
+              tc: igBox.textContent,
+              evts: igBox._dispatchedEvents,
+              docEvents40,
+              execCalls40,
+            })}`
+          );
+        }
+
+        // 40b. Reddit Shreddit shadow DOM composer (`shreddit-composer` -> #shadow-root -> `reddit-rte` -> div[contenteditable])
+        // Multiline body with paragraphs must trigger atomic plain-text paste preserving `\n\n` and replace cleanly on re-fill.
+        const shredditHost = b40.appendChild(new MockNode("shreddit-composer"));
+        const shredditSr = shredditHost.attachShadow({ mode: "open" });
+        const redditRte = shredditSr.appendChild(new MockNode("reddit-rte"));
+        const redditBody = attachEventBus40(
+          redditRte.appendChild(
+            new MockNode("div", {
+              contenteditable: "true",
+              "aria-label": "Post body text field",
+              "data-nexus-ref": "f0_reddit",
+            })
+          )
+        );
+        redditBody.focus = () => {
+          doc40.activeElement = shredditHost;
+          shredditSr.activeElement = redditBody;
+        };
+        const redditText = "Paragraph one.\n\nParagraph two:\n- Item A\n- Item B\n\nThanks!";
+        let redditState = "";
+        let redditPastes = 0;
+        redditBody.addEventListener("paste", (evt) => {
+          evt.preventDefault();
+          redditPastes += 1;
+          redditState = evt.clipboardData.getData("text/plain");
+          redditBody.textContent = redditState;
+        });
+        execCalls40 = [];
+        docEvents40.length = 0;
+        const res40b1 = evalFillFunc({ f0_reddit: redditText });
+        const res40b2 = evalFillFunc({ f0_reddit: redditText }); // re-fill must replace cleanly, never append/duplicate
+        if (
+          res40b1.f0_reddit.fill_method !== "paste_event" ||
+          res40b2.f0_reddit.fill_method !== "paste_event" ||
+          redditPastes !== 2 ||
+          redditState !== redditText ||
+          redditBody.textContent !== redditText ||
+          execCalls40.filter((c) => c.cmd === "selectAll").length !== 2 || // 40k: shadowRoot.activeElement allowed selectAll
+          redditBody._dispatchedEvents.includes("focusin") || // 40k: no redundant focusin when shadowRoot.activeElement === el
+          redditBody._dispatchedEvents.includes("beforeinput") ||
+          redditBody._dispatchedEvents.includes("input")
+        ) {
+          throw new Error(
+            `Test 40b/40k Reddit Shreddit shadow paste failed: ${JSON.stringify({
+              res1: res40b1.f0_reddit,
+              res2: res40b2.f0_reddit,
+              redditPastes,
+              redditState,
+              tc: redditBody.textContent,
+              execCalls40,
+              evts: redditBody._dispatchedEvents,
+            })}`
+          );
+        }
+
+        // 40c. Unmarked controlled editor: execCommand fires beforeinput, listener calls preventDefault()+stopPropagation(),
+        // execCommand returns false and DOM is NOT updated yet. Spy must stop immediately with ZERO duplicate fallback.
+        const unmarkedBox = attachEventBus40(
+          b40.appendChild(
+            new MockNode("div", {
+              contenteditable: "true",
+              "aria-label": "Unmarked rich editor",
+              "data-nexus-ref": "f0_unmarked",
+            })
+          )
+        );
+        unmarkedBox.focus = () => {
+          doc40.activeElement = unmarkedBox;
+        };
+        let unmarkedBiCount = 0;
+        let unmarkedPasteCount = 0;
+        unmarkedBox.addEventListener("beforeinput", (evt) => {
+          unmarkedBiCount += 1;
+          evt.preventDefault();
+          evt.stopPropagation();
+        });
+        unmarkedBox.addEventListener("paste", () => {
+          unmarkedPasteCount += 1;
+        });
+        execCalls40 = [];
+        doc40.execCommand = (cmd, _ui, val) => {
+          execCalls40.push({ cmd, val });
+          if (cmd === "insertText") {
+            const bi = new Event("beforeinput", { bubbles: true, cancelable: true, composed: true });
+            bi.inputType = "insertText";
+            bi.data = String(val);
+            unmarkedBox.dispatchEvent(bi);
+            return false; // Chromium returns false when beforeinput is prevented!
+          }
+          return false;
+        };
+        const res40c = evalFillFunc({ f0_unmarked: "Single copy only" });
+        if (
+          res40c.f0_unmarked.status !== "filled" ||
+          res40c.f0_unmarked.fill_method !== "execCommand_intercepted" ||
+          unmarkedBiCount !== 1 ||
+          unmarkedPasteCount !== 0 ||
+          unmarkedBox.textContent !== "" ||
+          unmarkedBox._dispatchedEvents.includes("input") ||
+          unmarkedBox._dispatchedEvents.includes("keyup")
+        ) {
+          throw new Error(
+            `Test 40c unmarked beforeinput-prevented guard failed: ${JSON.stringify({
+              res: res40c.f0_unmarked,
+              unmarkedBiCount,
+              unmarkedPasteCount,
+              tc: unmarkedBox.textContent,
+              evts: unmarkedBox._dispatchedEvents,
+            })}`
+          );
+        }
+
+        // 40d. Native execCommand that emits its own native `input` event must NOT emit a duplicate synthetic `input`
+        const nativeBox = attachEventBus40(
+          b40.appendChild(
+            new MockNode("div", {
+              contenteditable: "true",
+              "aria-label": "Native contenteditable",
+              "data-nexus-ref": "f0_native",
+            })
+          )
+        );
+        nativeBox.focus = () => {
+          doc40.activeElement = nativeBox;
+        };
+        let nativeInputCount = 0;
+        nativeBox.addEventListener("input", () => {
+          nativeInputCount += 1;
+        });
+        doc40.execCommand = (cmd, _ui, val) => {
+          if (cmd === "insertText") {
+            nativeBox.textContent = String(val);
+            nativeBox.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+            return true;
+          }
+          return false;
+        };
+        const res40d = evalFillFunc({ f0_native: "Hello native" });
+        if (
+          res40d.f0_native.fill_method !== "execCommand" ||
+          nativeInputCount !== 1 ||
+          !nativeBox._dispatchedEvents.includes("keyup") ||
+          !nativeBox._dispatchedEvents.includes("change")
+        ) {
+          throw new Error(
+            `Test 40d native execCommand input dedupe failed: ${JSON.stringify({
+              res: res40d.f0_native,
+              nativeInputCount,
+              evts: nativeBox._dispatchedEvents,
+            })}`
+          );
+        }
+
+        // 40e. Multiline text on plain contenteditable tries paste first; unconsumed paste falls through to execCommand
+        const plainMlBox = attachEventBus40(
+          b40.appendChild(
+            new MockNode("div", {
+              contenteditable: "true",
+              "aria-label": "Plain multiline",
+              "data-nexus-ref": "f0_plain_ml",
+            })
+          )
+        );
+        plainMlBox.focus = () => {
+          doc40.activeElement = plainMlBox;
+        };
+        doc40.execCommand = (cmd, _ui, val) => {
+          if (cmd === "insertText") {
+            plainMlBox.textContent = String(val).replace(/\n/g, "");
+            plainMlBox.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+            return true;
+          }
+          return cmd === "selectAll";
+        };
+        const res40e = evalFillFunc({ f0_plain_ml: "Line 1\n\nLine 2" });
+        if (
+          res40e.f0_plain_ml.fill_method !== "execCommand" ||
+          !plainMlBox._dispatchedEvents.includes("paste") ||
+          plainMlBox.textContent !== "Line 1Line 2"
+        ) {
+          throw new Error(
+            `Test 40e multiline plain fallthrough failed: ${JSON.stringify({
+              res: res40e.f0_plain_ml,
+              evts: plainMlBox._dispatchedEvents,
+              tc: plainMlBox.textContent,
+            })}`
+          );
+        }
+
+        // 40f. Slate, ProseMirror, and Draft.js marker detection + clearing a Lexical editor via delete without wiping DOM
+        const slateBox = attachEventBus40(
+          b40.appendChild(new MockNode("div", { contenteditable: "true", "data-slate-editor": "true", "data-nexus-ref": "f0_slate" }))
+        );
+        const pmBox = attachEventBus40(
+          b40.appendChild(new MockNode("div", { contenteditable: "true", class: "ProseMirror", "data-nexus-ref": "f0_pm" }))
+        );
+        const draftBox = attachEventBus40(
+          b40.appendChild(new MockNode("div", { contenteditable: "true", class: "public-DraftEditor-content", "data-nexus-ref": "f0_draft" }))
+        );
+        for (const bx of [slateBox, pmBox, draftBox]) {
+          bx.focus = () => {
+            doc40.activeElement = bx;
+          };
+          bx.addEventListener("paste", (e) => {
+            e.preventDefault();
+          });
+        }
+        const res40f1 = evalFillFunc({ f0_slate: "Slate ok", f0_pm: "PM ok", f0_draft: "Draft ok" });
+        if (
+          res40f1.f0_slate.fill_method !== "paste_event" ||
+          res40f1.f0_pm.fill_method !== "paste_event" ||
+          res40f1.f0_draft.fill_method !== "paste_event"
+        ) {
+          throw new Error(`Test 40f Slate/ProseMirror/Draft.js detection failed: ${JSON.stringify(res40f1)}`);
+        }
+        // Clearing Lexical editor when beforeinput("delete") is prevented stops without clobbering textContent
+        igBox.addEventListener("beforeinput", (evt) => {
+          evt.preventDefault();
+        });
+        doc40.execCommand = (cmd) => {
+          if (cmd === "delete") {
+            const bi = new Event("beforeinput", { bubbles: true, cancelable: true, composed: true });
+            igBox.dispatchEvent(bi);
+            return false;
+          }
+          return cmd === "selectAll";
+        };
+        const res40f2 = evalFillFunc({ f0_ig: "" });
+        if (
+          res40f2.f0_ig.fill_method !== "execCommand_intercepted" ||
+          igBox.textContent !== "OLD BROKEN DRAFT" ||
+          igBox._dispatchedEvents.includes("input")
+        ) {
+          throw new Error(`Test 40f rich clear guard failed: ${JSON.stringify({ res: res40f2.f0_ig, tc: igBox.textContent })}`);
+        }
+
+        // 40g. Unfocused rich editor (activeElement !== el) MUST NOT call execCommand("selectAll")
+        const unfBox = attachEventBus40(
+          b40.appendChild(
+            new MockNode("div", {
+              contenteditable: "true",
+              "data-lexical-editor": "true",
+              "data-nexus-ref": "f0_unf",
+            })
+          )
+        );
+        doc40.activeElement = b40;
+        unfBox.focus = () => {}; // background tab refused focus
+        unfBox.addEventListener("paste", (e) => e.preventDefault());
+        execCalls40 = [];
+        rangeCalls40 = [];
+        doc40.execCommand = (cmd, _ui, val) => {
+          execCalls40.push({ cmd, val });
+          return true;
+        };
+        const res40g = evalFillFunc({ f0_unf: "Safe bg paste" });
+        if (
+          res40g.f0_unf.fill_method !== "paste_event" ||
+          execCalls40.some((c) => c.cmd === "selectAll") ||
+          !rangeCalls40.includes(unfBox)
+        ) {
+          throw new Error(
+            `Test 40g unfocused selectAll guard failed: ${JSON.stringify({ res: res40g.f0_unf, execCalls40, rangeCalls40 })}`
+          );
+        }
+
+        // 40h. Isolated VM serialization check (zero outer-closure leaks) for paste_event & execCommand_intercepted
+        const vmRoot40 = new MockNode("html");
+        const vmBody40 = vmRoot40.appendChild(new MockNode("body"));
+        const vmLex40 = attachEventBus40(
+          vmBody40.appendChild(
+            new MockNode("div", { contenteditable: "true", "data-lexical-editor": "true", "data-nexus-ref": "f0_vm_lex" })
+          )
+        );
+        vmLex40.addEventListener("paste", (e) => e.preventDefault());
+        const vmDoc40 = attachDocumentHelpers(vmRoot40, "VM Rich", vmBody40);
+        const vmCtx40 = vm.createContext({
+          document: vmDoc40,
+          window: {},
+          Node: global.Node,
+          Event: global.Event,
+          DataTransfer: MockDataTransfer40,
+          ClipboardEvent: MockClipboardEvent40,
+          console,
+        });
+        const vmRes40 = vm.runInContext(
+          `(${evalFillFunc.toString()})({ f0_vm_lex: "VM paste ok" })`,
+          vmCtx40
+        );
+        if (vmRes40.f0_vm_lex.fill_method !== "paste_event" || vmLex40.textContent !== "") {
+          throw new Error(`Test 40h VM paste serialization failed: ${JSON.stringify(vmRes40)}`);
+        }
+
+        // 40i. Fallback stops cleanly when synthetic beforeinput is canceled (no textContent wipe, no input event)
+        delete global.DataTransfer;
+        delete global.ClipboardEvent;
+        delete doc40.execCommand;
+        const fbGuardBox = attachEventBus40(
+          b40.appendChild(
+            new MockNode("div", { contenteditable: "true", "data-nexus-ref": "f0_fb_guard" }, "keep")
+          )
+        );
+        fbGuardBox.focus = () => {
+          doc40.activeElement = fbGuardBox;
+        };
+        fbGuardBox.addEventListener("beforeinput", (e) => e.preventDefault());
+        const res40i = evalFillFunc({ f0_fb_guard: "Should not clobber" });
+        if (
+          res40i.f0_fb_guard.fill_method !== "input_event_fallback" ||
+          fbGuardBox.textContent !== "keep" ||
+          fbGuardBox._dispatchedEvents.includes("input")
+        ) {
+          throw new Error(
+            `Test 40i fallback canceled beforeinput guard failed: ${JSON.stringify({
+              res: res40i.f0_fb_guard,
+              tc: fbGuardBox.textContent,
+              evts: fbGuardBox._dispatchedEvents,
+            })}`
+          );
+        }
+
+        // 40j. Zero-width space (\u200b) normalized, while duplicated text ("HelloHello") is strictly rejected
+        const zwBox = attachEventBus40(
+          b40.appendChild(new MockNode("div", { contenteditable: "true", "data-nexus-ref": "f0_zw" }))
+        );
+        zwBox.focus = () => {
+          doc40.activeElement = zwBox;
+        };
+        let dupFallbackRan = false;
+        zwBox.addEventListener("beforeinput", () => {
+          dupFallbackRan = true;
+        });
+        doc40.execCommand = (cmd, _ui, val) => {
+          if (cmd === "insertText") {
+            zwBox.textContent = `${val}\u200b`;
+            return true;
+          }
+          return false;
+        };
+        const res40j1 = evalFillFunc({ f0_zw: "Hello" });
+        if (res40j1.f0_zw.fill_method !== "execCommand" || dupFallbackRan) {
+          throw new Error(`Test 40j zero-width space match failed: ${JSON.stringify(res40j1)}`);
+        }
+        dupFallbackRan = false;
+        doc40.execCommand = (cmd, _ui, val) => {
+          if (cmd === "insertText") {
+            zwBox.textContent = `${val}${val}`;
+            return true;
+          }
+          return false;
+        };
+        const res40j2 = evalFillFunc({ f0_zw: "Hello" });
+        if (res40j2.f0_zw.fill_method !== "input_event_fallback" || !dupFallbackRan) {
+          throw new Error(`Test 40j duplicate text must NOT falsely match execCommand: ${JSON.stringify(res40j2)}`);
+        }
+      } finally {
+        global.document = origDoc40;
+        if (origGetSel40 === undefined) delete global.window.getSelection;
+        else global.window.getSelection = origGetSel40;
+        if (origDT40 === undefined) delete global.DataTransfer;
+        else global.DataTransfer = origDT40;
+        if (origClip40 === undefined) delete global.ClipboardEvent;
+        else global.ClipboardEvent = origClip40;
+      }
+    }
+
+    // ── Test 41: v1.9.6 Pressable pointer-click sequence, inline transcription settle, and headless <audio> stamping ──
+    {
+      const origDoc41 = global.document;
+      const origPointer41 = global.PointerEvent;
+      const origMouse41 = global.MouseEvent;
+      const origGcs41 = global.window.getComputedStyle;
+      try {
+        global.PointerEvent = class MockPointerEvent {
+          constructor(type, init = {}) {
+            this.type = type;
+            this.bubbles = Boolean(init.bubbles);
+            this.cancelable = Boolean(init.cancelable);
+            this.composed = Boolean(init.composed);
+            this.pointerId = init.pointerId;
+            this.pointerType = init.pointerType;
+            this.isPrimary = Boolean(init.isPrimary);
+            this.button = init.button;
+            this.buttons = init.buttons;
+            this.pressure = init.pressure;
+            this.clientX = init.clientX;
+            this.clientY = init.clientY;
+            this.defaultPrevented = false;
+          }
+          preventDefault() {
+            this.defaultPrevented = true;
+          }
+        };
+        global.MouseEvent = class MockMouseEvent {
+          constructor(type, init = {}) {
+            this.type = type;
+            this.bubbles = Boolean(init.bubbles);
+            this.cancelable = Boolean(init.cancelable);
+            this.composed = Boolean(init.composed);
+            this.button = init.button;
+            this.buttons = init.buttons;
+            this.detail = init.detail;
+            this.clientX = init.clientX;
+            this.clientY = init.clientY;
+            this.defaultPrevented = false;
+          }
+          preventDefault() {
+            this.defaultPrevented = true;
+          }
+        };
+
+        // 41a. `<div role="button" tabindex="0">` receives full pointer/mouse sequence + `detail: 1` click (no virtual double-fire)
+        const r41 = new MockNode("html");
+        const b41 = r41.appendChild(new MockNode("body"));
+        const pressBtn = b41.appendChild(
+          new MockNode(
+            "div",
+            {
+              role: "button",
+              tabindex: "0",
+              "data-nexus-ref": "f0_transcribe_1",
+              rect: { left: 100, top: 200, width: 120, height: 28 },
+            },
+            "View transcription"
+          )
+        );
+        const eventLog = [];
+        let virtualDoubleFires = 0;
+        let sawValidPress = false;
+        let downOk = false;
+        let focusCalled = false;
+        pressBtn.focus = () => {
+          focusCalled = true;
+        };
+        pressBtn.dispatchEvent = (evt) => {
+          eventLog.push({
+            type: evt.type,
+            button: evt.button,
+            buttons: evt.buttons,
+            detail: evt.detail,
+            clientX: evt.clientX,
+            clientY: evt.clientY,
+          });
+          if (evt.type === "pointerdown" && evt.button === 0 && evt.buttons === 1 && evt.clientX === 160 && evt.clientY === 214) {
+            downOk = true;
+          }
+          if (evt.type === "pointerup" && downOk && evt.button === 0 && evt.buttons === 0 && evt.clientX === 160 && evt.clientY === 214) {
+            sawValidPress = true;
+          }
+          if (evt.type === "click" && evt.detail === 0) {
+            virtualDoubleFires += 1;
+          }
+          return true;
+        };
+        const doc41 = attachDocumentHelpers(r41, "Instagram", b41);
+        doc41.readyState = "complete";
+        doc41.elementFromPoint = (x, y) => (x === 160 && y === 214 ? pressBtn : null);
+        global.document = doc41;
+        global.window.location.href = "https://www.instagram.com/direct/t/114089353318068/";
+
+        const clickRes41 = evalClick("f0_transcribe_1");
+        const types41 = eventLog.map((e) => e.type);
+        const expectedOrder = ["pointerover", "mouseover", "pointerdown", "mousedown", "pointerup", "mouseup", "click"];
+        if (
+          clickRes41.status !== "clicked" ||
+          !sawValidPress ||
+          !focusCalled ||
+          virtualDoubleFires !== 0 ||
+          JSON.stringify(types41) !== JSON.stringify(expectedOrder) ||
+          eventLog[eventLog.length - 1].detail !== 1
+        ) {
+          throw new Error(
+            `Test 41a pressable click sequence failed: ${JSON.stringify({
+              clickRes41,
+              sawValidPress,
+              focusCalled,
+              virtualDoubleFires,
+              eventLog,
+            })}`
+          );
+        }
+
+        // 41b. `checkSpaDomReadyInFrame()` waits for `"Transcribing..."` even on >2000-char pages
+        const longPrefix = "Thread history line. ".repeat(110);
+        b41.textContent = `${longPrefix} Transcribing...`;
+        const waitRes41 = checkSpaDomReadyInFrame();
+        if (waitRes41.ready !== false || waitRes41.reason !== "inline_transcription_loading") {
+          throw new Error(`Test 41b expected inline_transcription_loading, got ${JSON.stringify(waitRes41)}`);
+        }
+        b41.textContent = `${longPrefix} Hey man I will check the list.`;
+        const readyRes41 = checkSpaDomReadyInFrame();
+        if (readyRes41.ready !== true) {
+          throw new Error(`Test 41b expected ready after transcribing clears, got ${JSON.stringify(readyRes41)}`);
+        }
+
+        // 41c. `<audio:not([controls])>` with UA `display:none` inside visible container IS stamped; sourceless & hidden-ancestor are ignored
+        const aRoot = new MockNode("html");
+        const aBody = aRoot.appendChild(new MockNode("body"));
+        const visWrap = aBody.appendChild(new MockNode("div", { class: "voice-msg" }));
+        visWrap.appendChild(new MockNode("audio", { src: "https://cdn.example.com/clip.mp4", style: { display: "none" } }));
+        visWrap.appendChild(new MockNode("audio", { style: { display: "none" } }));
+        const hidWrap = aBody.appendChild(new MockNode("div", { style: { display: "none" } }));
+        hidWrap.appendChild(new MockNode("audio", { src: "https://cdn.example.com/hidden.mp4", style: { display: "none" } }));
+        global.window.getComputedStyle = (el) => ({
+          display: (el && el.style && el.style.display) || "block",
+          visibility: (el && el.style && el.style.visibility) || "visible",
+          opacity: (el && el.style && el.style.opacity !== undefined) ? String(el.style.opacity) : "1",
+        });
+        global.document = attachDocumentHelpers(aRoot, "Instagram Audio Test", aBody);
+        const audOut41 = evalFunc(10000, false);
+        if (
+          audOut41.media_count !== 1 ||
+          !audOut41.markdown.includes("🎙️ [Audio `media_1`]") ||
+          audOut41.markdown.includes("media_2")
+        ) {
+          throw new Error(`Test 41c headless <audio> stamping failed: ${JSON.stringify(audOut41)}`);
+        }
+      } finally {
+        global.document = origDoc41;
+        if (origPointer41 === undefined) delete global.PointerEvent;
+        else global.PointerEvent = origPointer41;
+        if (origMouse41 === undefined) delete global.MouseEvent;
+        else global.MouseEvent = origMouse41;
+        global.window.getComputedStyle = origGcs41;
+      }
     }
 
     global.window.location.href = origHref;

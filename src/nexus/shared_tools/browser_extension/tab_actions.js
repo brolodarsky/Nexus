@@ -167,6 +167,15 @@ function checkSpaDomReadyInFrame() {
     }
   }
 
+  // Wait while an inline voice-note transcription or message translation is actively loading
+  if (
+    /\b(?:transcribing|generating\s+transcript(?:ion)?|loading\s+transcript(?:ion)?)(?:\s*(?:\.\.\.|…))?\b/i.test(
+      bodyText
+    )
+  ) {
+    return { ready: false, reason: "inline_transcription_loading" };
+  }
+
   // Generic SPA loading-shell checks (length-bounded to avoid false stalls on long articles discussing loading UIs)
   if (hasAriaBusy) {
     return { ready: false, reason: "spa_aria_busy" };
@@ -853,7 +862,109 @@ function clickElementByRefInFrame(refId, allowSave = false, allowRemoveItem = fa
       } catch (_e) {}
     }
   }
-  target.click();
+  // Compute target center inside viewport so frameworks listening for real pointer press coordinates
+  // (e.g. Meta Comet PressResponder / React Aria `usePress`) accept the interaction. Do NOT pass
+  // `view: window` in event init objects to avoid MV3 isolated-world Window-proxy `TypeError`.
+  let clientX = 0;
+  let clientY = 0;
+  let hasRect = false;
+  if (typeof target.getBoundingClientRect === "function") {
+    try {
+      const r = target.getBoundingClientRect();
+      if (r && Number(r.width) > 0 && Number(r.height) > 0) {
+        clientX = Math.round(Number(r.left) + Number(r.width) / 2);
+        clientY = Math.round(Number(r.top) + Number(r.height) / 2);
+        hasRect = true;
+      }
+    } catch (_e) {}
+  }
+  let pressTarget = target;
+  if (hasRect && typeof document !== "undefined" && typeof document.elementFromPoint === "function") {
+    try {
+      const hit = document.elementFromPoint(clientX, clientY);
+      if (hit && (hit === target || (typeof target.contains === "function" && target.contains(hit)))) {
+        pressTarget = hit;
+      }
+    } catch (_e) {}
+  }
+
+  const dispatchPointerOrMouse = (evtName, usePointer, extra = {}) => {
+    if (!pressTarget || typeof pressTarget.dispatchEvent !== "function") return null;
+    const baseInit = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      button: 0,
+      clientX,
+      clientY,
+      ...extra,
+    };
+    try {
+      let evt = null;
+      if (usePointer && typeof PointerEvent === "function") {
+        evt = new PointerEvent(evtName, {
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+          ...baseInit,
+        });
+      } else if (typeof MouseEvent === "function") {
+        evt = new MouseEvent(evtName, baseInit);
+      }
+      if (!evt) return null;
+      const notCanceled = pressTarget.dispatchEvent(evt);
+      return { canceled: notCanceled === false || Boolean(evt.defaultPrevented) };
+    } catch (_e) {
+      return null;
+    }
+  };
+
+  if (typeof PointerEvent === "function" || typeof MouseEvent === "function") {
+    dispatchPointerOrMouse("pointerover", true, { buttons: 0 });
+    dispatchPointerOrMouse("mouseover", false, { buttons: 0 });
+    const pdRes = dispatchPointerOrMouse("pointerdown", true, { buttons: 1, pressure: 0.5 });
+    const mdRes = dispatchPointerOrMouse("mousedown", false, { buttons: 1, detail: 1 });
+    const pressPrevented = Boolean((pdRes && pdRes.canceled) || (mdRes && mdRes.canceled));
+    const isFocusableEl =
+      tag === "BUTTON" ||
+      tag === "INPUT" ||
+      tag === "SELECT" ||
+      tag === "TEXTAREA" ||
+      tag === "A" ||
+      tag === "SUMMARY" ||
+      Boolean(target.hasAttribute && target.hasAttribute("tabindex"));
+    if (!pressPrevented && isFocusableEl && typeof target.focus === "function") {
+      try {
+        target.focus({ preventScroll: true });
+      } catch (_e) {}
+    }
+    dispatchPointerOrMouse("pointerup", true, { buttons: 0, pressure: 0 });
+    dispatchPointerOrMouse("mouseup", false, { buttons: 0, detail: 1 });
+  }
+
+  const isNativeClickEl =
+    tag === "A" ||
+    tag === "BUTTON" ||
+    tag === "INPUT" ||
+    tag === "SUMMARY" ||
+    tag === "LABEL" ||
+    tag === "SELECT" ||
+    tag === "OPTION" ||
+    Boolean(target.closest && target.closest("a[href], button, label, summary"));
+  if (
+    isNativeClickEl ||
+    typeof MouseEvent !== "function" ||
+    Object.prototype.hasOwnProperty.call(target, "click")
+  ) {
+    target.click();
+  } else {
+    // Dispatch `detail: 1` click on custom ARIA pressables (e.g. `<div role="button">`) so React Aria
+    // / Meta Comet PressResponder pairs it with the preceding pointer press instead of double-firing.
+    const clickEvtRes = dispatchPointerOrMouse("click", false, { buttons: 0, detail: 1 });
+    if (!clickEvtRes) {
+      target.click();
+    }
+  }
 
   if (isToggleControl) {
     const afterChecked = Boolean(
@@ -1425,11 +1536,14 @@ async function extractStampedMediaBlobsInFrame(maxItems = 8, maxBytes = 15728640
     const mediaId = (el.getAttribute && el.getAttribute("data-nexus-media-id")) || "";
     const docUrlAttr = (el.getAttribute && el.getAttribute("data-nexus-doc-url")) || "";
     const tag = (el.tagName || "").toUpperCase();
+    const srcChild =
+      typeof el.querySelector === "function" ? el.querySelector("source[src]") : null;
     const src =
       docUrlAttr ||
       el.currentSrc ||
       el.src ||
       (el.getAttribute && (el.getAttribute("src") || el.getAttribute("data"))) ||
+      (srcChild && (srcChild.src || (srcChild.getAttribute && srcChild.getAttribute("src")))) ||
       "";
     if (!mediaId || !src || !isSafeFetchSrc(src)) continue;
 
@@ -1456,7 +1570,7 @@ async function extractStampedMediaBlobsInFrame(maxItems = 8, maxBytes = 15728640
         bytes = new Uint8Array(await blob.arrayBuffer());
       }
       const isPdf = mime === "application/pdf" || isDocEl;
-      const minBytes = isPdf ? 64 : 1024;
+      const minBytes = isPdf ? 64 : tag === "AUDIO" ? 256 : 1024;
       if (!bytes || bytes.length < minBytes || bytes.length > maxBytes) {
         errors.push({
           media_id: mediaId,
