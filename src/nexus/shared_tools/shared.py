@@ -12,12 +12,18 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
 from langchain_core.tools import tool
 
 from nexus.core.constants import PROJECT_ROOT, VAULT_PATH
+
+# Thread-safe ledger of Chrome `tab_id` handles explicitly opened by `open_browser_tabs` in this process.
+# Guards `read_browser_tabs(navigate_url=...)` against hijacking pre-existing user tabs unless explicitly authorized.
+_AGENT_OPENED_TAB_IDS_LOCK = threading.Lock()
+_AGENT_OPENED_TAB_IDS: set[int] = set()
 
 
 # ContextVar mapping `rel_vault_path_lower -> (sha256_hex, line_count)` for full files pre-hydrated into an active subagent.
@@ -45,16 +51,102 @@ def reset_prehydrated_subagent_digests(
 
 # ── 1. Vault Directory & Navigation Tools ────────────────────────────────────
 
+# Media extensions refused by `read_file` with a pointer to dedicated audio/video tools.
+_MEDIA_AUDIO_VIDEO_EXTENSIONS: frozenset[str] = frozenset({".mp3", ".mp4", ".wav", ".m4a"})
+
+# Denied extensions/filenames inside `logs/` so agents never read live SQLite DBs, lockfiles, or poller state.
+_DENIED_LOGS_EXTENSIONS: frozenset[str] = frozenset({".db", ".sqlite", ".sqlite3", ".lock"})
+_DENIED_LOGS_FILENAMES: frozenset[str] = frozenset({"telegram_state.json"})
+
+
+def _is_denied_logs_entry(path_obj: Path, rel_parts: tuple[str, ...] | list[str]) -> Optional[str]:
+    """Return a refusal reason if a `logs/` entry matches the sensitive/live-state deny list, else None."""
+    if any(seg.startswith(".") for seg in rel_parts):
+        return "hidden dotfile/dotdir entries are denied"
+    low_name = path_obj.name.lower()
+    if low_name in _DENIED_LOGS_FILENAMES:
+        return f"'{path_obj.name}' is protected runtime state"
+    if low_name.endswith(("-wal", "-shm")):
+        return "SQLite WAL/SHM sidecar files are denied"
+    if path_obj.suffix.lower() in _DENIED_LOGS_EXTENSIONS:
+        return f"extension '{path_obj.suffix.lower()}' is denied (live database/lock file)"
+    return None
+
+
+def _get_logs_root() -> Path:
+    """Return the resolved `PROJECT_ROOT / 'logs'` directory dynamically so tests can monkeypatch `PROJECT_ROOT`."""
+    return (PROJECT_ROOT / "logs").resolve()
+
+
+def _list_logs_directory_tree(clean_path: str, max_depth: int, max_entries: int = 300) -> str:
+    """List a read-only directory tree under `PROJECT_ROOT / 'logs'`, filtering out denied live-state files."""
+    logs_root = _get_logs_root()
+    norm = clean_path.replace("\\", "/").strip("/")
+    rel_sub = norm[len("logs") :].strip("/") if norm.lower().startswith("logs") else ""
+    parts = [seg for seg in rel_sub.split("/") if seg not in ("", ".")]
+    if any(seg == ".." for seg in parts):
+        return f"Error: Refusing to traverse outside `logs/`: '{clean_path}'"
+    target = logs_root
+    for seg in parts:
+        target = target / seg
+        if target.is_symlink():
+            return f"Error: Refusing symlink path inside `logs/`: '{clean_path}'"
+    target_resolved = target.resolve()
+    if not target_resolved.is_relative_to(logs_root):
+        return f"Error: Refusing to access path outside `logs/`: '{clean_path}'"
+    if not target_resolved.exists():
+        return f"Error: Directory not found under `logs/`: '{clean_path}'"
+    if not target_resolved.is_dir():
+        return f"Error: Path under `logs/` is a file, not a directory: '{clean_path}'"
+
+    display_root = f"logs/{rel_sub}" if rel_sub else "logs"
+    lines: List[str] = [f"📁 {display_root}/ (read-only)"]
+    shown = 0
+    total_seen = 0
+
+    def _walk(curr: Path, depth: int, prefix: str) -> None:
+        nonlocal shown, total_seen
+        try:
+            children = sorted(curr.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError:
+            return
+        for child in children:
+            try:
+                if child.is_symlink():
+                    continue
+                rel_c = child.relative_to(logs_root)
+            except ValueError:
+                continue
+            if _is_denied_logs_entry(child, rel_c.parts) is not None:
+                continue
+            total_seen += 1
+            if shown < max_entries:
+                shown += 1
+                if child.is_dir():
+                    lines.append(f"{prefix}├── {child.name}/")
+                    if depth < max_depth:
+                        _walk(child, depth + 1, prefix + "│   ")
+                else:
+                    lines.append(f"{prefix}├── {child.name}")
+            elif child.is_dir() and depth < max_depth:
+                _walk(child, depth + 1, prefix + "│   ")
+
+    _walk(target_resolved, 1, "")
+    if total_seen > max_entries:
+        lines.append(f"... (+{total_seen - max_entries} more entries truncated — pass a narrower `logs/<subdir>` path or smaller `max_depth`)")
+    return "\n".join(lines)
+
+
 # Optional[str] / Optional[int] allow calling with no path to inspect the Vault root, or a section path + depth cap.
 @tool
 def get_directory_structure(
     path: Optional[str] = None,
     max_depth: Optional[int] = None,
 ) -> str:
-    """List Vault folders (when `path` omitted), root files (`path=""`), or a section tree (default depth 2).
+    """List Vault folders (when `path` omitted), root files (`path=""`), a section tree, or read-only `logs/`.
 
     Args:
-        path: Optional Vault-relative folder path (e.g. "3. Operations/3.1. Career Strategy & Revenue").
+        path: Optional Vault-relative folder path (e.g. "3. Operations/3.1. Career Strategy & Revenue") or `"logs/..."`.
         max_depth: Optional folder depth cap (defaults to 1 for Vault root aliases, 2 for subfolders; pass 3+ for deeper trees).
     """
     from nexus.shared_tools.vault_reader import get_directory_tree
@@ -66,6 +158,9 @@ def get_directory_structure(
     if path is None:
         return get_directory_tree(path=None, show_files=False, max_depth=clamped_depth)
     clean_path = path.strip()
+    norm_low = clean_path.replace("\\", "/").strip("/").lower()
+    if norm_low == "logs" or norm_low.startswith("logs/"):
+        return _list_logs_directory_tree(clean_path, max_depth=clamped_depth if clamped_depth is not None else 2)
     if clean_path in ("", ".", "/", "Vault", "Vault/"):
         return get_directory_tree(path=None, show_files=True, max_depth=clamped_depth if clamped_depth is not None else 1)
     # Default non-root subfolder scans to depth 2 so deep Archive/YYYY trees collapse inline unless caller passes max_depth >= 3.
@@ -116,7 +211,19 @@ def _format_cached_capture_for_read(
     total_lines = len(lines)
     s_idx = max(0, (start_line or 1) - 1) if start_line is not None else 0
     was_truncated = False
-    if end_line is not None:
+    selected_override: Optional[List[str]] = None
+    if end_line is not None and apply_default_cap and total_lines > 0:
+        from nexus.core.config import EngineSettings
+        from nexus.shared_tools.vault_reader import compute_explicit_read_slice
+
+        cfg = EngineSettings()
+        selected_override, e_idx, was_truncated = compute_explicit_read_slice(
+            lines,
+            s_idx,
+            end_line,
+            max_chars=max(500, int(cfg.nexus_read_file_explicit_max_chars or 24_000)),
+        )
+    elif end_line is not None:
         e_idx = min(total_lines, max(s_idx, end_line))
     elif apply_default_cap and total_lines > 0:
         from nexus.core.config import EngineSettings
@@ -133,7 +240,8 @@ def _format_cached_capture_for_read(
         e_idx = total_lines
 
     if start_line is not None or end_line is not None or was_truncated:
-        sliced = "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
+        eff_lines = selected_override if selected_override is not None else lines[s_idx:e_idx]
+        sliced = "\n".join(f"{s_idx + idx + 1}: {ln}" for idx, ln in enumerate(eff_lines))
         footer = ""
         if was_truncated:
             from nexus.shared_tools.vault_reader import format_heading_outline
@@ -151,61 +259,70 @@ def _format_cached_capture_for_read(
     return f"{banner}{body}"
 
 
-# Document extensions permitted for read-only inspection inside `logs/email_attachments/`.
-_READABLE_STAGED_ATTACHMENT_EXTENSIONS: frozenset[str] = frozenset({
+# Document, log, and image extensions permitted for read-only inspection inside `logs/`.
+_READABLE_LOGS_EXTENSIONS: frozenset[str] = frozenset({
     ".pdf", ".docx", ".xlsx", ".csv", ".tsv", ".txt", ".md", ".log", ".json", ".ics", ".eml",
+    ".jpg", ".jpeg", ".png", ".webp", ".gif",
 })
 
 
-# Resolve strictly read-only paths inside `gmail_engine.ATTACHMENT_CACHE_DIR` (`logs/email_attachments/`).
-# Returns `(resolved_path, None)` when allowed, `(None, error_msg)` when explicitly targeting `logs/email_attachments/`
-# with traversal/symlink/disallowed extension/missing file, or `(None, None)` for non-attachment paths.
-def _resolve_allowlisted_email_attachment_path(file_path: str) -> tuple[Optional[Path], Optional[str]]:
-    """Allow strictly read-only access to policy-staged document files under `logs/email_attachments/`."""
-    from nexus.shared_tools import gmail_engine
-
+# Resolve strictly read-only paths inside `PROJECT_ROOT / "logs"` (generalized from `email_attachments/`).
+# Returns `(resolved_path, None)` when allowed, `(None, error_msg)` when explicitly targeting `logs/`
+# with traversal/symlink/deny-list/unsupported extension/missing file, or `(None, None)` for non-logs paths.
+def _resolve_allowlisted_logs_path(file_path: str) -> tuple[Optional[Path], Optional[str]]:
+    """Allow strictly read-only access to non-sensitive documents, logs, and images under `logs/`."""
     clean = (file_path or "").strip()
     if not clean:
         return None, None
 
-    att_root = Path(gmail_engine.ATTACHMENT_CACHE_DIR).resolve()
+    logs_root = _get_logs_root()
     raw_norm = clean.replace("\\", "/")
     rel_part: Optional[str] = None
 
-    if raw_norm.lower().startswith("logs/email_attachments/"):
-        rel_part = raw_norm[len("logs/email_attachments/") :]
-    elif raw_norm.lower() == "logs/email_attachments":
-        return None, "Error: Specify a file path inside `logs/email_attachments/`, not the root folder."
+    if raw_norm.lower().startswith("logs/"):
+        rel_part = raw_norm[len("logs/") :]
+    elif raw_norm.lower() == "logs":
+        return None, "Error: Specify a file path inside `logs/`, not the root folder. Use `get_directory_structure(\"logs\")` to browse."
     else:
-        att_root_posix = att_root.as_posix()
+        logs_root_posix = logs_root.as_posix()
         # Case-insensitive prefix match handles Windows drive-letter casing (`C:/` vs `c:/`).
-        if raw_norm.lower().startswith(att_root_posix.lower() + "/"):
-            rel_part = raw_norm[len(att_root_posix) + 1 :]
+        if raw_norm.lower().startswith(logs_root_posix.lower() + "/"):
+            rel_part = raw_norm[len(logs_root_posix) + 1 :]
         else:
             return None, None
 
     parts = [seg for seg in rel_part.split("/") if seg not in ("", ".")]
     if not parts or any(seg == ".." for seg in parts):
-        return None, f"Error: Refusing to access path outside allowlisted email attachments: '{file_path}'"
+        return None, f"Error: Refusing to access path outside allowlisted `logs/` directory: '{file_path}'"
 
-    # Walk components checking symlinks before `.resolve()` so symlinks inside `logs/email_attachments/` cannot escape.
-    walk = att_root
+    # Walk components checking symlinks before `.resolve()` so symlinks inside `logs/` cannot escape.
+    walk = logs_root
     for seg in parts:
         walk = walk / seg
         if walk.is_symlink():
-            return None, f"Error: Refusing symlink path inside email attachments: '{file_path}'"
+            return None, f"Error: Refusing symlink path inside `logs/`: '{file_path}'"
 
     resolved = walk.resolve()
-    if not resolved.is_relative_to(att_root) or resolved == att_root:
-        return None, f"Error: Refusing to access path outside allowlisted email attachments: '{file_path}'"
+    if not resolved.is_relative_to(logs_root) or resolved == logs_root:
+        return None, f"Error: Refusing to access path outside allowlisted `logs/` directory: '{file_path}'"
+
+    deny_reason = _is_denied_logs_entry(resolved, parts)
+    if deny_reason is not None:
+        return None, f"Error: Refusing to read '{file_path}' from `logs/` ({deny_reason})."
+
     if not resolved.exists() or not resolved.is_file():
-        return None, f"Error: Staged email attachment not found: '{file_path}'"
+        return None, f"Error: File not found inside `logs/`: '{file_path}'"
 
     ext = resolved.suffix.lower()
-    if ext not in _READABLE_STAGED_ATTACHMENT_EXTENSIONS:
+    if ext in _MEDIA_AUDIO_VIDEO_EXTENSIONS:
         return None, (
-            f"Error: Refusing to read unsupported attachment extension '{ext or '(none)'}' "
-            f"from `logs/email_attachments/`: '{file_path}'"
+            f"Error: Cannot read binary media file '{ext}' directly from `logs/`: '{file_path}'. "
+            "Use `transcribe_media` or `extract_media_audio` instead."
+        )
+    if ext not in _READABLE_LOGS_EXTENSIONS:
+        return None, (
+            f"Error: Refusing to read unsupported file extension '{ext or '(none)'}' "
+            f"from `logs/`: '{file_path}'"
         )
     return resolved, None
 
@@ -281,46 +398,48 @@ def read_vault_file_with_hitl_overlay(
             f"{hint}"
         )
 
-    # 0b. Read-only access to policy-staged email attachments under `logs/email_attachments/` (never touches Vault/HITL).
-    att_path, att_err = _resolve_allowlisted_email_attachment_path(cleaned_ref)
-    if att_err is not None:
-        return att_err
-    if att_path is not None:
-        from nexus.shared_tools import gmail_engine
+    # 0b. Read-only access to non-sensitive documents, logs, and images under `logs/` (never touches Vault/HITL).
+    logs_path, logs_err = _resolve_allowlisted_logs_path(cleaned_ref)
+    if logs_err is not None:
+        return logs_err
+    if logs_path is not None:
+        from nexus.core.image_attachments import IMAGE_EXTENSIONS, format_image_marker
 
-        att_root = Path(gmail_engine.ATTACHMENT_CACHE_DIR).resolve()
-        rel_att = Path("logs/email_attachments") / att_path.relative_to(att_root)
-        att_ext = att_path.suffix.lower()
-        if att_ext == ".pdf":
+        logs_root = _get_logs_root()
+        rel_logs = Path("logs") / logs_path.relative_to(logs_root)
+        logs_ext = logs_path.suffix.lower()
+        if logs_ext in IMAGE_EXTENSIONS:
+            return format_image_marker(logs_path, str(rel_logs))
+        if logs_ext == ".pdf":
             return _read_pdf_content(
-                att_path,
-                rel_path=rel_att,
+                logs_path,
+                rel_path=rel_logs,
                 start_page=start_page,
                 end_page=end_page,
                 start_line=start_line,
                 end_line=end_line,
             )
-        if att_ext in (".xlsx", ".docx"):
+        if logs_ext in (".xlsx", ".docx"):
             return _read_office_content(
-                att_path,
-                rel_path=rel_att,
-                kind=att_ext[1:],
+                logs_path,
+                rel_path=rel_logs,
+                kind=logs_ext[1:],
                 start_line=start_line,
                 end_line=end_line,
                 apply_default_cap=apply_default_cap,
-                header_prefix="Staged Email Attachment (read-only)",
+                header_prefix="Logs File (read-only)",
             )
         try:
-            raw_att_text = att_path.read_text(encoding="utf-8", errors="replace")
+            raw_logs_text = logs_path.read_text(encoding="utf-8", errors="replace")
         except Exception as exc:
-            return f"Error reading staged email attachment {rel_att}: {exc}"
+            return f"Error reading logs file {rel_logs}: {exc}"
         return _format_extracted_document_output(
-            rel_path=rel_att,
-            extracted_text=raw_att_text,
+            rel_path=rel_logs,
+            extracted_text=raw_logs_text,
             start_line=start_line,
             end_line=end_line,
             apply_default_cap=apply_default_cap,
-            header_prefix="Staged Email Attachment (read-only)",
+            header_prefix="Logs File (read-only)",
         )
 
     # 1. Check if this file has a pending transaction in the HITL queue (`hitl.db`).
@@ -328,6 +447,17 @@ def read_vault_file_with_hitl_overlay(
     resolved_path, err = resolve_vault_note_path(file_path)
     if err and ("outside the Vault" in err or "cannot be empty" in err):
         return err
+
+    # Route Vault images straight to a nonce-authenticated visual inspection marker (skip HITL overlay / UTF-8 read).
+    if resolved_path is not None:
+        from nexus.core.image_attachments import IMAGE_EXTENSIONS, format_image_marker
+
+        if resolved_path.suffix.lower() in IMAGE_EXTENSIONS:
+            try:
+                rel_img = resolved_path.relative_to(VAULT_PATH.resolve())
+            except ValueError:
+                rel_img = resolved_path
+            return format_image_marker(resolved_path, str(rel_img))
 
     lookup_target = (
         f"Vault/{str(resolved_path.relative_to(VAULT_PATH.resolve())).replace(chr(92), '/')}"
@@ -361,7 +491,18 @@ def read_vault_file_with_hitl_overlay(
         total_lines = len(lines)
         s_idx = max(0, (start_line or 1) - 1) if start_line is not None else 0
         was_truncated = False
-        if end_line is not None:
+        selected_override: Optional[List[str]] = None
+        if end_line is not None and apply_default_cap and total_lines > 0:
+            from nexus.shared_tools.vault_reader import compute_explicit_read_slice
+
+            cfg = EngineSettings()
+            selected_override, e_idx, was_truncated = compute_explicit_read_slice(
+                lines,
+                s_idx,
+                end_line,
+                max_chars=max(500, int(cfg.nexus_read_file_explicit_max_chars or 24_000)),
+            )
+        elif end_line is not None:
             e_idx = min(total_lines, end_line)
         elif apply_default_cap and total_lines > 0:
             cfg = EngineSettings()
@@ -373,6 +514,10 @@ def read_vault_file_with_hitl_overlay(
             )
         else:
             e_idx = total_lines
+
+        def _slice_staged_text() -> str:
+            eff_lines = selected_override if selected_override is not None else lines[s_idx:e_idx]
+            return "\n".join(f"{s_idx + idx + 1}: {ln}" for idx, ln in enumerate(eff_lines))
 
         eff_seen_start = (s_idx + 1) if (start_line is not None or was_truncated) else None
         eff_seen_end = e_idx if (end_line is not None or was_truncated) else None
@@ -404,7 +549,7 @@ def read_vault_file_with_hitl_overlay(
                 f"Showing proposed content awaiting human approval]\n\n"
             )
             if start_line is not None or end_line is not None or was_truncated:
-                sliced = "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
+                sliced = _slice_staged_text()
                 ctx_banner = format_partial_read_context(staged_text, s_idx + 1, e_idx)
                 header_line = f"--- {target_name} → {dest_name} (Lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
                 footer = _format_staged_truncation_footer(len(sliced))
@@ -427,7 +572,7 @@ def read_vault_file_with_hitl_overlay(
             f"Showing cumulative pending content awaiting human approval]\n\n"
         )
         if start_line is not None or end_line is not None or was_truncated:
-            sliced = "\n".join(f"{i + 1}: {lines[i]}" for i in range(s_idx, e_idx))
+            sliced = _slice_staged_text()
             ctx_banner = format_partial_read_context(staged_text, s_idx + 1, e_idx)
             header_line = f"--- {target_name} (Lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
             footer = _format_staged_truncation_footer(len(sliced))
@@ -654,6 +799,25 @@ def hydrate_subagent_context_files(
             continue
 
         base_ref, slice_spec = _split_context_file_slice_spec(ref)
+        # Support read-only `logs/` documents and images directly inside `spawn_subagent(context_files=[...])`.
+        logs_ctx_path, logs_ctx_err = _resolve_allowlisted_logs_path(base_ref)
+        if logs_ctx_err is not None:
+            failure_blocks.append(f"- `{ref}`: {logs_ctx_err}")
+            continue
+        if logs_ctx_path is not None:
+            rel_logs_label = str(Path("logs") / logs_ctx_path.relative_to(_get_logs_root())).replace("\\", "/")
+            if rel_logs_label.lower() in seen_resolved_labels:
+                continue
+            logs_content = read_vault_file_with_hitl_overlay(
+                file_path=base_ref, record_seen=False, apply_default_cap=False
+            )
+            if logs_content.startswith("Error"):
+                failure_blocks.append(f"- `{ref}`: {logs_content}")
+                continue
+            seen_resolved_labels.add(rel_logs_label.lower())
+            resolved_sections.append(f"## `{rel_logs_label}`\n\n{logs_content}")
+            continue
+
         resolved_path, err = resolve_vault_note_path(base_ref)
         if err and ("outside the Vault" in err or "cannot be empty" in err):
             failure_blocks.append(f"- `{ref}`: {err}")
@@ -815,12 +979,12 @@ def read_file(
     start_page: Optional[int] = None,
     end_page: Optional[int] = None,
 ) -> str:
-    """Read a Vault note (with HITL overlays), PDF/XLSX/DOCX, `logs/email_attachments/` file, or `cache://` capture.
+    """Read Vault notes/images, PDF/XLSX/DOCX, any read-only `logs/` file (docs, text, logs, images; never DBs), or `cache://`.
 
     Sliced reads prepend frontmatter/heading rules; first read in a governed section auto-injects unread `Section Instructions.md`.
 
     Args:
-        file_path: Vault path, unique filename, `logs/email_attachments/<id>/<file>`, `"cache://..."`, or cached URL.
+        file_path: Vault path, unique filename, `logs/<path>`, `"cache://..."`, or cached URL.
         start_line: Optional 1-indexed start line (inclusive).
         end_line: Optional 1-indexed end line (inclusive).
         start_page: Optional 1-indexed PDF start page (inclusive).
@@ -837,11 +1001,16 @@ def read_file(
         and end_page is None
         and not file_path.strip().lower().startswith(("cache:", "http://", "https://"))
     ):
+        from nexus.core.image_attachments import IMAGE_EXTENSIONS
         from nexus.core.instruction_guard import read_raw_vault_text_with_hitl
         from nexus.shared_tools.vault_reader import BINARY_DOCUMENT_EXTENSIONS, resolve_vault_note_path
 
         resolved_p, _ = resolve_vault_note_path(file_path)
-        if resolved_p is not None and resolved_p.suffix.lower() not in BINARY_DOCUMENT_EXTENSIONS:
+        if (
+            resolved_p is not None
+            and resolved_p.suffix.lower() not in BINARY_DOCUMENT_EXTENSIONS
+            and resolved_p.suffix.lower() not in IMAGE_EXTENSIONS
+        ):
             rel_v = str(resolved_p.relative_to(VAULT_PATH.resolve())).replace("\\", "/")
             cached_meta = active_digests.get(rel_v.lower())
             if cached_meta is not None:
@@ -2852,6 +3021,8 @@ def list_browser_tabs(
 # - annotate_refs: Set True alongside capture_screenshot + include_refs to overlay Set-of-Mark `[ref]` badges
 # - selector: Optional CSS selector scoping DOM extraction to matching elements
 # - text_filter: Optional case-insensitive Markdown heading or text slice filter applied before truncation
+# - allow_save: Set True to allow gated Save/Update clicks
+# - allow_user_tab_navigation: User-authorized only; permits `navigate_url` on pre-existing user tabs
 # - profile: Optional Chrome profile label or `profile_id` filter (auto-routes by `tab_id` or fans out when omitted)
 @tool
 def read_browser_tabs(
@@ -2872,6 +3043,7 @@ def read_browser_tabs(
     selector: Optional[str] = None,
     text_filter: Optional[str] = None,
     allow_save: bool = False,
+    allow_user_tab_navigation: bool = False,
     profile: Optional[str] = None,
 ) -> str:
     """Read live Chrome tabs concurrently to `cache://tab/<slug>` with optional slicing, refs, nav, scroll, click, media, or screenshot.
@@ -2883,7 +3055,7 @@ def read_browser_tabs(
         active_only: Focused tab only.
         max_chars: Max Markdown chars/tab (default 35000).
         include_refs: Stamp `[ref]` handles (blocks destructive actions).
-        navigate_url: Navigate single tab first.
+        navigate_url: Navigate single tab first (agent-opened tabs only unless `allow_user_tab_navigation=True`).
         scroll_direction: `up|down|top|bottom`.
         scroll_passes: Passes (`0-10`).
         hover_ref: Hover `ref` for JS flyouts.
@@ -2894,6 +3066,7 @@ def read_browser_tabs(
         selector: CSS scope selector.
         text_filter: Heading/text slice.
         allow_save: Allow gated Save/Update clicks.
+        allow_user_tab_navigation: User-authorized only — set True only when the user explicitly asked to navigate a pre-existing tab.
         profile: Chrome profile label/ID.
     """
     import time
@@ -2902,6 +3075,22 @@ def read_browser_tabs(
         record_browser_audit_for_output,
     )
     from nexus.shared_tools.browser_bridge import format_tab_reads_as_markdown, read_tabs
+
+    # Guard against navigating pre-existing user tabs (only tabs opened by `open_browser_tabs` are freely navigable).
+    if isinstance(navigate_url, str) and navigate_url.strip() and not allow_user_tab_navigation:
+        with _AGENT_OPENED_TAB_IDS_LOCK:
+            unauthorized_ids = (
+                [tid for tid in tab_ids if tid not in _AGENT_OPENED_TAB_IDS]
+                if tab_ids
+                else None
+            )
+        if not tab_ids or unauthorized_ids:
+            ids_label = unauthorized_ids if unauthorized_ids else "unspecified"
+            return (
+                f"Refusing to navigate pre-existing user tab(s) {ids_label}: "
+                "open your own tab with `open_browser_tabs(urls=[...], profile=...)` and read that instead. "
+                "Set `allow_user_tab_navigation=True` only when the user explicitly asked you to navigate that tab."
+            )
 
     t0 = time.perf_counter()
     extra_kwargs: Dict[str, Any] = {}
@@ -3003,6 +3192,17 @@ def open_browser_tabs(
         activate_first=activate_first,
         **extra_kwargs,
     )
+    # Record every successfully opened tab ID so `read_browser_tabs(navigate_url=...)` permits navigating agent tabs.
+    if isinstance(result, dict) and result.get("ok"):
+        opened_tabs = (result.get("data") or {}).get("tabs") or []
+        new_ids = [
+            int(t["tab_id"])
+            for t in opened_tabs
+            if isinstance(t, dict) and t.get("tab_id") is not None
+        ]
+        if new_ids:
+            with _AGENT_OPENED_TAB_IDS_LOCK:
+                _AGENT_OPENED_TAB_IDS.update(new_ids)
     formatted = format_open_tabs_as_markdown(result)
     record_browser_audit_for_output(
         "open_browser_tabs",

@@ -330,6 +330,9 @@ def test_gmail_draft_pdf_attachment_audit_end_to_end(tmp_path: Path, monkeypatch
     chats_db.init_db()
     att_stage = tmp_path / "logs" / "email_attachments"
     monkeypatch.setattr(gmail_engine, "ATTACHMENT_CACHE_DIR", str(att_stage))
+    import nexus.shared_tools.shared as shared_mod
+
+    monkeypatch.setattr(shared_mod, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(gmail_engine, "list_available_accounts", lambda: ["mem10065@gmail.com"])
     monkeypatch.setattr(gmail_engine, "get_token_filename", lambda account="default": "token_gmail_mem.json")
     monkeypatch.setattr(gmail_engine, "resolve_account_display_name", lambda acc, tf: "mem10065@gmail.com")
@@ -445,13 +448,13 @@ def test_gmail_draft_pdf_attachment_audit_end_to_end(tmp_path: Path, monkeypatch
         bad_ext_file.write_bytes(b"MZ")
         bad_ext = read_file.invoke({"file_path": "logs/email_attachments/draft_msg_1/payload.exe"})
         assert bad_ext.startswith("Error:")
-        assert "unsupported attachment extension" in bad_ext
+        assert "unsupported file extension" in bad_ext
 
         # Staged `.xlsx` inside `logs/email_attachments/` reads cleanly read-only
         staged_xlsx = att_stage / "draft_msg_1" / "audit.xlsx"
         staged_xlsx.write_bytes(_build_rich_xlsx_bytes())
         out_staged_xlsx = read_file.invoke({"file_path": "logs/email_attachments/draft_msg_1/audit.xlsx"})
-        assert "Staged Email Attachment (read-only)" in out_staged_xlsx
+        assert "Logs File (read-only)" in out_staged_xlsx
         assert "| Carryover | 2026-12-30 | 600.00 | FALSE |" in out_staged_xlsx
     finally:
         reset_hitl_execution_context(tok)

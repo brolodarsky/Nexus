@@ -18,7 +18,7 @@ Nexus runs ONE universal agent that:
 # - Annotated: Attaches reducer metadata (`add_messages`) to state keys
 # - Sequence: Immutable ordered sequence of LangChain `BaseMessage` objects
 # - Literal: Constrains conditional edge return strings to an explicit set of node names
-from typing import Annotated, Literal, Sequence, TypedDict
+from typing import Annotated, Literal, Optional, Sequence, TypedDict
 import uuid
 
 # BaseMessage: Abstract parent class for all LangChain chat messages
@@ -60,6 +60,7 @@ from nexus.core.hitl_queue import (
     get_hitl_execution_context,
     set_hitl_execution_context,
 )
+from nexus.core.image_attachments import build_image_message, extract_image_paths
 from nexus.core.trace import get_trace_run_id
 from nexus.shared_tools.browser_audit import pop_browser_audit_for_output
 
@@ -244,6 +245,30 @@ def call_model(state: NexusAgentState, config: RunnableConfig | None = None) -> 
     return {"messages": [response]}
 
 
+def collect_read_file_image_message(tool_messages: Sequence[BaseMessage]) -> tuple[Optional[BaseMessage], int]:
+    """Scan `read_file` ToolMessages for nonce-authenticated image markers and build a trailing multimodal HumanMessage."""
+    image_paths = []
+    for msg in tool_messages:
+        if getattr(msg, "name", None) != "read_file":
+            continue
+        if getattr(msg, "status", None) == "error":
+            continue
+        text = extract_message_text(msg)
+        image_paths.extend(extract_image_paths(text))
+    if not image_paths:
+        return None, 0
+    img_msg = build_image_message(image_paths)
+    if img_msg is None:
+        return None, 0
+    # Count only unique image blocks actually attached (capped at `max_images=4`).
+    attached = sum(
+        1
+        for blk in (img_msg.content if isinstance(img_msg.content, list) else [])
+        if isinstance(blk, dict) and blk.get("type") == "image_url"
+    )
+    return img_msg, attached
+
+
 def traced_tool_node(state: NexusAgentState) -> dict:
     """Node: Executes requested tool calls and broadcasts full, untruncated tool results to console and SSE trace bus."""
     # Pre-tool cancellation check
@@ -268,7 +293,8 @@ def traced_tool_node(state: NexusAgentState) -> dict:
     )
 
     result = _invoke_tool_node_resilient(tool_node, state, timeout_seconds=batch_timeout)
-    for msg in result.get("messages", []):
+    out_messages = list(result.get("messages", []))
+    for msg in out_messages:
         tool_name = getattr(msg, "name", "unknown")
         call_id = getattr(msg, "tool_call_id", None)
         content = extract_message_text(msg)
@@ -282,6 +308,13 @@ def traced_tool_node(state: NexusAgentState) -> dict:
                 call_id=call_id,
                 metadata={"browser_audit": b_audit} if b_audit else None,
             )
+
+    # Attach any nonce-authenticated images returned by `read_file` as a trailing multimodal `HumanMessage`
+    # (mirrors `browser_worker.py` so base64 payloads never sit inside `ToolMessage` text).
+    img_msg, _ = collect_read_file_image_message(out_messages)
+    if img_msg is not None:
+        out_messages.append(img_msg)
+        result = {**result, "messages": out_messages}
 
     # Post-tool cancellation check
     if is_thread_cancelled(thread_id):

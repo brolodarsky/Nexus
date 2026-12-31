@@ -424,6 +424,43 @@ def compute_unbounded_read_end_idx(
     return e_idx, e_idx < total_lines
 
 
+# `all_lines: List[str]` is the document split by line; `s_idx: int` is 0-indexed start line;
+# `end_line: int` is 1-indexed inclusive requested end line; `max_chars: int` is hard character ceiling.
+# `-> Tuple[List[str], int, bool]` returns `(selected_lines, effective_end_idx_exclusive, was_truncated)`.
+def compute_explicit_read_slice(
+    all_lines: List[str],
+    s_idx: int,
+    end_line: int,
+    max_chars: int,
+) -> Tuple[List[str], int, bool]:
+    """Enforce a hard character ceiling on explicit `end_line` reads, including single-line wide-row clamping."""
+    total_lines = len(all_lines)
+    if total_lines == 0 or s_idx >= total_lines:
+        return [], s_idx, False
+    requested_end = min(total_lines, max(s_idx, end_line))
+    if requested_end <= s_idx:
+        return [], s_idx, False
+    eff_max_chars = max(500, int(max_chars))
+    e_idx, _ = compute_unbounded_read_end_idx(
+        all_lines,
+        s_idx,
+        max_lines=max(1, requested_end - s_idx),
+        max_chars=eff_max_chars,
+    )
+    e_idx = min(e_idx, requested_end)
+    selected = list(all_lines[s_idx:e_idx])
+    was_truncated = e_idx < requested_end
+    # Clamp single-line overflow (e.g., 780-column spreadsheet rows) so one row cannot bypass `max_chars`.
+    if len(selected) == 1 and len(selected[0]) > eff_max_chars:
+        overflow = len(selected[0]) - eff_max_chars
+        selected[0] = (
+            f"{selected[0][:eff_max_chars]}…[+{overflow:,} chars truncated — "
+            "very wide row; delegate this file to a subagent or use a narrower slice]"
+        )
+        was_truncated = True
+    return selected, e_idx, was_truncated
+
+
 def _is_plain_lead_in_boundary(line: str) -> bool:
     """Returns True when a line following a 1-line heading rule is EOF, blank, heading, table, HR, or list item."""
     if not line:
@@ -1434,7 +1471,18 @@ def _format_extracted_document_output(
     s_idx = max(0, (start_line - 1) if start_line and start_line > 0 else 0)
     was_truncated = False
 
-    if end_line is not None:
+    selected_override: Optional[List[str]] = None
+    if end_line is not None and apply_default_cap and total_lines > 0:
+        from nexus.core.config import EngineSettings
+
+        cfg = EngineSettings()
+        selected_override, e_idx, was_truncated = compute_explicit_read_slice(
+            all_lines,
+            s_idx,
+            end_line,
+            max_chars=max(500, int(cfg.nexus_read_file_explicit_max_chars or 24_000)),
+        )
+    elif end_line is not None:
         e_idx = min(total_lines, end_line)
     elif apply_default_cap and total_lines > 0:
         from nexus.core.config import EngineSettings
@@ -1451,7 +1499,7 @@ def _format_extracted_document_output(
 
     rel_norm = str(rel_path).replace("\\", "/")
     if start_line is not None or end_line is not None or was_truncated:
-        selected = "\n".join(all_lines[s_idx:e_idx])
+        selected = "\n".join(selected_override if selected_override is not None else all_lines[s_idx:e_idx])
         header = f"--- {header_prefix}: {rel_path} (lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
         if was_truncated:
             outline = format_heading_outline(extracted_text)
@@ -1573,7 +1621,17 @@ def read_note_content(
 
         if start_line is not None or end_line is not None:
             was_truncated = False
-            if end_line is not None:
+            selected_override: Optional[List[str]] = None
+            if end_line is not None and apply_default_cap and total_lines > 0:
+                from nexus.core.config import EngineSettings
+                cfg = EngineSettings()
+                selected_override, e_idx, was_truncated = compute_explicit_read_slice(
+                    all_lines,
+                    s_idx,
+                    end_line,
+                    max_chars=max(500, int(cfg.nexus_read_file_explicit_max_chars or 24_000)),
+                )
+            elif end_line is not None:
                 e_idx = min(total_lines, end_line)
             elif apply_default_cap and total_lines > 0:
                 from nexus.core.config import EngineSettings
@@ -1587,7 +1645,7 @@ def read_note_content(
             else:
                 e_idx = total_lines
 
-            selected = "\n".join(all_lines[s_idx:e_idx])
+            selected = "\n".join(selected_override if selected_override is not None else all_lines[s_idx:e_idx])
             ctx_banner = format_partial_read_context(content, s_idx + 1, e_idx)
             header = f"--- File: {rel_path} (lines {s_idx + 1}-{e_idx} of {total_lines}) ---"
             prefix = f"{header}\n{desc_banner}{ctx_banner}\n\n" if ctx_banner else f"{header}\n{desc_banner}\n"

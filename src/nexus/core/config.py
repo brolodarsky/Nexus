@@ -89,6 +89,10 @@ class EngineSettings(BaseSettings):
     # from flooding the active context window; overridden in `.env` via `NEXUS_READ_FILE_DEFAULT_MAX_LINES` / `..._MAX_CHARS`).
     nexus_read_file_default_max_lines: int = 250
     nexus_read_file_default_max_chars: int = 14_000
+    # Hard character ceiling on explicit line-range reads (`start_line`/`end_line`) when `apply_default_cap=True`.
+    # Prevents wide rows (e.g., 780-column `.xlsx` sheets rendered as Markdown tables) from bypassing the default
+    # cap and dumping 100 KB+ into the active context window; overridden via `NEXUS_READ_FILE_EXPLICIT_MAX_CHARS`.
+    nexus_read_file_explicit_max_chars: int = 24_000
     # MCP inline UTF-8 byte ceiling (`src/nexus/mcp/server.py` — external IDE harnesses like Antigravity replace
     # `call_mcp_tool` responses `>10 KiB` / `10,240 B` with a zero-preview `output.txt` stub; keeping MCP returns
     # `<= 9,500 B` preserves inline `cache://` handles, section landmarks, and top content while caching uncached
