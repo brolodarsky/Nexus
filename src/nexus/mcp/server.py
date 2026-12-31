@@ -34,7 +34,7 @@ from nexus.adapters.bridge import (
     claim_external_mcp_session,
 )
 from nexus.agent.graph import TOOLS
-from nexus.core.cache_gc import prune_ephemeral_caches
+from nexus.core.cache_gc import run_maintenance_gc
 from nexus.core.chats_db import start_run_record
 from nexus.core.config import EngineSettings
 from nexus.core.constants import resolve_model_config
@@ -557,10 +557,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         os.environ["NEXUS_STDIO_MCP"] = "1"
         setup_logger()
 
-    # Best-effort ephemeral staging cache GC on MCP boot; stderr-only via redirect_stdout so stdio JSON-RPC stays clean
+    # Best-effort ephemeral staging cache & read-only orphaned uploads GC on MCP boot; stderr-only via redirect_stdout so stdio JSON-RPC stays clean
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            prune_ephemeral_caches()
+            run_maintenance_gc()
     except Exception:
         pass
 

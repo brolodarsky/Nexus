@@ -102,9 +102,14 @@ class EngineSettings(BaseSettings):
     # Pending transactions are never pruned; setting `<= 0` disables automatic retention pruning.
     nexus_hitl_retention_days: int = 90
     # Retention window (days) for pruning ephemeral local staging caches under `logs/`
-    # (`email_attachments`, `browser_media`, `pdf_work`, `pdf_outputs`, `media_audio`, `tts_audio`). Never touches `logs/uploads/` or DBs.
+    # (`email_attachments`, `browser_media`, `pdf_work`, `pdf_outputs`, `media_audio`, `tts_audio`, `gdrive_staging`).
+    # `logs/uploads/` is swept separately by read-only reference count against `chats.db` (leaving `chats.db` untouched).
     # Overridden in `.env` via `NEXUS_EPHEMERAL_CACHE_RETENTION_DAYS`; setting `<= 0` disables automatic pruning.
     nexus_ephemeral_cache_retention_days: int = 14
+    # Periodic background GC sweep interval (hours) inside FastAPI's lifespan worker (`src/nexus/core/cache_gc.py`).
+    # Runs ephemeral cache TTL pruning + read-only orphaned `logs/uploads/` GC for long-running server processes.
+    # Overridden in `.env` via `NEXUS_CACHE_GC_INTERVAL_HOURS`; setting `<= 0` disables the periodic timer (startup GC still runs).
+    nexus_cache_gc_interval_hours: int = 24
     # Two-layer private `Vault/.git` auto-sync (`src/nexus/core/vault_sync.py`):
     # - nexus_vault_autosync_enabled: Master switch for FastAPI's debounced HITL + periodic background sync worker.
     # - nexus_vault_autosync_debounce_seconds: Quiet-period delay batching rapid HITL approvals/rollbacks into one commit.

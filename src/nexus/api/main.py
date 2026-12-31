@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from nexus.api.routers import agents, browser, chat_branches, hitl, tools, tts, vault
 from nexus.api.security import HostValidationMiddleware, get_or_create_api_token, verify_api_token
-from nexus.core.cache_gc import prune_ephemeral_caches
+from nexus.core.cache_gc import run_maintenance_gc, start_cache_gc_worker, stop_cache_gc_worker
 from nexus.core.config import warn_if_langsmith_enabled
 from nexus.core.hitl_queue import prune_hitl_history
 from nexus.core.logger import logger
@@ -63,22 +63,32 @@ async def lifespan(app: FastAPI):
             )
     except Exception as exc:
         logger.warning(f"Failed to prune expired HITL history on startup: {exc}")
-    # Prune aged staging files from allowlisted `logs/` ephemeral caches (`email_attachments`, `browser_media`, `pdf_*`)
+    # Prune aged staging files from allowlisted `logs/` caches (including `gdrive_staging`) and orphaned `logs/uploads/`
+    # (opening `chats.db` and `hitl.db` strictly read-only so `chats.db` is never modified).
     try:
-        cache_stats = prune_ephemeral_caches()
+        gc_stats = run_maintenance_gc()
+        cache_stats = gc_stats["ephemeral_caches"]
         if cache_stats["deleted_files"] > 0 or cache_stats["deleted_dirs"] > 0:
             logger.info(
                 f"Pruned {cache_stats['deleted_files']} expired cache file(s) and "
                 f"{cache_stats['deleted_dirs']} empty dir(s) older than {cache_stats['retention_days']}d "
                 f"(freed {cache_stats['freed_human']})."
             )
+        upload_stats = gc_stats.get("orphaned_uploads") or {}
+        if upload_stats.get("deleted_files", 0) > 0:
+            logger.info(
+                f"Pruned {upload_stats['deleted_files']} orphaned upload file(s) "
+                f"(freed {upload_stats['freed_human']})."
+            )
     except Exception as exc:
-        logger.warning(f"Failed to prune ephemeral staging caches on startup: {exc}")
+        logger.warning(f"Failed to run startup maintenance GC: {exc}")
     await start_telegram_poller()
     await start_vault_sync_worker()
+    await start_cache_gc_worker()
     try:
         yield
     finally:
+        await stop_cache_gc_worker()
         await stop_vault_sync_worker()
         await stop_telegram_poller()
 
