@@ -4,6 +4,21 @@ All notable changes to the `silislick/` inventory, marketplace API, and review-p
 
 ---
 
+## [0.5.3] - 2027-01-01
+### Problem Diagnosed
+- **Lossy SP-API Projection & Blind Restock Trap:** `silislick_xray.py` previously ingested only `GET_RESTOCK_INVENTORY_RECOMMENDATIONS_REPORT` (`Recommended replenishment qty`, `Units Sold Last 30 Days`, `Price`, `Recommended ship date`, `Alert`), omitting health status, days of supply (DOS), 90-day velocity, excess stock, and Aged Inventory Surcharge (AIS) brackets available in `GET_FBA_INVENTORY_PLANNING_DATA`.
+- **Consequence (`SILISLICK-FBA-20261231-44U`):** A legacy `12-week` Seller Central Restock Frequency (plus hidden `Case pack = 30`, `Warehouse = 1,000`, `Cost = $13.549`) caused Amazon's Restock report to recommend `30` units on **Rainbow 5 Black** (`9Y-M81U-ERJM`), even though Planning Data flags it as **`Healthy` (`3` on-hand, `52` DOS, `$0.85/mo` AIS, `3/5` sold in `30d/90d`)**. Capping to Home Closet stock produced `11` units on the 44-unit pick sheet and silently capped `RBMB_BND6` (`11 -> 9`). Live Planning Data also revealed **Orange Sharpener** (`83-4VIC-67XM`) carries a `$0.02/mo` AIS (`0/0` sold in `30d/90d`) among `5` total AIS-charged SKUs (`$8.65/mo`).
+
+### Added
+- `silislick/silislick_xray.py`: Added `_parse_fba_planning_row()` and `_check_fba_restock_anomaly()` to fetch and persist all normalized health/DOS/aging/AIS/90d-velocity fields from the 100-column `GET_FBA_INVENTORY_PLANNING_DATA` SP-API report into `channel_listings.raw_meta_json["fba_planning"]` (separate `try/except` so transient throttling never drops Inventory Summaries or Restock data; `planning_rows_count`, `ais_skus_count`, `ais_monthly_usd_total`, and `fba_restock_anomalies` returned and printed under `[AMAZON]`).
+- `silislick/silislick_fba.py`: Added `evaluate_fba_restock_candidates()`, `suggest-manifest` CLI subcommand (`--db`, `--name`, `--max-healthy-dos`, `--max-cover-days`, `--include-kitted`, `--out`, `--json`), and `audit_manifest_items()` pre-flight risk checks enforcing deterministic exclusions (`BOM_ONLY_COMPONENT_SKUS`, `Excess`, active AIS, `Healthy >= 30` DOS, velocity inflation `> max(12, 2x ceiling)`, unbuilt Starter Sets, and open self-ship holdbacks).
+- `tests/test_silislick_ops.py` & `tests/test_silislick_fba.py`: Added offline mocked tests covering `GET_FBA_INVENTORY_PLANNING_DATA` ingestion/anomaly detection, `suggest-manifest` filtering, and fail-closed `create-plan --approve` gating (`33 passed`).
+
+### Changed
+- `silislick/silislick_fba.py`: Shared `_load_open_holdbacks()` and `_parse_raw_meta()` helpers across pick-sheet generation and manifest auditing. Wired `audit_manifest_items()` into `create-plan` so `HARD` risk flags fail-closed before calling `createInboundPlan` unless `--allow-risky` is explicitly passed; warnings persist in both dry-run and live receipt JSONs. Kept the printable 1-page Pick & Pack Sheet strictly 5 columns.
+
+---
+
 ## [0.5.2] - 2026-12-31
 ### Added
 - `silislick/silislick_fba.py`: Added dedicated gitignored `silislick/pick_sheets/` output directory (`PICK_SHEETS_DIR`, replacing misplaced reuse of `reviews/`), headless Chrome/Edge 1-page US Letter PDF rendering (`render_pick_sheet_pdf`), and allowlisted Gmail PDF delivery (`email_fba_pick_sheet_pdf`, defaulting to `silislickny@gmail.com`). `create-plan --approve` now auto-renders the 1-page `.pdf` and emails it to `silislickny@gmail.com` (`--no-pdf`, `--no-email`, `--email-to`), while `pick-sheet` supports `--email` / `--no-pdf` / `--email-to`.

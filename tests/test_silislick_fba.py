@@ -424,3 +424,146 @@ def test_create_plan_approve_auto_renders_pdf_and_emails_silislickny(
     rc2 = fba.main(["create-plan", "--manifest", str(manifest), "--db", str(tmp_path / "missing.db"), "--approve", "--no-email"])
     assert rc2 == 0
     assert emailed == []
+
+
+def _seed_planning_db(db_path: Path) -> None:
+    """Seed `silislick.db` with representative FBA planning states for manifest/guardrail tests."""
+    with ledger.connect_db(db_path) as conn:
+        ops_db.ensure_ops_schema(conn)
+        ledger.seed_products_and_physical_pools(conn, reset_stock=True)
+        rows = [
+            # Healthy + 51 DOS + $0.85/mo AIS + inflated rec=30 (MUST BLOCK)
+            ("9Y-M81U-ERJM", "R5-BLK", 3, 30, 3, {
+                "fba_planning": {
+                    "health_status": "Healthy", "min_inventory_level": 3, "days_of_supply": "51", "days_of_supply_num": 51,
+                    "units_shipped_t30": 3, "units_shipped_t90": 5, "estimated_ais_total_usd": 0.85,
+                    "estimated_excess_qty": 0, "recommended_ship_in_qty": 30, "recommended_action": "SendToFBA",
+                }
+            }),
+            # Healthy + 22 DOS + $0 AIS + rec=3 (MUST SHIP)
+            ("B5-RBZY-1XTA", "R5-GRN", 1, 3, 2, {
+                "fba_planning": {
+                    "health_status": "Healthy", "min_inventory_level": 1, "days_of_supply": "22", "days_of_supply_num": 22,
+                    "units_shipped_t30": 1, "units_shipped_t90": 2, "estimated_ais_total_usd": 0.0,
+                    "estimated_excess_qty": 0, "recommended_ship_in_qty": 3, "recommended_action": "SendToFBA",
+                }
+            }),
+            # Out of stock + rec=11 (MUST SHIP all 11; 8 sold/90d + min 7 must NOT get capped)
+            ("RBMB_BND6", "SS-BLK-BLK", 0, 11, 1, {
+                "fba_planning": {
+                    "health_status": "Out of stock", "min_inventory_level": 7, "days_of_supply": "0", "days_of_supply_num": 0,
+                    "units_shipped_t30": 1, "units_shipped_t90": 8, "estimated_ais_total_usd": 0.0,
+                    "estimated_excess_qty": 0, "recommended_ship_in_qty": 11, "recommended_action": "SendToFBA",
+                }
+            }),
+            # Out of stock + 0 prebuilt Starter Set (MUST SKIP_KITTING unless --include-kitted)
+            ("SS-FBLU-BLK", "SS-FBLU-BLK", 0, 4, 0, {
+                "fba_planning": {
+                    "health_status": "Out of stock", "min_inventory_level": 3, "days_of_supply": "0", "days_of_supply_num": 0,
+                    "units_shipped_t30": 0, "units_shipped_t90": 0, "estimated_ais_total_usd": 0.0,
+                    "estimated_excess_qty": 0, "recommended_ship_in_qty": 4, "recommended_action": "SendToFBA",
+                }
+            }),
+            # BOM-only standalone Black MagRack (MUST SKIP)
+            ("CV-B0MC-JB2U", "MR-BLK-1", 0, 2, 0, {
+                "fba_planning": {
+                    "health_status": "Out of stock", "min_inventory_level": 1, "days_of_supply": "0", "days_of_supply_num": 0,
+                    "units_shipped_t30": 0, "units_shipped_t90": 0, "estimated_ais_total_usd": 0.0,
+                    "estimated_excess_qty": 0, "recommended_ship_in_qty": 2, "recommended_action": "SendToFBA",
+                }
+            }),
+        ]
+        for msku, csku, fba_qty, rec_qty, s30, meta in rows:
+            conn.execute(
+                """
+                INSERT INTO channel_listings (
+                    platform, platform_sku, canonical_sku, listed_qty, wfs_or_fba_qty,
+                    recommended_restock_qty, sales_30d, status, published_status,
+                    snapshot_date, raw_meta_json
+                )
+                VALUES ('amazon_fba', ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', '2027-01-01', ?)
+                """,
+                (msku, csku, fba_qty, fba_qty, rec_qty, s30, "in_stock" if fba_qty > 0 else "out_of_stock", json.dumps(meta)),
+            )
+
+
+def test_suggest_manifest_blocks_healthy_ais_and_unbuilt_kits_while_keeping_low_dos(tmp_path: Path) -> None:
+    db_path = tmp_path / "plan.db"
+    out_manifest = tmp_path / "suggested.json"
+    _seed_planning_db(db_path)
+
+    rc = fba.main(["suggest-manifest", "--db", str(db_path), "--out", str(out_manifest)])
+    assert rc == 0
+    payload = json.loads(out_manifest.read_text(encoding="utf-8"))
+    assert payload["items"] == [
+        {"msku": "RBMB_BND6", "quantity": 11},
+        {"msku": "B5-RBZY-1XTA", "quantity": 3},
+    ]
+
+    res = fba.evaluate_fba_restock_candidates(db_path)
+    excl = {r["msku"]: r for r in res["excluded"]}
+    assert excl["9Y-M81U-ERJM"]["decision"] == "BLOCK"
+    assert "aged inventory surcharge" in excl["9Y-M81U-ERJM"]["reason"]
+    assert excl["SS-FBLU-BLK"]["decision"] == "SKIP_KITTING"
+    assert excl["CV-B0MC-JB2U"]["decision"] == "SKIP"
+    assert "BOM-only" in excl["CV-B0MC-JB2U"]["reason"]
+
+
+def test_create_plan_approve_blocks_hard_planning_risks_without_allow_risky(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_path = tmp_path / "plan.db"
+    _seed_planning_db(db_path)
+    manifest = tmp_path / "risky.json"
+    manifest.write_text(
+        json.dumps({"name": "RISKY-PLAN", "items": [{"msku": "9Y-M81U-ERJM", "quantity": 11}, {"msku": "RBMB_BND6", "quantity": 9}]}),
+        encoding="utf-8",
+    )
+    calls: list[tuple[str, str]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        calls.append((req.method, req.url.path))
+        if req.url.path == "/inbound/fba/2024-03-20/items/prepDetails":
+            return httpx.Response(200, json={"mskuPrepDetails": [
+                {"msku": "9Y-M81U-ERJM", "labelOwnerConstraint": "NONE_ONLY", "prepOwnerConstraint": "NONE_ONLY", "prepCategory": "NONE", "prepTypes": []},
+                {"msku": "RBMB_BND6", "labelOwnerConstraint": "NONE_ONLY", "prepOwnerConstraint": "NONE_ONLY", "prepCategory": "NONE", "prepTypes": []},
+            ]})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans" and req.method == "GET":
+            return httpx.Response(200, json={"inboundPlans": [{"inboundPlanId": "wf-old"}]})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-old":
+            return httpx.Response(200, json={"sourceAddress": {"name": "S", "addressLine1": "1 Private", "city": "Fort Lee", "stateOrProvinceCode": "NJ", "postalCode": "07024", "countryCode": "US", "phoneNumber": "555-0100", "email": "x@example.com"}})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans" and req.method == "POST":
+            return httpx.Response(200, json={"inboundPlanId": "wf-override", "operationId": "op-1"})
+        if req.url.path == "/inbound/fba/2024-03-20/operations/op-1":
+            return httpx.Response(200, json={"operationStatus": "SUCCESS"})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-override/packingOptions" and req.method == "POST":
+            return httpx.Response(200, json={"operationId": "op-1"})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-override/packingOptions" and req.method == "GET":
+            return httpx.Response(200, json={"packingOptions": [{"packingOptionId": "po-1", "status": "OFFERED", "packingGroups": ["pg-1"]}]})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-override/packingGroups/pg-1/items":
+            return httpx.Response(200, json={"items": [{"msku": "9Y-M81U-ERJM", "quantity": 11}, {"msku": "RBMB_BND6", "quantity": 9}]})
+        if req.url.path == "/inbound/fba/2024-03-20/inboundPlans/wf-override/items":
+            return httpx.Response(200, json={"items": [{"msku": "9Y-M81U-ERJM", "quantity": 11}, {"msku": "RBMB_BND6", "quantity": 9}]})
+        raise AssertionError(f"Unexpected call: {req.method} {req.url.path}")
+
+    monkeypatch.setattr(fba, "PLANS_DIR", tmp_path / "plans")
+    monkeypatch.setattr(fba, "PICK_SHEETS_DIR", tmp_path / "pick_sheets")
+    monkeypatch.setattr(fba.AmazonSPAPIClient, "from_env", classmethod(lambda cls, env_path=None: _make_sp_client(handler)))
+
+    # Dry-run succeeds and records both HARD (9Y-M81U-ERJM) and INFO (RBMB_BND6 9 < 11) warnings
+    rc_dry = fba.main(["create-plan", "--manifest", str(manifest), "--db", str(db_path), "--no-pdf"])
+    assert rc_dry == 0
+    dry_json = json.loads(next((tmp_path / "plans").glob("*_fba_plan_dry_run_*.json")).read_text(encoding="utf-8"))
+    codes = {w["code"] for w in dry_json["warnings"]}
+    assert {"aged_surcharge", "healthy_high_dos", "below_amazon_rec"}.issubset(codes)
+
+    # --approve without --allow-risky MUST block before hitting POST inboundPlans
+    with pytest.raises(PermissionError, match="--allow-risky"):
+        fba.main(["create-plan", "--manifest", str(manifest), "--db", str(db_path), "--no-pdf", "--approve"])
+    assert ("POST", "/inbound/fba/2024-03-20/inboundPlans") not in calls
+
+    # --approve --allow-risky explicitly overrides and proceeds
+    rc_ov = fba.main(["create-plan", "--manifest", str(manifest), "--db", str(db_path), "--no-pdf", "--no-email", "--approve", "--allow-risky"])
+    assert rc_ov == 0
+    assert ("POST", "/inbound/fba/2024-03-20/inboundPlans") in calls

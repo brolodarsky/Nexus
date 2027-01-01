@@ -749,6 +749,136 @@ def _upsert_channel_order(
     )
 
 
+# SP-API GET_FBA_INVENTORY_PLANNING_DATA Aged Inventory Surcharge (AIS) bracket column pairs.
+_FBA_AIS_USD_COLUMNS: tuple[str, ...] = (
+    "estimated-ais-181-210-days",
+    "estimated-ais-211-240-days",
+    "estimated-ais-241-270-days",
+    "estimated-ais-271-300-days",
+    "estimated-ais-301-330-days",
+    "estimated-ais-331-365-days",
+    "estimated-ais-366-455-days",
+    "estimated-ais-456-plus-days",
+)
+_FBA_AIS_QTY_COLUMNS: tuple[str, ...] = (
+    "quantity-to-be-charged-ais-181-210-days",
+    "quantity-to-be-charged-ais-211-240-days",
+    "quantity-to-be-charged-ais-241-270-days",
+    "quantity-to-be-charged-ais-271-300-days",
+    "quantity-to-be-charged-ais-301-330-days",
+    "quantity-to-be-charged-ais-331-365-days",
+    "quantity-to-be-charged-ais-366-455-days",
+    "quantity-to-be-charged-ais-456-plus-days",
+)
+
+
+def _parse_fba_planning_row(prow: dict[str, str]) -> dict[str, Any]:
+    """Normalize a 100-column `GET_FBA_INVENTORY_PLANNING_DATA` TSV row into typed health/DOS/AIS metrics.
+
+    Amazon reports `days-of-supply` as strings (e.g. `"51"`, `"365+"`, or `""`) and splits Aged Inventory
+    Surcharges (AIS) across 8 day-bracket columns; summing them here gives downstream guards one canonical view.
+    """
+    dos_raw = (prow.get("days-of-supply") or "").strip()
+    dos_num: int | None
+    if dos_raw.endswith("+") and dos_raw[:-1].isdigit():
+        # Clamp open-ended buckets like "365+" to their lower bound so numeric >= comparisons stay deterministic.
+        dos_num = int(dos_raw[:-1])
+    else:
+        try:
+            dos_num = int(float(dos_raw)) if dos_raw else None
+        except ValueError:
+            dos_num = None
+
+    ais_usd = round(sum(max(0.0, safe_float(prow.get(col))) for col in _FBA_AIS_USD_COLUMNS), 2)
+    # Clamp sentinel negative values (Amazon occasionally emits -1 for N/A) so totals never go negative.
+    ais_units = sum(max(0, safe_int(prow.get(col))) for col in _FBA_AIS_QTY_COLUMNS)
+    aged_271 = (
+        max(0, safe_int(prow.get("inv-age-271-to-365-days")))
+        + max(0, safe_int(prow.get("inv-age-366-to-455-days")))
+        + max(0, safe_int(prow.get("inv-age-456-plus-days")))
+    )
+    aged_181 = max(0, safe_int(prow.get("inv-age-181-to-270-days"))) + aged_271
+
+    return {
+        "health_status": (prow.get("fba-inventory-level-health-status") or "").strip(),
+        "min_inventory_level": max(0, safe_int(prow.get("fba-minimum-inventory-level"))),
+        "days_of_supply": dos_raw,
+        "days_of_supply_num": dos_num,
+        "total_days_of_supply": (prow.get("Total Days of Supply (including units from open shipments)") or "").strip(),
+        "historical_days_of_supply": max(0.0, safe_float(prow.get("historical-days-of-supply"))),
+        "short_term_historical_dos": max(0.0, safe_float(prow.get("Short term historical days of supply"))),
+        "long_term_historical_dos": max(0.0, safe_float(prow.get("Long term historical days of supply"))),
+        "low_inv_fee_exempt": (prow.get("Exempted from Low-Inventory-Level fee?") or "").strip(),
+        "low_inv_fee_applied": (prow.get("Low-Inventory-Level fee applied in current week?") or "").strip(),
+        "units_shipped_t7": max(0, safe_int(prow.get("units-shipped-t7"))),
+        "units_shipped_t30": max(0, safe_int(prow.get("units-shipped-t30"))),
+        "units_shipped_t60": max(0, safe_int(prow.get("units-shipped-t60"))),
+        "units_shipped_t90": max(0, safe_int(prow.get("units-shipped-t90"))),
+        "sales_shipped_30d": max(0.0, safe_float(prow.get("sales-shipped-last-30-days"))),
+        "sales_shipped_90d": max(0.0, safe_float(prow.get("sales-shipped-last-90-days"))),
+        "sell_through": safe_float(prow.get("sell-through")),
+        "estimated_excess_qty": max(0, safe_int(prow.get("estimated-excess-quantity"))),
+        "estimated_storage_cost_next_month": max(0.0, safe_float(prow.get("estimated-storage-cost-next-month"))),
+        "estimated_ais_total_usd": ais_usd,
+        "ais_charged_units": ais_units,
+        "aged_181_plus_units": aged_181,
+        "aged_271_plus_units": aged_271,
+        "recommended_ship_in_qty": max(0, safe_int(prow.get("Recommended ship-in quantity"))),
+        "recommended_ship_in_date": (prow.get("Recommended ship-in date") or "").strip(),
+        "projected_low_stock_date": (prow.get("Projected low stock date") or "").strip(),
+        "projected_low_stock_cause": (prow.get("Projected low stock - Root cause") or "").strip(),
+        "recommended_action": (prow.get("recommended-action") or "").strip(),
+        "recommended_removal_qty": max(0, safe_int(prow.get("recommended-removal-quantity"))),
+        "planning_alert": (prow.get("alert") or "").strip(),
+        "your_price": max(0.0, safe_float(prow.get("your-price"))),
+        "featured_offer_price": max(0.0, safe_float(prow.get("featuredoffer-price"))),
+        "sales_rank": max(0, safe_int(prow.get("sales-rank"))),
+    }
+
+
+def _check_fba_restock_anomaly(
+    msku: str,
+    canon_sku: str | None,
+    fulfillable: int,
+    rec_qty: int,
+    planning: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Return an anomaly record if Amazon recommends shipping into an unhealthy, aged, or slow-moving SKU."""
+    if rec_qty <= 0 or not planning:
+        return None
+    flags: list[str] = []
+    health = str(planning.get("health_status") or "")
+    dos_raw = str(planning.get("days_of_supply") or "")
+    dos_num = planning.get("days_of_supply_num")
+    ais_usd = float(planning.get("estimated_ais_total_usd") or 0.0)
+    excess_qty = int(planning.get("estimated_excess_qty") or 0)
+    t90 = int(planning.get("units_shipped_t90") or 0)
+
+    if health == "Excess" or excess_qty > 0:
+        flags.append("excess_inventory")
+    if ais_usd > 0:
+        flags.append(f"active_ais_${ais_usd:.2f}/mo")
+    if health == "Healthy" and (dos_num or 0) >= 30:
+        flags.append(f"healthy_{dos_raw}_dos")
+    if rec_qty > max(6, t90 * 2):
+        flags.append(f"rec_{rec_qty}_exceeds_2x_90d_sales_{t90}")
+
+    if not flags:
+        return None
+    return {
+        "msku": msku,
+        "canonical_sku": canon_sku,
+        "fba_qty": fulfillable,
+        "rec_qty": rec_qty,
+        "health_status": health,
+        "days_of_supply": dos_raw,
+        "ais_usd": ais_usd,
+        "units_shipped_t30": int(planning.get("units_shipped_t30") or 0),
+        "units_shipped_t90": t90,
+        "reasons": flags,
+    }
+
+
 def pull_amazon_xray(
     conn: sqlite3.Connection,
     env_path: Path,
@@ -758,12 +888,17 @@ def pull_amazon_xray(
     orders_created_after: str = "2026-12-01T00:00:00Z",
     include_fba_summaries: bool = True,
 ) -> dict[str, Any]:
-    """Execute read-only Amazon SP-API pull (FBA inventory summaries + restock report + non-PII orders)."""
+    """Execute read-only Amazon SP-API pull (FBA inventory summaries + restock + planning reports + non-PII orders)."""
     fba_count = 0
     fba_total_units = 0
     restock_recommended_skus = 0
     restock_recommended_units = 0
     restock_report_note = ""
+    planning_rows_count = 0
+    planning_report_note = ""
+    ais_skus_count = 0
+    ais_monthly_usd_total = 0.0
+    fba_restock_anomalies: list[dict[str, Any]] = []
     open_mfn_orders: list[dict[str, Any]] = []
     item_calls = 0
 
@@ -789,6 +924,40 @@ def pull_amazon_xray(
                 # Keep inventory summaries & order polling healthy if Reports API throttles transiently
                 restock_report_note = str(exc)
 
+            # Separate try/except so a transient throttle on Planning never drops Restock or Inventory Summaries.
+            planning_by_sku: dict[str, dict[str, str]] = {}
+            try:
+                plan_rows = ac.fetch_report_rows(
+                    "GET_FBA_INVENTORY_PLANNING_DATA",
+                    max_age_hours=12.0,
+                )
+                for row in plan_rows:
+                    psku = (row.get("sku") or "").strip()
+                    if not psku or psku.startswith("amzn.gr."):
+                        continue
+                    planning_by_sku[psku] = row
+                planning_rows_count = len(planning_by_sku)
+            except ChannelAPIError as exc:
+                planning_report_note = str(exc)
+
+            def _record_planning_metrics(
+                msku: str,
+                canon_sku: str | None,
+                fulfillable: int,
+                eff_rec_qty: int | None,
+                planning: dict[str, Any] | None,
+            ) -> None:
+                nonlocal ais_skus_count, ais_monthly_usd_total
+                if not planning:
+                    return
+                ais_val = float(planning.get("estimated_ais_total_usd") or 0.0)
+                if ais_val > 0:
+                    ais_skus_count += 1
+                    ais_monthly_usd_total = round(ais_monthly_usd_total + ais_val, 2)
+                anomaly = _check_fba_restock_anomaly(msku, canon_sku, fulfillable, eff_rec_qty or 0, planning)
+                if anomaly:
+                    fba_restock_anomalies.append(anomaly)
+
             seen_mskus: set[str] = set()
             summaries = ac.list_fba_inventory_summaries()
             for s in summaries:
@@ -797,19 +966,35 @@ def pull_amazon_xray(
                     continue
                 seen_mskus.add(msku)
                 rrow = restock_by_sku.get(msku) or {}
-                asin = (s.get("asin") or rrow.get("ASIN") or "").strip()
-                fnsku = (s.get("fnSku") or rrow.get("FNSKU") or "").strip()
+                prow = planning_by_sku.get(msku) or {}
+                planning = _parse_fba_planning_row(prow) if prow else None
+                asin = (s.get("asin") or rrow.get("ASIN") or prow.get("asin") or "").strip()
+                fnsku = (s.get("fnSku") or rrow.get("FNSKU") or prow.get("fnsku") or "").strip()
                 details = s.get("inventoryDetails") or {}
                 fulfillable = safe_int(details.get("fulfillableQuantity"))
-                rec_qty = safe_int(rrow.get("Recommended replenishment qty")) if rrow else None
-                sales_30d = safe_int(rrow.get("Units Sold Last 30 Days")) if rrow else None
+                rec_qty: int | None = safe_int(rrow.get("Recommended replenishment qty")) if rrow else None
+                if (rec_qty is None or rec_qty == 0) and planning and planning["recommended_ship_in_qty"] > 0:
+                    rec_qty = planning["recommended_ship_in_qty"]
+                sales_30d: int | None = safe_int(rrow.get("Units Sold Last 30 Days")) if rrow else None
+                if sales_30d is None and planning:
+                    sales_30d = planning["units_shipped_t30"]
                 price_usd = safe_float(rrow.get("Price")) if rrow else 0.0
+                if price_usd <= 0 and planning:
+                    price_usd = planning["your_price"] or planning["featured_offer_price"]
                 req_x00 = (1 if fnsku.startswith("X00") else 0) if fnsku else None
                 canon_sku, mult = resolve_canonical_sku(conn, platform_sku=msku, upc_lookup=upc_lookup)
                 raw_meta: dict[str, Any] = {"asin": asin, "fnsku": fnsku, "inventoryDetails": details}
                 if rrow:
                     raw_meta["recommended_ship_date"] = rrow.get("Recommended ship date") or ""
                     raw_meta["restock_alert"] = rrow.get("Alert") or ""
+                    raw_meta["restock_days_of_supply"] = rrow.get("Days of Supply at Amazon Fulfillment Network") or ""
+                    raw_meta["restock_total_days_of_supply"] = (
+                        rrow.get("Total Days of Supply (including units from open shipments)") or ""
+                    )
+                    raw_meta["restock_recommended_action"] = rrow.get("Recommended action") or ""
+                if planning:
+                    raw_meta["fba_planning"] = planning
+                _record_planning_metrics(msku, canon_sku, fulfillable, rec_qty, planning)
                 _upsert_live_listing(
                     conn,
                     platform="amazon_fba",
@@ -817,7 +1002,7 @@ def pull_amazon_xray(
                     canonical_sku=canon_sku,
                     units_per_offer=mult,
                     upc_ean="",
-                    title=(s.get("productName") or rrow.get("Product Name") or "").strip(),
+                    title=(s.get("productName") or rrow.get("Product Name") or prow.get("product-name") or "").strip(),
                     external_id=asin,
                     external_variant_id=fnsku,
                     inventory_item_id=fnsku,
@@ -845,10 +1030,34 @@ def pull_amazon_xray(
             for msku, rrow in restock_by_sku.items():
                 if msku in seen_mskus:
                     continue
-                asin = (rrow.get("ASIN") or "").strip()
-                fnsku = (rrow.get("FNSKU") or "").strip()
+                seen_mskus.add(msku)
+                prow = planning_by_sku.get(msku) or {}
+                planning = _parse_fba_planning_row(prow) if prow else None
+                asin = (rrow.get("ASIN") or prow.get("asin") or "").strip()
+                fnsku = (rrow.get("FNSKU") or prow.get("fnsku") or "").strip()
                 fulfillable = safe_int(rrow.get("Available"))
+                rec_qty = safe_int(rrow.get("Recommended replenishment qty"))
+                if rec_qty == 0 and planning and planning["recommended_ship_in_qty"] > 0:
+                    rec_qty = planning["recommended_ship_in_qty"]
+                price_usd = safe_float(rrow.get("Price"))
+                if price_usd <= 0 and planning:
+                    price_usd = planning["your_price"] or planning["featured_offer_price"]
                 canon_sku, mult = resolve_canonical_sku(conn, platform_sku=msku, upc_lookup=upc_lookup)
+                raw_meta = {
+                    "asin": asin,
+                    "fnsku": fnsku,
+                    "restock_only": True,
+                    "recommended_ship_date": rrow.get("Recommended ship date") or "",
+                    "restock_alert": rrow.get("Alert") or "",
+                    "restock_days_of_supply": rrow.get("Days of Supply at Amazon Fulfillment Network") or "",
+                    "restock_total_days_of_supply": (
+                        rrow.get("Total Days of Supply (including units from open shipments)") or ""
+                    ),
+                    "restock_recommended_action": rrow.get("Recommended action") or "",
+                }
+                if planning:
+                    raw_meta["fba_planning"] = planning
+                _record_planning_metrics(msku, canon_sku, fulfillable, rec_qty, planning)
                 _upsert_live_listing(
                     conn,
                     platform="amazon_fba",
@@ -856,25 +1065,69 @@ def pull_amazon_xray(
                     canonical_sku=canon_sku,
                     units_per_offer=mult,
                     upc_ean="",
-                    title=(rrow.get("Product Name") or "").strip(),
+                    title=(rrow.get("Product Name") or prow.get("product-name") or "").strip(),
                     external_id=asin,
                     external_variant_id=fnsku,
                     inventory_item_id=fnsku,
                     fulfillment_mode="FBA",
                     listed_qty=fulfillable,
                     wfs_or_fba_qty=fulfillable,
-                    price_usd=safe_float(rrow.get("Price")),
+                    price_usd=price_usd,
                     compare_at_price_usd=0.0,
                     status="in_stock" if fulfillable > 0 else "out_of_stock",
                     published_status="ACTIVE",
                     inventory_policy="FBA",
                     snapshot_date=snapshot_date,
-                    raw_meta={"asin": asin, "fnsku": fnsku, "restock_only": True, "recommended_ship_date": rrow.get("Recommended ship date") or ""},
+                    raw_meta=raw_meta,
                     asin=asin,
                     fnsku=fnsku,
                     requires_x00_sticker=(1 if fnsku.startswith("X00") else 0) if fnsku else None,
-                    recommended_restock_qty=safe_int(rrow.get("Recommended replenishment qty")),
+                    recommended_restock_qty=rec_qty,
                     sales_30d=safe_int(rrow.get("Units Sold Last 30 Days")),
+                    preserve_price_if_zero=True,
+                )
+                fba_count += 1
+                fba_total_units += fulfillable
+
+            # Also ingest any SKU present solely in Planning Data so health/AIS data is never dropped silently.
+            for msku, prow in planning_by_sku.items():
+                if msku in seen_mskus:
+                    continue
+                seen_mskus.add(msku)
+                planning = _parse_fba_planning_row(prow)
+                asin = (prow.get("asin") or "").strip()
+                fnsku = (prow.get("fnsku") or "").strip()
+                fulfillable = max(0, safe_int(prow.get("available")))
+                rec_qty = planning["recommended_ship_in_qty"]
+                price_usd = planning["your_price"] or planning["featured_offer_price"]
+                canon_sku, mult = resolve_canonical_sku(conn, platform_sku=msku, upc_lookup=upc_lookup)
+                _record_planning_metrics(msku, canon_sku, fulfillable, rec_qty, planning)
+                _upsert_live_listing(
+                    conn,
+                    platform="amazon_fba",
+                    platform_sku=msku,
+                    canonical_sku=canon_sku,
+                    units_per_offer=mult,
+                    upc_ean="",
+                    title=(prow.get("product-name") or "").strip(),
+                    external_id=asin,
+                    external_variant_id=fnsku,
+                    inventory_item_id=fnsku,
+                    fulfillment_mode="FBA",
+                    listed_qty=fulfillable,
+                    wfs_or_fba_qty=fulfillable,
+                    price_usd=price_usd,
+                    compare_at_price_usd=0.0,
+                    status="in_stock" if fulfillable > 0 else "out_of_stock",
+                    published_status="ACTIVE",
+                    inventory_policy="FBA",
+                    snapshot_date=snapshot_date,
+                    raw_meta={"asin": asin, "fnsku": fnsku, "planning_only": True, "fba_planning": planning},
+                    asin=asin,
+                    fnsku=fnsku,
+                    requires_x00_sticker=(1 if fnsku.startswith("X00") else 0) if fnsku else None,
+                    recommended_restock_qty=rec_qty,
+                    sales_30d=planning["units_shipped_t30"],
                     preserve_price_if_zero=True,
                 )
                 fba_count += 1
@@ -947,6 +1200,11 @@ def pull_amazon_xray(
         "restock_recommended_skus": restock_recommended_skus,
         "restock_recommended_units": restock_recommended_units,
         "restock_report_note": restock_report_note,
+        "planning_rows_count": planning_rows_count,
+        "planning_report_note": planning_report_note,
+        "ais_skus_count": ais_skus_count,
+        "ais_monthly_usd_total": ais_monthly_usd_total,
+        "fba_restock_anomalies": fba_restock_anomalies,
         "orders_count": len(orders),
         "order_item_calls": item_calls,
         "open_mfn_orders": open_mfn_orders,
@@ -1560,8 +1818,19 @@ def print_xray_report(report: dict[str, Any]) -> None:
     if amz:
         print(
             f"\n[AMAZON]  FBA Summaries={amz['fba_summaries_count']} (Fulfillable={amz['fba_total_fulfillable']}) | "
+            f"Planning Rows={amz.get('planning_rows_count', 0)} | AIS SKUs={amz.get('ais_skus_count', 0)} "
+            f"(${amz.get('ais_monthly_usd_total', 0.0):.2f}/mo) | "
             f"Dec Orders={amz['orders_count']} (Item API calls={amz['order_item_calls']}) | Open MFN={len(amz['open_mfn_orders'])}"
         )
+        anomalies = amz.get("fba_restock_anomalies") or []
+        if anomalies:
+            print(f"  *** FBA RESTOCK ANOMALIES ({len(anomalies)} flagged) ***")
+            for an in anomalies:
+                print(
+                    f"    - {an['msku']} ({an.get('canonical_sku')}): fba={an['fba_qty']} rec={an['rec_qty']} | "
+                    f"health={an['health_status'] or '?'} dos={an['days_of_supply'] or '?'} ais=${an['ais_usd']:.2f}/mo | "
+                    f"30d/90d={an['units_shipped_t30']}/{an['units_shipped_t90']} | flags={','.join(an['reasons'])}"
+                )
 
     sp = report.get("shopify")
     if sp:

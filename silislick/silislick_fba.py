@@ -42,6 +42,7 @@ from ops_db import (  # noqa: E402
     DEFAULT_DB_PATH,
     SELF_FULFILLED_MODES,
     build_upc_lookup,
+    compute_allocation_snapshot,
     ensure_ops_schema,
     resolve_canonical_sku,
 )
@@ -79,6 +80,58 @@ def _write_json(path: Path, data: dict[str, Any]) -> Path:
     return path
 
 
+def _load_open_holdbacks(
+    conn: Any,
+    upc_lookup: dict[str, tuple[str, int]],
+) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """Sum units reserved by open unshipped self-fulfilled orders per canonical SKU."""
+    holdbacks: dict[str, int] = {}
+    holdback_sources: dict[str, list[str]] = {}
+    mode_ph = ",".join("?" for _ in SELF_FULFILLED_MODES)
+    stat_ph = ",".join("?" for _ in _OPEN_ORDER_STATUSES)
+    open_rows = conn.execute(
+        f"""
+        SELECT platform, items_json
+        FROM channel_orders
+        WHERE fulfillment_mode IN ({mode_ph})
+          AND lower(status) IN ({stat_ph})
+        """,
+        (*sorted(SELF_FULFILLED_MODES), *_OPEN_ORDER_STATUSES),
+    ).fetchall()
+    for row in open_rows:
+        plat_label = str(row["platform"] or "").title()
+        try:
+            items = json.loads(row["items_json"] or "[]")
+        except json.JSONDecodeError:
+            continue
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            qty = safe_int(it.get("qty"))
+            if qty <= 0:
+                continue
+            osku = str(it.get("sku") or "").strip()
+            csku, mult = resolve_canonical_sku(conn, platform_sku=osku, upc_lookup=upc_lookup)
+            if not csku:
+                continue
+            holdbacks[csku] = holdbacks.get(csku, 0) + qty * max(1, mult)
+            srcs = holdback_sources.setdefault(csku, [])
+            if plat_label and plat_label not in srcs:
+                srcs.append(plat_label)
+    return holdbacks, holdback_sources
+
+
+def _parse_raw_meta(raw: str | None) -> dict[str, Any]:
+    """Safely parse `channel_listings.raw_meta_json`, returning `{}` on missing or corrupt JSON."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
 def _load_catalog_and_holdbacks(
     db_path: Path,
     mskus: list[str],
@@ -88,9 +141,6 @@ def _load_catalog_and_holdbacks(
         return {}, {}, {}
 
     catalog: dict[str, dict[str, Any]] = {}
-    holdbacks: dict[str, int] = {}
-    holdback_sources: dict[str, list[str]] = {}
-
     with ledger.connect_db(db_path) as conn:
         ensure_ops_schema(conn)
         upc_lookup = build_upc_lookup(conn)
@@ -131,40 +181,298 @@ def _load_catalog_and_holdbacks(
                 "asin": (xw["asin"] if xw else (prod["asin"] if prod else "")) or "",
             }
 
-        # Check open unshipped self-fulfilled orders so we warn Dad to leave those units on the shelf
-        mode_ph = ",".join("?" for _ in SELF_FULFILLED_MODES)
-        stat_ph = ",".join("?" for _ in _OPEN_ORDER_STATUSES)
-        open_rows = conn.execute(
-            f"""
-            SELECT platform, items_json
-            FROM channel_orders
-            WHERE fulfillment_mode IN ({mode_ph})
-              AND lower(status) IN ({stat_ph})
-            """,
-            (*sorted(SELF_FULFILLED_MODES), *_OPEN_ORDER_STATUSES),
-        ).fetchall()
-        for row in open_rows:
-            plat_label = str(row["platform"] or "").title()
-            try:
-                items = json.loads(row["items_json"] or "[]")
-            except json.JSONDecodeError:
-                continue
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                qty = safe_int(it.get("qty"))
-                if qty <= 0:
-                    continue
-                osku = str(it.get("sku") or "").strip()
-                csku, mult = resolve_canonical_sku(conn, platform_sku=osku, upc_lookup=upc_lookup)
-                if not csku:
-                    continue
-                holdbacks[csku] = holdbacks.get(csku, 0) + qty * max(1, mult)
-                srcs = holdback_sources.setdefault(csku, [])
-                if plat_label and plat_label not in srcs:
-                    srcs.append(plat_label)
+        holdbacks, holdback_sources = _load_open_holdbacks(conn, upc_lookup)
 
     return catalog, holdbacks, holdback_sources
+
+
+def evaluate_fba_restock_candidates(
+    db_path: Path,
+    *,
+    max_healthy_dos: int = 30,
+    max_cover_days: int = 90,
+    include_kitted: bool = False,
+) -> dict[str, Any]:
+    """Evaluate `amazon_fba` listings in `silislick.db` using `fba_planning` health/DOS/AIS/velocity guards.
+
+    Separates safe, ready-to-pick restock candidates from blocked/skipped SKUs (BOM-only components,
+    excess stock, active Aged Inventory Surcharges, Healthy listings >= `max_healthy_dos`, or unbuilt kits).
+    """
+    if not db_path.exists():
+        raise FileNotFoundError(f"Database not found: {db_path}")
+
+    recommended: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+
+    with ledger.connect_db(db_path) as conn:
+        ensure_ops_schema(conn)
+        upc_lookup = build_upc_lookup(conn)
+        alloc = compute_allocation_snapshot(conn)
+        holdbacks, holdback_sources = _load_open_holdbacks(conn, upc_lookup)
+        rows = conn.execute(
+            """
+            SELECT
+                cl.platform_sku,
+                cl.canonical_sku AS listing_canon,
+                cl.wfs_or_fba_qty,
+                cl.recommended_restock_qty,
+                cl.sales_30d,
+                cl.raw_meta_json,
+                cw.canonical_sku AS xwalk_canon,
+                cw.fnsku,
+                cw.requires_x00_sticker,
+                p.product_name,
+                p.is_kitted_bundle
+            FROM channel_listings cl
+            LEFT JOIN sku_crosswalk cw ON cw.platform = cl.platform AND cw.platform_sku = cl.platform_sku
+            LEFT JOIN products p ON p.canonical_sku = COALESCE(NULLIF(cl.canonical_sku, ''), cw.canonical_sku)
+            WHERE cl.platform = 'amazon_fba'
+            ORDER BY cl.recommended_restock_qty DESC, cl.platform_sku ASC
+            """
+        ).fetchall()
+
+        for row in rows:
+            msku = str(row["platform_sku"] or "").strip()
+            if not msku or msku.startswith("amzn.gr."):
+                continue
+            meta = _parse_raw_meta(row["raw_meta_json"])
+            planning = meta.get("fba_planning") if isinstance(meta.get("fba_planning"), dict) else {}
+            health = str(planning.get("health_status") or "")
+            rec_action = str(planning.get("recommended_action") or meta.get("restock_recommended_action") or "")
+            amz_rec = max(
+                safe_int(row["recommended_restock_qty"]),
+                safe_int(planning.get("recommended_ship_in_qty")),
+            )
+            is_candidate = amz_rec > 0 or (health in ("Out of stock", "Low stock") and rec_action == "SendToFBA")
+            if not is_candidate:
+                continue
+
+            canon_sku = str(row["listing_canon"] or row["xwalk_canon"] or "").strip()
+            if not canon_sku:
+                canon_sku, _ = resolve_canonical_sku(conn, platform_sku=msku, upc_lookup=upc_lookup)
+            a_info = alloc.get(canon_sku) or {} if canon_sku else {}
+            prod_name = str(row["product_name"] or a_info.get("product_name") or msku)
+            is_kitted = bool(row["is_kitted_bundle"] or a_info.get("is_kitted"))
+            fba_qty = max(0, safe_int(row["wfs_or_fba_qty"]))
+            dos_raw = str(planning.get("days_of_supply") or meta.get("restock_days_of_supply") or "")
+            dos_num = planning.get("days_of_supply_num")
+            if dos_num is None and dos_raw:
+                dos_num = int(dos_raw[:-1]) if (dos_raw.endswith("+") and dos_raw[:-1].isdigit()) else (
+                    int(float(dos_raw)) if dos_raw.replace(".", "", 1).isdigit() else None
+                )
+            ais_usd = round(max(0.0, safe_float(planning.get("estimated_ais_total_usd"))), 2)
+            excess_qty = max(0, safe_int(planning.get("estimated_excess_qty")))
+            min_level = max(0, safe_int(planning.get("min_inventory_level")))
+            t30 = max(0, safe_int(planning.get("units_shipped_t30") if planning else row["sales_30d"]))
+            t90 = max(0, safe_int(planning.get("units_shipped_t90")))
+            owned_clean = int(a_info.get("owned_clean", 0))
+            prebuilt_owned = int(a_info.get("prebuilt_owned", owned_clean))
+            buildable_owned = int(a_info.get("buildable_owned", 0))
+            eff_owned = int(a_info.get("effective_owned_avail", owned_clean))
+            holdback_qty = int(holdbacks.get(canon_sku, 0)) if canon_sku else 0
+            holdback_src = "/".join(holdback_sources.get(canon_sku, [])) if holdback_qty > 0 else ""
+
+            base_entry: dict[str, Any] = {
+                "msku": msku,
+                "canonical_sku": canon_sku,
+                "product_name": prod_name,
+                "health_status": health,
+                "fba_qty": fba_qty,
+                "days_of_supply": dos_raw,
+                "ais_usd": ais_usd,
+                "units_shipped_t30": t30,
+                "units_shipped_t90": t90,
+                "amazon_rec_qty": amz_rec,
+                "owned_clean": owned_clean,
+                "prebuilt_owned": prebuilt_owned,
+                "buildable_owned": buildable_owned,
+                "holdback_qty": holdback_qty,
+                "holdback_sources": holdback_src,
+                "requires_x00_sticker": bool(row["requires_x00_sticker"]),
+                "fnsku": str(row["fnsku"] or ""),
+                "suggested_qty": 0,
+                "decision": "",
+                "reason": "",
+            }
+
+            # Deterministic exclusion order: BOM policy -> excess -> active AIS -> Healthy high DOS -> local stock.
+            if canon_sku in ledger.BOM_ONLY_COMPONENT_SKUS:
+                base_entry["decision"] = "SKIP"
+                base_entry["reason"] = "BOM-only component reserved for Starter Sets"
+                excluded.append(base_entry)
+                continue
+            if health == "Excess" or excess_qty > 0:
+                base_entry["decision"] = "BLOCK"
+                base_entry["reason"] = f"Excess FBA stock ({fba_qty} on-hand, {excess_qty} excess)"
+                excluded.append(base_entry)
+                continue
+            if ais_usd > 0:
+                base_entry["decision"] = "BLOCK"
+                base_entry["reason"] = f"Accruing ${ais_usd:.2f}/mo aged inventory surcharge ({dos_raw or '?'} DOS)"
+                excluded.append(base_entry)
+                continue
+            if health == "Healthy" and dos_num is not None and dos_num >= max_healthy_dos:
+                base_entry["decision"] = "BLOCK"
+                base_entry["reason"] = f"Already Healthy ({fba_qty} on-hand, {dos_raw} DOS >= {max_healthy_dos}d)"
+                excluded.append(base_entry)
+                continue
+
+            prebuilt_avail = max(0, prebuilt_owned - holdback_qty)
+            if is_kitted and prebuilt_avail == 0:
+                if not include_kitted:
+                    base_entry["decision"] = "SKIP_KITTING"
+                    base_entry["reason"] = (
+                        f"0 pre-built boxes (buildable={buildable_owned}; pass --include-kitted to assemble)"
+                    )
+                    excluded.append(base_entry)
+                    continue
+                avail_stock = max(0, eff_owned - holdback_qty)
+            else:
+                avail_stock = prebuilt_avail if is_kitted else max(0, owned_clean - holdback_qty)
+
+            if avail_stock <= 0:
+                base_entry["decision"] = "SKIP_OOS"
+                base_entry["reason"] = "0 owned_local stock available after holdbacks"
+                excluded.append(base_entry)
+                continue
+
+            # Velocity sanity cap only triggers on extreme frequency inflation (> max(12, 2x ceiling)),
+            # preserving normal low-volume recommendations like RBMB_BND6 (11 units on 8 sold/90d + min 7).
+            target_qty = amz_rec if amz_rec > 0 else max(1, min_level - fba_qty)
+            notes: list[str] = []
+            if planning and (t30 > 0 or t90 > 0):
+                vel_90d = max(t30 * 3, t90)
+                velocity_ceiling = max(min_level, round(vel_90d * (max_cover_days / 90.0)), 3)
+                if target_qty > max(12, velocity_ceiling * 2):
+                    notes.append(f"capped from inflated Amazon rec {target_qty}->{velocity_ceiling} ({max_cover_days}d cover)")
+                    target_qty = velocity_ceiling
+
+            suggested_qty = min(target_qty, avail_stock)
+            if suggested_qty < target_qty:
+                notes.append(f"capped to available local stock ({avail_stock})")
+            if holdback_qty > 0:
+                notes.append(f"holds back {holdback_qty} for open {holdback_src or 'self-ship'} order")
+
+            base_entry["suggested_qty"] = suggested_qty
+            base_entry["decision"] = "SHIP"
+            base_entry["reason"] = "; ".join(notes) if notes else "clean restock"
+            recommended.append(base_entry)
+
+    recommended.sort(key=lambda r: (-r["suggested_qty"], r["msku"]))
+    return {
+        "recommended": recommended,
+        "excluded": excluded,
+        "total_skus": len(recommended),
+        "total_units": sum(r["suggested_qty"] for r in recommended),
+    }
+
+
+def audit_manifest_items(
+    db_path: Path,
+    items: list[dict[str, Any]],
+    *,
+    max_healthy_dos: int = 30,
+) -> list[dict[str, Any]]:
+    """Run pre-flight restock risk checks against `silislick.db` before creating an FBA plan.
+
+    Returns `[]` when `db_path` does not exist so stateless/mocked CLI runs still work cleanly.
+    `HARD` warnings fail-closed on `create-plan --approve` unless `--allow-risky` is explicitly passed.
+    """
+    if not db_path.exists():
+        return []
+
+    warnings: list[dict[str, Any]] = []
+    with ledger.connect_db(db_path) as conn:
+        ensure_ops_schema(conn)
+        upc_lookup = build_upc_lookup(conn)
+        alloc = compute_allocation_snapshot(conn)
+        holdbacks, _ = _load_open_holdbacks(conn, upc_lookup)
+        listings = {
+            r["platform_sku"]: r
+            for r in conn.execute(
+                """
+                SELECT platform_sku, canonical_sku, wfs_or_fba_qty, recommended_restock_qty, raw_meta_json
+                FROM channel_listings
+                WHERE platform = 'amazon_fba'
+                """
+            ).fetchall()
+        }
+
+        for it in items:
+            msku = str(it.get("msku") or "").strip()
+            qty = safe_int(it.get("quantity"))
+            if not msku or qty <= 0:
+                continue
+            row = listings.get(msku)
+            canon_sku = str(row["canonical_sku"] or "").strip() if row else ""
+            if not canon_sku:
+                canon_sku, _ = resolve_canonical_sku(conn, platform_sku=msku, upc_lookup=upc_lookup)
+            a_info = alloc.get(canon_sku) or {} if canon_sku else {}
+            holdback_qty = int(holdbacks.get(canon_sku, 0)) if canon_sku else 0
+            meta = _parse_raw_meta(row["raw_meta_json"]) if row else {}
+            planning = meta.get("fba_planning") if isinstance(meta.get("fba_planning"), dict) else {}
+
+            if canon_sku in ledger.BOM_ONLY_COMPONENT_SKUS:
+                warnings.append({
+                    "msku": msku, "severity": "HARD", "code": "bom_only",
+                    "message": f"{msku}: BOM-only component ({canon_sku}) reserved strictly for Starter Sets.",
+                })
+
+            if a_info:
+                eff_avail = max(0, int(a_info.get("effective_owned_avail", 0)) - holdback_qty)
+                prebuilt_avail = max(0, int(a_info.get("prebuilt_owned", 0)) - holdback_qty)
+                if qty > eff_avail:
+                    warnings.append({
+                        "msku": msku, "severity": "HARD", "code": "insufficient_stock",
+                        "message": f"{msku}: manifest qty {qty} exceeds available owned_local stock ({eff_avail} after {holdback_qty} holdback).",
+                    })
+                elif a_info.get("is_kitted") and qty > prebuilt_avail:
+                    warnings.append({
+                        "msku": msku, "severity": "INFO", "code": "requires_manual_kitting",
+                        "message": f"{msku}: manifest qty {qty} exceeds pre-built Starter Sets ({prebuilt_avail}); requires manual BOM kitting.",
+                    })
+
+            amz_rec = max(
+                safe_int(row["recommended_restock_qty"]) if row else 0,
+                safe_int(planning.get("recommended_ship_in_qty")),
+            )
+            if amz_rec > 0 and qty < amz_rec:
+                warnings.append({
+                    "msku": msku, "severity": "INFO", "code": "below_amazon_rec",
+                    "message": f"{msku}: manifest qty {qty} is below Amazon recommended {amz_rec}.",
+                })
+
+            if planning:
+                health = str(planning.get("health_status") or "")
+                dos_raw = str(planning.get("days_of_supply") or "")
+                dos_num = planning.get("days_of_supply_num")
+                ais_usd = float(planning.get("estimated_ais_total_usd") or 0.0)
+                excess_qty = int(planning.get("estimated_excess_qty") or 0)
+                t30 = int(planning.get("units_shipped_t30") or 0)
+                t90 = int(planning.get("units_shipped_t90") or 0)
+
+                if health == "Excess" or excess_qty > 0:
+                    warnings.append({
+                        "msku": msku, "severity": "HARD", "code": "excess_inventory",
+                        "message": f"{msku}: FBA status is Excess ({excess_qty} excess units).",
+                    })
+                if ais_usd > 0:
+                    warnings.append({
+                        "msku": msku, "severity": "HARD", "code": "aged_surcharge",
+                        "message": f"{msku}: accruing ${ais_usd:.2f}/mo aged inventory surcharge ({dos_raw or '?'} DOS).",
+                    })
+                if health == "Healthy" and dos_num is not None and dos_num >= max_healthy_dos:
+                    warnings.append({
+                        "msku": msku, "severity": "HARD", "code": "healthy_high_dos",
+                        "message": f"{msku}: already Healthy with {dos_raw} days of supply (>= {max_healthy_dos}d threshold).",
+                    })
+                if (t90 > 0 or t30 > 0) and qty > max(12, max(t30 * 3, t90) * 2):
+                    warnings.append({
+                        "msku": msku, "severity": "HARD", "code": "velocity_inflation",
+                        "message": f"{msku}: manifest qty {qty} exceeds 2x 90d demand (30d={t30}, 90d={t90}).",
+                    })
+
+    return warnings
 
 
 def _extract_prep_types(item: dict[str, Any], prep_details_map: dict[str, Any]) -> list[str]:
@@ -1030,8 +1338,72 @@ def cmd_prep_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_suggest_manifest(args: argparse.Namespace) -> int:
+    result = evaluate_fba_restock_candidates(
+        args.db,
+        max_healthy_dos=args.max_healthy_dos,
+        max_cover_days=args.max_cover_days,
+        include_kitted=args.include_kitted,
+    )
+    date_tag = dt.date.today().strftime("%Y%m%d")
+    manifest_name = args.name or f"SILISLICK-FBA-{date_tag}-{result['total_units']}U"
+    manifest_payload = {
+        "name": manifest_name,
+        "items": [{"msku": r["msku"], "quantity": r["suggested_qty"]} for r in result["recommended"]],
+    }
+    if args.out:
+        _write_json(args.out, manifest_payload)
+
+    if args.json:
+        print(json.dumps({**result, "manifest": manifest_payload}, indent=2))
+        return 0
+
+    print(f"=== FBA SUGGESTED MANIFEST: {manifest_name} ({result['total_skus']} SKUs / {result['total_units']} Units) ===")
+    if result["recommended"]:
+        print("\nRECOMMENDED TO SHIP:")
+        print(f"  {'Product':34} | {'MSKU':14} | {'Health':12} | {'FBA(DOS)':9} | {'AIS':6} | {'30/90':6} | {'Rec':3} | {'Sug':3} | {'Own':5} | Note")
+        print("  " + "-" * 124)
+        for r in result["recommended"]:
+            fba_dos = f"{r['fba_qty']}({r['days_of_supply'] or '-'})"
+            print(
+                f"  {r['product_name'][:34]:34} | {r['msku']:14} | {(r['health_status'] or '-')[:12]:12} | "
+                f"{fba_dos:9} | ${r['ais_usd']:4.2f} | {r['units_shipped_t30']:2d}/{r['units_shipped_t90']:<3d} | "
+                f"{r['amazon_rec_qty']:3d} | {r['suggested_qty']:3d} | {r['owned_clean']:5d} | {r['reason']}"
+            )
+    else:
+        print("\nNo clean SKUs recommended to ship.")
+
+    if result["excluded"]:
+        print("\nBLOCKED / SKIPPED:")
+        for r in result["excluded"]:
+            fba_dos = f"{r['fba_qty']}({r['days_of_supply'] or '-'})"
+            print(
+                f"  [{r['decision']:12}] {r['product_name'][:32]:32} | {r['msku']:14} | "
+                f"FBA={fba_dos:9} | AIS=${r['ais_usd']:.2f} | 30/90={r['units_shipped_t30']}/{r['units_shipped_t90']} | "
+                f"Rec={r['amazon_rec_qty']:2d} | {r['reason']}"
+            )
+    if args.out:
+        print(f"\nWrote manifest JSON: {args.out}")
+    return 0
+
+
 def cmd_create_plan(args: argparse.Namespace) -> int:
     name, raw_items = _load_manifest(args.manifest)
+    warnings = audit_manifest_items(args.db, raw_items)
+    hard_warnings = [w for w in warnings if w["severity"] == "HARD"]
+    if warnings:
+        print(f"=== PRE-FLIGHT MANIFEST AUDIT ({len(hard_warnings)} HARD, {len(warnings) - len(hard_warnings)} INFO) ===")
+        for w in warnings:
+            print(f"  [{w['severity']:4}] {w['message']}")
+
+    # Fail-closed before any Amazon write so aged/Healthy/oversized SKUs never slip through unnoticed.
+    if args.approve and hard_warnings and not args.allow_risky:
+        summary = "; ".join(w["message"] for w in hard_warnings)
+        raise PermissionError(
+            f"Blocked live FBA plan creation by {len(hard_warnings)} HARD risk check(s): {summary}. "
+            "Run `suggest-manifest` to fix the manifest, or re-run with --allow-risky if intentional."
+        )
+
     with AmazonSPAPIClient.from_env(args.env) as ac:
         items, owners_map = _resolve_plan_items(ac, raw_items)
         origin_preview = _redact_address(ac.discover_source_address(args.env))
@@ -1046,6 +1418,7 @@ def cmd_create_plan(args: argparse.Namespace) -> int:
                 "total_units": total_units,
                 "items": items,
                 "prep_details": owners_map,
+                "warnings": warnings,
             }
             out_path = _write_json(PLANS_DIR / f"{_utc_stamp()}_fba_plan_dry_run_{_safe_slug(name)}.json", preview)
             sheet_path = generate_fba_pick_sheet(preview, db_path=args.db)
@@ -1086,6 +1459,7 @@ def cmd_create_plan(args: argparse.Namespace) -> int:
             "total_units": sum(safe_int(i.get("quantity")) for i in plan_items),
             "items": plan_items,
             "packingOptions": packing_opts,
+            "warnings": warnings,
         }
         out_path = _write_json(PLANS_DIR / f"fba_active_{_safe_slug(plan_id)}.json", receipt)
         sheet_path = generate_fba_pick_sheet(receipt, db_path=args.db)
@@ -1435,12 +1809,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_pr.add_argument("--manifest", type=Path, default=None)
     p_pr.add_argument("--mskus", default="")
 
+    p_sm = sub.add_parser("suggest-manifest", help="Generate a health/DOS/AIS-guarded FBA manifest from silislick.db")
+    p_sm.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to silislick.db")
+    p_sm.add_argument("--name", default="", help="Optional manifest name override")
+    p_sm.add_argument("--max-healthy-dos", type=int, default=30, help="Block Healthy SKUs at/above this days-of-supply")
+    p_sm.add_argument("--max-cover-days", type=int, default=90, help="Target days of cover for velocity inflation cap")
+    p_sm.add_argument("--include-kitted", action="store_true", help="Include 0-prebuilt Starter Sets that need manual kitting")
+    p_sm.add_argument("--out", type=Path, default=None, help="Optional output manifest JSON path")
+    p_sm.add_argument("--json", action="store_true")
+
     p_cr = sub.add_parser("create-plan", help="Create Inbound Plan + generate pick sheet PDF & email (HITL --approve)")
     p_cr.add_argument("--manifest", type=Path, required=True)
     p_cr.add_argument("--db", type=Path, default=DEFAULT_DB_PATH, help="Path to silislick.db")
     p_cr.add_argument("--no-pdf", action="store_true", help="Skip headless Chrome PDF rendering")
     p_cr.add_argument("--no-email", action="store_true", help="Skip automatic PDF email delivery on --approve")
     p_cr.add_argument("--email-to", default="", help=f"Allowlisted recipient override (default: {DEFAULT_PICK_SHEET_EMAIL})")
+    p_cr.add_argument("--allow-risky", action="store_true", help="Override HARD pre-flight planning risk checks")
     p_cr.add_argument("--approve", action="store_true")
 
     p_ps = sub.add_parser("pick-sheet", help="Render standardized large-print 5-column HTML/PDF Pick & Pack Sheet")
@@ -1482,6 +1866,7 @@ def main(argv: list[str] | None = None) -> int:
     dispatch = {
         "status": cmd_status,
         "prep-check": cmd_prep_check,
+        "suggest-manifest": cmd_suggest_manifest,
         "create-plan": cmd_create_plan,
         "pick-sheet": cmd_pick_sheet,
         "pack-boxes": cmd_pack_boxes,

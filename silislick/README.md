@@ -32,10 +32,10 @@ Automated, human-approved inventory, pricing, order-polling, and storefront heal
 | `clients/shippo.py` | Official GoShippo REST client (`2018-02-08`) returning non-PII shipping label/tracking summaries. |
 | `clients/temu.py` | Ready-to-plug Temu Partner Platform Open API client (US router, uppercase MD5 signing, `bg.order.list.v2.get`). |
 | `clients/tiktok.py` | Ready-to-plug TikTok Shop US Open API (`202309`) client (HMAC-SHA256 signing, `orders/search`). |
-| `silislick_xray.py` | Strictly read-only multi-channel live audit (including live SP-API Restock Recommendations report enrichment) updating `silislick.db` and `silislick/logs/latest_xray.json`. |
+| `silislick_xray.py` | Strictly read-only multi-channel live audit (including live SP-API Restock Recommendations + 100-column `GET_FBA_INVENTORY_PLANNING_DATA` health/DOS/AIS enrichment and restock anomaly detection) updating `silislick.db` and `silislick/logs/latest_xray.json`. |
 | `silislick_ops.py` | Headless read-only order poller, automatic daily X-Ray & Monday weekly backup runner, idempotent `owned_local` deduction trigger, Telegram alert router, and Windows Task Scheduler manager (`SiliSlick-OpsPoller`). |
 | `silislick_sync.py` | HITL `--dry-run` $\rightarrow$ `--apply --approve` $\rightarrow$ `--rollback` mutation engine (enforcing `BOM_ONLY_COMPONENT_SKUS = {"MR-BLK-1"}` so standalone black MagRacks stay capped at `0`). |
-| `silislick_fba.py` | End-to-end Amazon FBA Inbound `v2024-03-20` (Send to Amazon) CLI (`status`, `prep-check`, `create-plan`, `pick-sheet`, `pack-boxes`, `quote-carrier`, `confirm-and-buy`, `cancel-plan`) with `--approve` & `--max-cost` gates. Auto-emits standardized 1-page large-print 5-column HTML/PDF Pick & Pack Sheets into `silislick/pick_sheets/` and auto-emails the PDF to `silislickny@gmail.com` on `--approve` (`--email` on `pick-sheet`). |
+| `silislick_fba.py` | End-to-end Amazon FBA Inbound `v2024-03-20` (Send to Amazon) CLI (`status`, `prep-check`, `suggest-manifest`, `create-plan`, `pick-sheet`, `pack-boxes`, `quote-carrier`, `confirm-and-buy`, `cancel-plan`) with planning-risk pre-flight checks (`--allow-risky` override), `--approve` & `--max-cost` gates, standardized 1-page 5-column HTML/PDF Pick & Pack Sheets in `silislick/pick_sheets/`, and auto-email to `silislickny@gmail.com` on `--approve`. |
 | `silislick_wfs.py` | End-to-end Walmart WFS inbound CLI (`status`, `preview`, `create-shipment`, `box-label`, `quote`, `buy-label`). |
 | `silislick_review.py` | Generates Print-to-PDF HTML+CSS and Markdown review packets in `silislick/reviews/` from live X-Ray + staged plans. |
 | `plans/`, `backups/`, `reviews/`, `pick_sheets/`, `labels/`, `logs/` | Runtime artifacts, review packets, HTML/PDF pick sheets, and downloaded PDF labels (all gitignored). |
@@ -88,10 +88,13 @@ Uses SP-API Fulfillment Inbound `v2024-03-20` (Send to Amazon) and v0 label down
 .venv\Scripts\python.exe silislick\silislick_fba.py status
 .venv\Scripts\python.exe silislick\silislick_fba.py status --plan-id <PLAN_ID>
 
+# 1b. Generate a health/DOS/AIS-guarded FBA manifest from silislick.db (read-only)
+.venv\Scripts\python.exe silislick\silislick_fba.py suggest-manifest --out silislick\plans\fba_manifest.json
+
 # 2. Check live Amazon labelOwner/prepOwner rules before packing (read-only)
 .venv\Scripts\python.exe silislick\silislick_fba.py prep-check --manifest silislick\plans\fba_manifest.json
 
-# 3. Create inbound plan + generate packing groups, 1-page HTML/PDF Pick Sheet in `silislick/pick_sheets/`, and email PDF to `silislickny@gmail.com` on `--approve`
+# 3. Create inbound plan + generate pick sheet PDF & email to `silislickny@gmail.com` on `--approve` (blocks HARD planning risks unless `--allow-risky`)
 .venv\Scripts\python.exe silislick\silislick_fba.py create-plan --manifest silislick\plans\fba_manifest.json
 .venv\Scripts\python.exe silislick\silislick_fba.py create-plan --manifest silislick\plans\fba_manifest.json --approve
 

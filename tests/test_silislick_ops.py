@@ -564,6 +564,24 @@ class _FakeAmazonClient:
         return [{"sellerSku": "RBMB_BND6", "asin": "B07YNYF3NR", "fnSku": "B07YNYF3NR", "productName": "SS Black+Black", "inventoryDetails": {"fulfillableQuantity": 0}}]
 
     def fetch_report_rows(self, report_type: str, **kwargs):
+        if report_type == "GET_FBA_INVENTORY_PLANNING_DATA":
+            return [
+                {
+                    "sku": "RBMB_BND6",
+                    "asin": "B07YNYF3NR",
+                    "fnsku": "B07YNYF3NR",
+                    "product-name": "SS Black+Black",
+                    "available": "0",
+                    "fba-inventory-level-health-status": "Out of stock",
+                    "fba-minimum-inventory-level": "7",
+                    "days-of-supply": "0",
+                    "units-shipped-t30": "1",
+                    "units-shipped-t90": "8",
+                    "estimated-ais-331-365-days": "0.00",
+                    "Recommended ship-in quantity": "11",
+                    "recommended-action": "SendToFBA",
+                }
+            ]
         return [{"Merchant SKU": "RBMB_BND6", "ASIN": "B07YNYF3NR", "FNSKU": "B07YNYF3NR", "Price": "18.00", "Units Sold Last 30 Days": "1", "Recommended replenishment qty": "11", "Available": "0"}]
 
     def list_orders(self, *args, **kwargs):
@@ -851,3 +869,103 @@ def test_log_transfer_moves_stock_from_owned_local_and_excludes_in_transit(tmp_p
             to_pool="walmart_wfs_inbound",
             source_ref="6458364WFB",
         )
+
+
+class _FakePlanningAmazonClient(_FakeAmazonClient):
+    """Amazon client returning Healthy+AIS (9Y-M81U-ERJM), Healthy low-DOS (B5-RBZY-1XTA), and OOS (RBMB_BND6)."""
+
+    def list_fba_inventory_summaries(self):
+        return [
+            {"sellerSku": "9Y-M81U-ERJM", "asin": "B07TZ9JCCG", "fnSku": "B07TZ9JCCG", "productName": "Rainbow 5 Black", "inventoryDetails": {"fulfillableQuantity": 3}},
+            {"sellerSku": "B5-RBZY-1XTA", "asin": "B00PTRJZBE", "fnSku": "X000P1KLS1", "productName": "Rainbow 5 Green", "inventoryDetails": {"fulfillableQuantity": 1}},
+            {"sellerSku": "RBMB_BND6", "asin": "B07YNYF3NR", "fnSku": "B07YNYF3NR", "productName": "SS Black+Black", "inventoryDetails": {"fulfillableQuantity": 0}},
+        ]
+
+    def fetch_report_rows(self, report_type: str, **kwargs):
+        if report_type == "GET_RESTOCK_INVENTORY_RECOMMENDATIONS_REPORT":
+            return [
+                {"Merchant SKU": "9Y-M81U-ERJM", "ASIN": "B07TZ9JCCG", "FNSKU": "B07TZ9JCCG", "Price": "16.00", "Units Sold Last 30 Days": "3", "Recommended replenishment qty": "30", "Available": "3", "Days of Supply at Amazon Fulfillment Network": "119", "Alert": ""},
+                {"Merchant SKU": "B5-RBZY-1XTA", "ASIN": "B00PTRJZBE", "FNSKU": "X000P1KLS1", "Price": "24.80", "Units Sold Last 30 Days": "2", "Recommended replenishment qty": "3", "Available": "1", "Days of Supply at Amazon Fulfillment Network": "35", "Alert": ""},
+                {"Merchant SKU": "RBMB_BND6", "ASIN": "B07YNYF3NR", "FNSKU": "B07YNYF3NR", "Price": "18.00", "Units Sold Last 30 Days": "1", "Recommended replenishment qty": "11", "Available": "0", "Alert": "out_of_stock"},
+            ]
+        if report_type == "GET_FBA_INVENTORY_PLANNING_DATA":
+            return [
+                {
+                    "sku": "9Y-M81U-ERJM",
+                    "asin": "B07TZ9JCCG",
+                    "fnsku": "B07TZ9JCCG",
+                    "available": "3",
+                    "fba-inventory-level-health-status": "Healthy",
+                    "fba-minimum-inventory-level": "3",
+                    "days-of-supply": "51",
+                    "units-shipped-t30": "3",
+                    "units-shipped-t90": "5",
+                    "inv-age-271-to-365-days": "3",
+                    "inv-age-331-to-365-days": "3",
+                    "quantity-to-be-charged-ais-331-365-days": "3",
+                    "estimated-ais-331-365-days": "0.85",
+                    "estimated-storage-cost-next-month": "0.82",
+                    "Recommended ship-in quantity": "30",
+                    "recommended-action": "SendToFBA",
+                },
+                {
+                    "sku": "B5-RBZY-1XTA",
+                    "asin": "B00PTRJZBE",
+                    "fnsku": "X000P1KLS1",
+                    "available": "1",
+                    "fba-inventory-level-health-status": "Healthy",
+                    "fba-minimum-inventory-level": "1",
+                    "days-of-supply": "22",
+                    "units-shipped-t30": "1",
+                    "units-shipped-t90": "2",
+                    "estimated-ais-331-365-days": "0.00",
+                    "Recommended ship-in quantity": "3",
+                    "recommended-action": "SendToFBA",
+                },
+                {
+                    "sku": "RBMB_BND6",
+                    "asin": "B07YNYF3NR",
+                    "fnsku": "B07YNYF3NR",
+                    "available": "0",
+                    "pending-removal-quantity": "-1",
+                    "fba-inventory-level-health-status": "Out of stock",
+                    "fba-minimum-inventory-level": "7",
+                    "days-of-supply": "0",
+                    "units-shipped-t30": "1",
+                    "units-shipped-t90": "8",
+                    "estimated-ais-331-365-days": "0.00",
+                    "Recommended ship-in quantity": "11",
+                    "recommended-action": "SendToFBA",
+                },
+            ]
+        return []
+
+
+def test_amazon_xray_ingests_fba_planning_and_flags_ais_dos_anomalies(tmp_path: Path):
+    db_path = _seed_temp_db(tmp_path)
+    env_path = _write_dummy_env(tmp_path)
+
+    with patch.object(silislick_xray.AmazonSPAPIClient, "from_env", return_value=_FakePlanningAmazonClient()):
+        report = silislick_xray.run_xray(db_path, env_path, channel="amazon", json_out=tmp_path / "xray_amz.json")
+
+    amz = report["amazon"]
+    assert amz["planning_rows_count"] == 3
+    assert amz["ais_skus_count"] == 1
+    assert amz["ais_monthly_usd_total"] == 0.85
+    # Only 9Y-M81U-ERJM should trigger anomalies; B5-RBZY-1XTA (22 DOS, $0 AIS) and RBMB_BND6 (OOS) stay clean
+    assert [a["msku"] for a in amz["fba_restock_anomalies"]] == ["9Y-M81U-ERJM"]
+    flags = amz["fba_restock_anomalies"][0]["reasons"]
+    assert "active_ais_$0.85/mo" in flags
+    assert "healthy_51_dos" in flags
+    assert "rec_30_exceeds_2x_90d_sales_5" in flags
+
+    with silislick_ledger.connect_db(db_path) as conn:
+        row = conn.execute(
+            "SELECT raw_meta_json FROM channel_listings WHERE platform = 'amazon_fba' AND platform_sku = '9Y-M81U-ERJM'"
+        ).fetchone()
+    planning = json.loads(row["raw_meta_json"])["fba_planning"]
+    assert planning["health_status"] == "Healthy"
+    assert planning["days_of_supply_num"] == 51
+    assert planning["estimated_ais_total_usd"] == 0.85
+    assert planning["units_shipped_t90"] == 5
+    assert planning["aged_271_plus_units"] == 3
