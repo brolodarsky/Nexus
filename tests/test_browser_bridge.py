@@ -698,7 +698,7 @@ def test_read_tabs_v14_validation_media_staging_and_cache_delta(tmp_path, monkey
     """Verify v1.4.3 `navigate_url`/`scroll_direction` validation, `save_media` disk staging, and cache state deltas."""
     import base64
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.6"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.7"
 
     # Local parameter validation rejects unsafe navigate_url, invalid scroll_direction, and out-of-range scroll_passes
     bad_nav = browser_bridge.read_tabs(tab_ids=[1], navigate_url="javascript:alert(1)")
@@ -1960,7 +1960,7 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import shared
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.6"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.7"
 
     # 1. PDF staging writes `.pdf` under BROWSER_MEDIA_DIR and rejects oversized blobs
     media_root = tmp_path / "browser_media"
@@ -2061,24 +2061,24 @@ def test_v17_pdf_staging_embedded_docs_and_submit_search_forwarding(tmp_path, mo
 
 
 def test_v180_version_sync_and_hydration_outcome_compat() -> None:
-    """Verify v1.9.6 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
+    """Verify v1.9.7 version alignment across Python, manifest.json, and background.js plus popup/hydration formatting."""
     import re
     from pathlib import Path
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.6"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.7"
     ext_dir = Path(browser_bridge.EXTENSION_DIR)
     manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["version"] == "1.9.6"
+    assert manifest["version"] == "1.9.7"
     bg_src = (ext_dir / "background.js").read_text(encoding="utf-8")
     m_ver = re.search(r'const\s+BRIDGE_VERSION\s*=\s*"([^"]+)"', bg_src)
-    assert m_ver is not None and m_ver.group(1) == "1.9.6"
+    assert m_ver is not None and m_ver.group(1) == "1.9.7"
 
     # Formatter must tolerate optional `hydration_outcome` metadata cleanly without drift banners
     sample = {
         "ok": True,
-        "bridge_version": "1.9.6",
+        "bridge_version": "1.9.7",
         "data": {
-            "bridge_version": "1.9.6",
+            "bridge_version": "1.9.7",
             "requested_count": 1,
             "succeeded_count": 1,
             "tabs": [
@@ -2228,7 +2228,7 @@ def test_v190_allowlisted_file_upload_and_allow_save_plumbing(tmp_path, monkeypa
     from nexus.api.security import verify_api_token
     from nexus.shared_tools import browser_audit
 
-    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.6"
+    assert browser_bridge.EXPECTED_BRIDGE_VERSION == "1.9.7"
 
     # Point PROJECT_ROOT and Path.home() to isolated temp dirs for safe allowlist testing
     fake_root = tmp_path / "proj"

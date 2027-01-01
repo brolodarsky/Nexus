@@ -1229,7 +1229,7 @@ runCloseTabsTests()
       }
     }
     const swConsts = vm.runInContext("({ BRIDGE_VERSION, MAX_CLOSE_TABS })", swContext);
-    if (swConsts.BRIDGE_VERSION !== "1.9.6" || BRIDGE_VERSION !== "1.9.6" || swConsts.MAX_CLOSE_TABS !== 20) {
+    if (swConsts.BRIDGE_VERSION !== "1.9.7" || BRIDGE_VERSION !== "1.9.7" || swConsts.MAX_CLOSE_TABS !== 20) {
       throw new Error(`Test 21 unexpected BRIDGE_VERSION/MAX_CLOSE_TABS: ${JSON.stringify(swConsts)}`);
     }
 
@@ -3841,9 +3841,9 @@ runCloseTabsTests()
 
     // ── Test 35: Browser Bridge v1.9.0 — Hidden file inputs, DataTransfer attachment, two-tier allowSave & LinkedIn SDUI ──
     {
-      // 35a. Extension version bumped to 1.9.6
-      if (BRIDGE_VERSION !== "1.9.6") {
-        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.6', got '${BRIDGE_VERSION}'`);
+      // 35a. Extension version bumped to 1.9.7
+      if (BRIDGE_VERSION !== "1.9.7") {
+        throw new Error(`Test 35a expected BRIDGE_VERSION '1.9.7', got '${BRIDGE_VERSION}'`);
       }
 
       // 35b. Hidden <input type="file"> inside visible wrapper is stamped; hidden wrapper stays excluded
@@ -5348,6 +5348,97 @@ runCloseTabsTests()
         if (origMouse41 === undefined) delete global.MouseEvent;
         else global.MouseEvent = origMouse41;
         global.window.getComputedStyle = origGcs41;
+      }
+    }
+
+    // ── Test 42: v1.9.7 Read-only report/export submits without allowSave, save-gated Upload file, and safety blocks ──
+    {
+      const origDoc42 = global.document;
+      try {
+        const r42 = new MockNode("html");
+        const b42 = r42.appendChild(new MockNode("body"));
+        const scForm = b42.appendChild(new MockNode("form", { method: "post" }));
+        const katGen = scForm.appendChild(new MockNode("kat-button", { label: "Generate report" }));
+        const katGenSr = katGen.attachShadow({ mode: "open" });
+        const genInput = katGenSr.appendChild(
+          new MockNode("input", { type: "submit", class: "submit-button", value: "Generate report" })
+        );
+        scForm.appendChild(new MockNode("input", { type: "file", accept: ".txt" }));
+        const uploadInput = scForm.appendChild(
+          new MockNode("input", { type: "submit", value: "Upload file" })
+        );
+        const apiKeyBtn = scForm.appendChild(
+          new MockNode("button", { type: "submit" }, "Generate API Key")
+        );
+        const sendRepBtn = scForm.appendChild(
+          new MockNode("button", { type: "submit" }, "Send Report")
+        );
+        const pwForm = b42.appendChild(new MockNode("form", { method: "post" }));
+        pwForm.appendChild(new MockNode("input", { type: "password", name: "pw" }));
+        const pwRepInput = pwForm.appendChild(
+          new MockNode("input", { type: "submit", value: "Generate report" })
+        );
+        global.document = attachDocumentHelpers(r42, "Inventory product settings", b42);
+        global.window.location.href = "https://sellercentral.amazon.com/restockinventory/reports?reportTypeId=2691";
+
+        // 42a. allowSave=false: Generate report IS stamped cleanly and clickable; Upload file & unsafe submits stay blocked
+        const outFalse = evalFunc(15000, true, null, null, false);
+        const genRef = genInput.getAttribute("data-nexus-ref");
+        if (
+          !genRef ||
+          !outFalse.markdown.includes(`[Button: Generate report, ref=${genRef}]`) ||
+          outFalse.markdown.includes("Generate report (save-gated)")
+        ) {
+          throw new Error(`Test 42a expected clean Generate report ref with allowSave=false, got: ${outFalse.markdown}`);
+        }
+        if (uploadInput.getAttribute("data-nexus-ref") !== null || !outFalse.markdown.includes("[Button: Upload file]")) {
+          throw new Error(`Test 42a Upload file must NOT get a ref when allowSave=false: ${outFalse.markdown}`);
+        }
+        const genClickFalse = evalClick(genRef, false);
+        if (genClickFalse.status !== "clicked") {
+          throw new Error(`Test 42a expected Generate report click 'clicked', got ${JSON.stringify(genClickFalse)}`);
+        }
+        uploadInput.setAttribute("data-nexus-ref", "f0_upload_forced");
+        const upClickFalse = evalClick("f0_upload_forced", false);
+        if (upClickFalse.status !== "blocked") {
+          throw new Error(`Test 42a expected forced Upload file click 'blocked' when allowSave=false, got ${JSON.stringify(upClickFalse)}`);
+        }
+
+        // 42b. allowSave=true: Upload file IS stamped `(save-gated)` and clickable; Generate report stays clean
+        const outTrue = evalFunc(15000, true, null, null, true);
+        const genRefTrue = genInput.getAttribute("data-nexus-ref");
+        const upRefTrue = uploadInput.getAttribute("data-nexus-ref");
+        if (
+          !upRefTrue ||
+          !outTrue.markdown.includes(`[Button: Upload file (save-gated), ref=${upRefTrue}]`) ||
+          !outTrue.markdown.includes(`[Button: Generate report, ref=${genRefTrue}]`)
+        ) {
+          throw new Error(`Test 42b expected Upload file (save-gated) & clean Generate report refs, got: ${outTrue.markdown}`);
+        }
+        const upClickTrue = evalClick(upRefTrue, true);
+        if (upClickTrue.status !== "clicked") {
+          throw new Error(`Test 42b expected Upload file click 'clicked' when allowSave=true, got ${JSON.stringify(upClickTrue)}`);
+        }
+
+        // 42c. Unsafe labels ("Generate API Key", "Send Report") and password-form reports stay blocked in BOTH modes
+        for (const [label, node, forcedRef] of [
+          ["Generate API Key", apiKeyBtn, "f0_apikey_forced"],
+          ["Send Report", sendRepBtn, "f0_sendrep_forced"],
+          ["password-form Generate report", pwRepInput, "f0_pwrep_forced"],
+        ]) {
+          if (node.getAttribute("data-nexus-ref") !== null) {
+            throw new Error(`Test 42c ${label} must NOT receive a ref even with allowSave=true`);
+          }
+          node.setAttribute("data-nexus-ref", forcedRef);
+          for (const allowFlag of [false, true]) {
+            const res = evalClick(forcedRef, allowFlag);
+            if (res.status !== "blocked") {
+              throw new Error(`Test 42c ${label} must stay blocked (allowSave=${allowFlag}), got ${JSON.stringify(res)}`);
+            }
+          }
+        }
+      } finally {
+        global.document = origDoc42;
       }
     }
 

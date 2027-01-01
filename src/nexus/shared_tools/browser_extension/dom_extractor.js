@@ -256,8 +256,15 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     /\b(send|publish|unpublish|republish|relist|re-list|appeal|pay|payment|payout|withdraw|withdrawal|book appointment|apply|apply now|complete application|submit application|place order|checkout|purchase|buy now|delete|remove|trash|unsubscribe|sign out|log out|sign in|log in)\b|continue\s+with\s+(?:google|apple|github|microsoft|linkedin|facebook|sso|email|passkey)/i;
   const HARD_BLOCKED_ATTR_RE =
     /(?:^|[-_\s])(?:send|publish|relist|appeal|delete|remove|payment|pay|checkout|apply|logout|signout)[-_](?:btn|button)(?:$|[-_\s])/i;
-  const GATED_SAVE_CLICK_RE = /\b(save|update|done|confirm|continue|next)\b/i;
-  const GATED_SAVE_ATTR_RE = /(?:^|[-_\s])(?:save|continue|next)[-_](?:btn|button)(?:$|[-_\s])/i;
+  const GATED_SAVE_CLICK_RE =
+    /\b(save|update|done|confirm|continue|next|upload(?:\s+file)?|generate\s+report|request\s+report|export|download)\b/i;
+  const GATED_SAVE_ATTR_RE =
+    /(?:^|[-_\s])(?:save|continue|next|upload|export|download)[-_](?:btn|button)(?:$|[-_\s])/i;
+  // Read-only report/export submit controls (e.g. Seller Central `<kat-button label="Generate report">`) stay usable
+  // even when `allowSave === false` because they only generate downloadable files; word boundaries handle duplicated
+  // shadow-host + inner `<input>` labels ("Generate report Generate report") while rejecting "Generate API Key" or "Send Report".
+  const READ_ONLY_REPORT_SUBMIT_RE =
+    /\b(?:(?:generate|request|prepare|create|run)\s+report(?:\s+file)?|(?:download|export)\s+(?:report|csv|tsv|txt|xlsx?|pdf|json|file|data))\b/i;
   // Scoped array/card item cleanup (`allowRemoveItem=true` internal-only flag): never permits account/profile/repo/inbox/message deletion.
   const GATED_REMOVE_ITEM_RE = /\b(remove|delete|trash)\b/i;
   const GATED_REMOVE_ATTR_RE =
@@ -490,6 +497,65 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     return true;
   };
 
+  // Returns true for read-only report/export submit controls (usable without `allowSave`), provided no hard-blocked
+  // outbound/financial/destructive cue matches and any owning `<form>` holds zero password or payment/SSN inputs.
+  const isSafeReadOnlyReportSubmit = (el, precomputedBundles = null) => {
+    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+    if (el.hasAttribute && el.hasAttribute("data-e2e-send-text-button")) return false;
+    const { attrBundle, labelBundle } = precomputedBundles || collectClickBundles(el);
+    if (attrBundle.includes("send-button") || attrBundle.includes("send_button")) return false;
+    if (HARD_BLOCKED_ATTR_RE.test(attrBundle) || (labelBundle && HARD_BLOCKED_CLICK_RE.test(labelBundle))) {
+      return false;
+    }
+    // Check standalone Download/Export against primary label so stray surrounding text cannot satisfy exact match
+    const primaryLabel = (
+      (typeof el.value === "string" ? el.value : (el.getAttribute && el.getAttribute("value"))) ||
+      el.textContent ||
+      (el.getAttribute && el.getAttribute("aria-label")) ||
+      resolveShadowHostLabel(el) ||
+      ""
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+    const matchesReport =
+      Boolean(labelBundle && READ_ONLY_REPORT_SUBMIT_RE.test(labelBundle)) ||
+      /^(?:download|export)$/i.test(primaryLabel);
+    if (!matchesReport) return false;
+    const formEl = resolveOwnerForm(el);
+    if (formEl) {
+      const formControls = querySelectorAllDeep("input, textarea, select", formEl);
+      for (const ctrl of formControls) {
+        const cTag = (ctrl.tagName || "").toUpperCase();
+        const cType = ((ctrl.getAttribute && ctrl.getAttribute("type")) || ctrl.type || "").trim().toLowerCase();
+        if (cTag === "INPUT" && cType === "password") return false;
+        const sensitiveHostParts = [];
+        let sensHost = getShadowHost(ctrl);
+        while (sensHost && isSingleControlShadowHost(sensHost)) {
+          sensitiveHostParts.push(
+            sensHost.getAttribute && sensHost.getAttribute("autocomplete"),
+            sensHost.getAttribute && sensHost.getAttribute("name"),
+            sensHost.id,
+            sensHost.getAttribute && sensHost.getAttribute("label"),
+            sensHost.getAttribute && sensHost.getAttribute("aria-label")
+          );
+          sensHost = getShadowHost(sensHost);
+        }
+        const ctrlHaystack = [
+          ctrl.getAttribute && ctrl.getAttribute("autocomplete"),
+          ctrl.getAttribute && ctrl.getAttribute("name"),
+          ctrl.id,
+          ctrl.getAttribute && ctrl.getAttribute("aria-label"),
+          ctrl.getAttribute && ctrl.getAttribute("placeholder"),
+          ...sensitiveHostParts,
+        ]
+          .filter(Boolean)
+          .join(" ");
+        if (ctrlHaystack && SENSITIVE_FORM_FIELD_RE.test(ctrlHaystack)) return false;
+      }
+    }
+    return true;
+  };
+
   // Returns true only when `allowRemoveItem` is active and the button removes a form/card item (never account/profile/inbox/all).
   const isSafeGatedRemoveItemControl = (el, precomputedBundles = null) => {
     if (!permitRemoveItemRefs || !el || el.nodeType !== Node.ELEMENT_NODE) return false;
@@ -512,7 +578,11 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     const bundles = collectClickBundles(el);
     const { attrBundle, labelBundle } = bundles;
 
-    if (isSafeGatedSaveControl(el, bundles) || isSafeGatedRemoveItemControl(el, bundles)) {
+    if (
+      isSafeReadOnlyReportSubmit(el, bundles) ||
+      isSafeGatedSaveControl(el, bundles) ||
+      isSafeGatedRemoveItemControl(el, bundles)
+    ) {
       return false;
     }
 
@@ -1189,7 +1259,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
     if (tag === "BUTTON") {
       if (isControlDisabled(el) || isBlockedClickElement(el)) return null;
       const saveTag =
-        permitSaveRefs && isSafeGatedSaveControl(el)
+        !isSafeReadOnlyReportSubmit(el) && permitSaveRefs && isSafeGatedSaveControl(el)
           ? " (save-gated)"
           : permitRemoveItemRefs && isSafeGatedRemoveItemControl(el)
           ? " (remove-gated)"
@@ -2104,7 +2174,7 @@ function extractTabMarkdownReadOnly(maxChars, includeRefs = false, selector = nu
           const refId = assignFormRef(el);
           if (refId) {
             const saveTag =
-              permitSaveRefs && isSafeGatedSaveControl(el)
+              !isSafeReadOnlyReportSubmit(el) && permitSaveRefs && isSafeGatedSaveControl(el)
                 ? " (save-gated)"
                 : permitRemoveItemRefs && isSafeGatedRemoveItemControl(el)
                 ? " (remove-gated)"
