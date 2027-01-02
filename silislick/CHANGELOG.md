@@ -4,6 +4,13 @@ All notable changes to the `silislick/` inventory, marketplace API, and review-p
 
 ---
 
+## [0.5.4] - 2027-01-02
+### Fixed
+- `silislick/silislick_ops.py`: Switched `SiliSlick-OpsPoller` scheduled task registration from `python.exe` to windowless `pythonw.exe` (with fallback to `python.exe`) and added `-Hidden` to `New-ScheduledTaskSettingsSet` to eliminate the every-2-hour `:30` console window flash. Added `os.devnull` detached stream guards for `sys.stdout`/`sys.stderr` in `main()` when launched under `pythonw.exe`.
+- `tests/test_silislick_ops.py`: Added `test_register_scheduled_task_uses_pythonw_and_hidden_flag()` covering windowless executable selection and the `-Hidden` task setting.
+
+---
+
 ## [0.5.3] - 2027-01-01
 ### Problem Diagnosed
 - **Lossy SP-API Projection & Blind Restock Trap:** `silislick_xray.py` previously ingested only `GET_RESTOCK_INVENTORY_RECOMMENDATIONS_REPORT` (`Recommended replenishment qty`, `Units Sold Last 30 Days`, `Price`, `Recommended ship date`, `Alert`), omitting health status, days of supply (DOS), 90-day velocity, excess stock, and Aged Inventory Surcharge (AIS) brackets available in `GET_FBA_INVENTORY_PLANNING_DATA`.

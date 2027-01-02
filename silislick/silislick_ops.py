@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -459,7 +460,12 @@ def print_status(db_path: Path = DEFAULT_DB_PATH) -> None:
 
 def register_scheduled_task() -> str:
     """Register Windows Task Scheduler job `SiliSlick-OpsPoller` (every 2h 08:30–20:30 local, StartWhenAvailable)."""
-    py_exe = str((PROJECT_ROOT / ".venv" / "Scripts" / "python.exe").resolve())
+    pythonw_candidate = (PROJECT_ROOT / ".venv" / "Scripts" / "pythonw.exe").resolve()
+    py_exe = str(
+        pythonw_candidate
+        if pythonw_candidate.exists()
+        else (PROJECT_ROOT / ".venv" / "Scripts" / "python.exe").resolve()
+    )
     script = str((SILISLICK_DIR / "silislick_ops.py").resolve())
     workdir = str(PROJECT_ROOT.resolve())
 
@@ -469,7 +475,7 @@ $action = New-ScheduledTaskAction -Execute '{py_exe}' -Argument '"{script}" --jo
 $trigger = New-ScheduledTaskTrigger -Daily -At '08:30'
 $rep = (New-ScheduledTaskTrigger -Once -At '08:30' -RepetitionInterval (New-TimeSpan -Hours 2) -RepetitionDuration (New-TimeSpan -Hours 14)).Repetition
 $trigger.Repetition = $rep
-$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
+$settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Minutes 15)
 Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Description 'SiliSlick read-only multi-channel order poller, daily X-Ray, and owned_local auto-deductions' -Force | Out-Null
 Get-ScheduledTask -TaskName '{TASK_NAME}' | Select-Object TaskName, State | Format-Table -AutoSize
 """
@@ -515,6 +521,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Under windowless `pythonw.exe`, stdout/stderr are None; bind them to devnull so print() never raises.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     args = build_parser().parse_args(argv)
     if args.register_schedule:
         print(register_scheduled_task())

@@ -969,3 +969,23 @@ def test_amazon_xray_ingests_fba_planning_and_flags_ais_dos_anomalies(tmp_path: 
     assert planning["estimated_ais_total_usd"] == 0.85
     assert planning["units_shipped_t90"] == 5
     assert planning["aged_271_plus_units"] == 3
+
+
+def test_register_scheduled_task_uses_pythonw_and_hidden_flag():
+    captured_cmd: list[list[str]] = []
+
+    def fake_run(cmd, *, capture_output=False, text=False, check=False):
+        captured_cmd.append(list(cmd))
+        return type("Proc", (), {"returncode": 0, "stdout": "SiliSlick-OpsPoller Ready", "stderr": ""})()
+
+    pythonw_path = (silislick_ops.PROJECT_ROOT / ".venv" / "Scripts" / "pythonw.exe").resolve()
+    assert pythonw_path.exists(), "Expected .venv/Scripts/pythonw.exe to exist"
+
+    with patch.object(silislick_ops.subprocess, "run", side_effect=fake_run):
+        out = silislick_ops.register_scheduled_task()
+
+    assert "SiliSlick-OpsPoller Ready" in out
+    assert len(captured_cmd) == 1
+    ps_script = captured_cmd[0][-1]
+    assert str(pythonw_path) in ps_script
+    assert "New-ScheduledTaskSettingsSet -Hidden " in ps_script
